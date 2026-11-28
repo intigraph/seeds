@@ -1,5 +1,9 @@
 # Atomic overseer Ask settlement
 
+Personal Asks may omit `unblocks`; they still require a default and expiry.
+The linked settlement operation below requires a concrete target and does not
+invent an epic for an unlinked Ask.
+
 The library API `ask_settlement::settle` closes an open Ask and appends its
 operator ruling to the work item or epic the Ask unblocks. Both expected
 revisions and the ruling comment are committed in **one Seeds `WriteBatch`**.

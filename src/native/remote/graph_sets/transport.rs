@@ -206,6 +206,23 @@ impl Mode {
         attempt: &Attempt,
         seal: bool,
     ) -> Result<Value> {
+        let mut input = json!({"write_id":attempt.write_id,"update":attempt.update});
+        let fields: Vec<_> = url::form_urlencoded::parse(attempt.form.as_bytes()).collect();
+        let declared: Vec<_> = fields
+            .iter()
+            .filter(|(k, _)| k == "write_membership")
+            .collect();
+        if declared.len() > 1 {
+            return Err(invalid("duplicate retained membership"));
+        }
+        if let Some((_, value)) = declared.first() {
+            let graphs: Vec<String> = serde_json::from_str(value)
+                .map_err(|_| invalid("retained membership malformed"))?;
+            if graphs != self.profile.members() {
+                return Err(invalid("retained membership differs"));
+            }
+            input["write_membership"] = json!(graphs);
+        }
         let response = self
             .request(
                 remote,
@@ -216,7 +233,7 @@ impl Mode {
                 },
                 !seal,
             )
-            .send_string(&json!({"write_id":attempt.write_id,"update":attempt.update}).to_string())
+            .send_string(&input.to_string())
             .map_err(http_error)?;
         let status: Value =
             serde_json::from_str(&body(response)?).map_err(|_| invalid("status JSON"))?;

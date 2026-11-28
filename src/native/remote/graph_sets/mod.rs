@@ -10,6 +10,7 @@ mod attempt;
 mod intent;
 mod journal;
 mod proof;
+mod receipt;
 #[cfg(test)]
 mod tests;
 mod transport;

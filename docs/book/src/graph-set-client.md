@@ -72,8 +72,23 @@ replays the old update, and seals an admitted uncommitted attempt through
 disk. Elapsed time does not authorize another write. Only a verified finished
 or sealed attempt can be removed.
 
-A complete receipt must bind the expected store/epoch, witness transaction
-and exact selected graph cut. A commit witness alone returns exit 8 with state
+A complete receipt must bind the expected store/epoch and witness transaction.
+Each new request declares the three writable members in `write_membership`;
+the exact form is retained before sending, and status/seal repeat that declaration.
+The server binds the declaration to the write ID and enforces it within existing
+bearer authority. `owner.write_authorized` must equal those three members, while
+`graphs[]` reports actual committed mutations and must be a subset.
+`owner.write_mutated` must echo those deltas exactly. An empty
+mutation list is valid custody evidence; a guarded no-op still reports its
+ordinary conflict rather than claiming a new intent applied.
+
+`owner.dependency_cut` is labelled `dependency_cut_phase: post_commit`. Its
+canonical token is required and compared to the admitted read family for
+observability. A parseable member, lineage or behind-witness mismatch appears
+as `completion.dependency_observation.matches_expected: false`; it does not
+authorize writes or fail the write guard. Missing or unparseable receipt fields
+remain indeterminate. This observation is never a precondition snapshot proof.
+Older receipts with only `owner.cut` are indeterminate under this client. A commit witness alone returns exit 8 with state
 `committed_witness_only`, its write ID, owner and local transaction. It can
 be promoted only when one authenticated composed answer proves all intended
 state and the exact operation provenance at or beyond the witness. Such a

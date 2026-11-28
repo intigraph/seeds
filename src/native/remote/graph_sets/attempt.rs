@@ -24,6 +24,10 @@ impl Mode {
     }
     fn resolve(&self, remote: &RemoteBackend, a: &mut Attempt) -> Result<Value> {
         self.bound(a)?;
+        if !url::form_urlencoded::parse(a.form.as_bytes()).any(|(key, _)| key == "write_membership")
+        {
+            return Err(a.unknown("write_membership_unavailable", None));
+        }
         let mut status = self
             .status(remote, a, false)
             .map_err(|_| a.unknown("status_unavailable", None))?;
@@ -46,22 +50,15 @@ impl Mode {
                 let owner = &receipt["owner"];
                 if owner["store_id"] != a.store_id
                     || owner["log_epoch"] != a.log_epoch
-                    || owner["local_tx"].as_u64().is_none()
+                    || owner.get("local_tx").is_none()
+                    || (tx.is_none() && !owner["local_tx"].is_null())
                     || owner["local_tx"].as_u64() != tx
                 {
                     return Err(a.unknown("invalid_receipt", tx));
                 }
-                let cut = owner["cut"]
-                    .as_str()
-                    .ok_or_else(|| a.unknown("receipt_cut_unavailable", tx))?;
-                let selected: Vec<String> = self
-                    .profile
-                    .members()
-                    .into_iter()
-                    .filter(|g| a.update.contains(&format!("GRAPH <{g}>")))
-                    .collect();
-                self.check_cut_for(cut, &selected, tx)
-                    .map_err(|_| a.unknown("receipt_cut_invalid", tx))?;
+                let dependency = self
+                    .check_receipt(receipt, tx)
+                    .map_err(|_| a.unknown("receipt_contract_invalid", tx))?;
                 let (changed, _) = super::super::update_report(&receipt.to_string())
                     .ok_or_else(|| a.unknown("receipt_counts_invalid", tx))?;
                 // A guarded no-op is not a successful new intent.
@@ -74,7 +71,8 @@ impl Mode {
                 self.journal.persist(a, false)?;
                 Ok(
                     json!({"recovered":true,"state":"finished","write_id":a.write_id,
-                    "item":a.item_ids.first(),"item_ids":a.item_ids,"owner":owner}),
+                    "item":a.item_ids.first(),"item_ids":a.item_ids,"owner":owner,
+                    "dependency_observation":dependency}),
                 )
             }
             "sealed" => {
@@ -162,6 +160,12 @@ impl Mode {
         record: &[(String, Vec<Fact>)],
     ) -> Result<u64> {
         self.admit_write(update)?;
+        let membership = serde_json::to_string(&self.profile.members())
+            .map_err(|_| invalid("write membership encoding"))?;
+        let form = format!(
+            "{form}&write_membership={}",
+            super::super::form_encode(&membership)
+        );
         let intent = self.intent.borrow();
         let intent = intent
             .as_ref()
@@ -188,7 +192,7 @@ impl Mode {
             intent_digest: intent.digest.clone(),
             item_ids: item_ids.into_iter().collect(),
             update: update.into(),
-            form: form.into(),
+            form: form.clone(),
             body_sha256: crate::pendant::sha256(form.as_bytes()),
             phase: "prepared".into(),
             expected: Expected {

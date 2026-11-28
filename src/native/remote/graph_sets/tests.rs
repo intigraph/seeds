@@ -53,8 +53,11 @@ fn attempt() -> Attempt {
         .join(" ");
     let update = format!("INSERT DATA {{ {update} }}");
     let form = format!(
-        "update={}&actor=test&source=seeds",
-        super::super::form_encode(&update)
+        "update={}&actor=test&source=seeds&write_membership={}",
+        super::super::form_encode(&update),
+        super::super::form_encode(
+            &serde_json::to_string(&profile("", PathBuf::new()).members()).unwrap()
+        )
     );
     Attempt {
         schema: ATTEMPT_CONTRACT.into(),
@@ -248,10 +251,13 @@ fn fixture(
     let p = profile(&s.base, p.state_dir.unwrap());
     (tmp, s, p)
 }
-fn finished(id: &str, _read_cut: &str) -> Value {
-    let cut = cut_for(&profile("", PathBuf::new()).members(), 17);
-    json!({"contract":STATUS_CONTRACT,"write_id":id,"state":"finished","store_id":"store","log_epoch":"epoch","commit":{"tx_id":17},"receipt":{"asserted":1,"retracted":0,"owner":{"store_id":"store","log_epoch":"epoch","local_tx":17,"cut":cut}}})
+fn finished(id: &str, read_cut: &str) -> Value {
+    let authorized = profile("", PathBuf::new()).members();
+    let mut status = json!({"contract":STATUS_CONTRACT,"write_id":id,"state":"finished","store_id":"store","log_epoch":"epoch","commit":{"tx_id":17},"receipt":{"asserted":1,"retracted":0,"tx":17,"graphs":[{"graph":PROJECT,"tx":17,"asserted":1,"retracted":0}],"owner":{"store_id":"store","log_epoch":"epoch","local_tx":17,"write_authorized":authorized,"dependency_cut":read_cut,"dependency_cut_phase":"post_commit"}}});
+    status["receipt"]["owner"]["write_mutated"] = status["receipt"]["graphs"].clone();
+    status
 }
+
 #[test]
 fn preflight_controls_and_composed_routing_never_use_legacy_query() {
     let (_tmp, s, p) = fixture(|_, _| panic!("unexpected endpoint"));
@@ -544,6 +550,15 @@ fn different_intent_reports_recovered_prior_and_sends_new_durable_id() {
                 let pending: Attempt = serde_json::from_slice(&bytes).unwrap();
                 assert_ne!(pending.write_id, old_for_server);
                 assert_eq!(pending.form, body);
+                let declarations: Vec<_> = url::form_urlencoded::parse(body.as_bytes())
+                    .filter(|(key, _)| key == "write_membership")
+                    .map(|(_, value)| value.into_owned())
+                    .collect();
+                assert_eq!(declarations.len(), 1);
+                assert_eq!(
+                    serde_json::from_str::<Vec<String>>(&declarations[0]).unwrap(),
+                    profile("", PathBuf::new()).members()
+                );
                 (200, json!({}), None)
             }
             _ => panic!("unexpected {path}"),
@@ -572,7 +587,17 @@ fn different_intent_reports_recovered_prior_and_sends_new_durable_id() {
         ..Default::default()
     };
     let mode = r.graph_sets.as_ref().unwrap();
-    assert_eq!(mode.commit(&r, &batch, &a.update, &a.form, &[]).unwrap(), 0);
+    // commit receives the undecorated backend form, not a retained attempt form.
+    let raw_form = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(
+            url::form_urlencoded::parse(a.form.as_bytes())
+                .filter(|(key, _)| key != "write_membership"),
+        )
+        .finish();
+    assert_eq!(
+        mode.commit(&r, &batch, &a.update, &raw_form, &[]).unwrap(),
+        0
+    );
     let o = r
         .graph_set_finish(
             &cli,
@@ -791,4 +816,94 @@ fn read_family_is_explicit_complete_and_never_a_write_allowlist() {
         .unwrap()
         .iter()
         .any(|(path, _, _)| path == "/update"));
+}
+
+#[test]
+fn receipt_distinguishes_authorized_mutated_and_post_commit_dependency() {
+    let (_tmp, server, p) = fixture(|_, _| panic!("unexpected"));
+    let mode = Mode::open(&remote(&server), p.clone()).unwrap();
+    let mut receipt = finished("id", &cut(&p, 17))["receipt"].clone();
+    // Two mutated members, three authorized members, seven observed dependencies.
+    receipt["asserted"] = json!(23);
+    receipt["graphs"] = json!([
+        {"graph":PROJECT,"tx":16,"asserted":17,"retracted":0},
+        {"graph":super::super::provenance_graph(PROJECT),"tx":17,"asserted":6,"retracted":0}
+    ]);
+    receipt["owner"]["write_mutated"] = receipt["graphs"].clone();
+    assert_eq!(
+        mode.check_receipt(&receipt, Some(17)).unwrap()["matches_expected"],
+        true
+    );
+    for defect in [
+        "authorized_missing",
+        "authorized_extra",
+        "authorized_duplicate",
+        "mutation_foreign",
+        "mutation_duplicate",
+        "mutation_future",
+        "mutation_total",
+        "old_cut_only",
+        "malformed_dependency",
+        "missing_phase",
+    ] {
+        let mut bad = receipt.clone();
+        match defect {
+            "authorized_missing" => {
+                bad["owner"]["write_authorized"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop();
+            }
+            "authorized_extra" => bad["owner"]["write_authorized"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("urn:foreign")),
+            "authorized_duplicate" => bad["owner"]["write_authorized"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(PROJECT)),
+            "mutation_foreign" => bad["graphs"][0]["graph"] = json!("urn:foreign"),
+            "mutation_duplicate" => bad["graphs"][1]["graph"] = json!(PROJECT),
+            "mutation_future" => bad["graphs"][0]["tx"] = json!(18),
+            "mutation_total" => bad["asserted"] = json!(24),
+            "old_cut_only" => {
+                bad["owner"]["cut"] = bad["owner"]["dependency_cut"].clone();
+                bad["owner"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("dependency_cut");
+            }
+            "malformed_dependency" => bad["owner"]["dependency_cut"] = json!("bad"),
+            "missing_phase" => {
+                bad["owner"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("dependency_cut_phase");
+            }
+            _ => unreachable!(),
+        }
+        if defect.starts_with("mutation_") {
+            bad["owner"]["write_mutated"] = bad["graphs"].clone();
+        }
+        assert!(mode.check_receipt(&bad, Some(17)).is_err(), "{defect}");
+    }
+    // A parseable post-commit mismatch is reported without widening write authority.
+    for token in [
+        cut_for(&p.members(), 17),
+        cut(&p, 16),
+        cut_for(&["urn:foreign".into()], 17),
+    ] {
+        let mut observed = receipt.clone();
+        observed["owner"]["dependency_cut"] = json!(token);
+        assert_eq!(
+            mode.check_receipt(&observed, Some(17)).unwrap()["matches_expected"],
+            false
+        );
+    }
+    // No mutation is valid authorization evidence; callers may separately report CAS conflict.
+    receipt["graphs"] = json!([]);
+    receipt["owner"]["write_mutated"] = json!([]);
+    receipt["asserted"] = json!(0);
+    receipt["tx"] = Value::Null;
+    assert!(mode.check_receipt(&receipt, None).is_ok());
 }

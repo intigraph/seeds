@@ -234,8 +234,10 @@ impl Mode {
         let pattern = |g: &GraphNamePattern| matches!(g, GraphNamePattern::NamedNode(n) if allowed.iter().any(|g| g == n.as_str()));
         if update.operations.is_empty()
             || update.operations.iter().any(|op| match op {
-                GraphUpdateOperation::InsertData { data }
-                | GraphUpdateOperation::DeleteData { data } => {
+                GraphUpdateOperation::InsertData { data } => {
+                    data.iter().any(|q| !named(&q.graph_name))
+                }
+                GraphUpdateOperation::DeleteData { data } => {
                     data.iter().any(|q| !named(&q.graph_name))
                 }
                 GraphUpdateOperation::DeleteInsert {
@@ -244,7 +246,9 @@ impl Mode {
                     using,
                     ..
                 } => {
-                    using.is_some() || delete.iter().chain(insert).any(|q| !pattern(&q.graph_name))
+                    using.is_some()
+                        || delete.iter().any(|q| !pattern(&q.graph_name))
+                        || insert.iter().any(|q| !pattern(&q.graph_name))
                 }
                 _ => true,
             })

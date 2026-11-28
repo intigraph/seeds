@@ -32,21 +32,18 @@ impl RemoteBackend {
     // transport and server failures remain errors, never capability absence.
     fn projection_read(&self, body: Json) -> Result<Option<Json>> {
         let url = format!("{}/projections", self.base);
-        match quipu_read_request(self.agent.post(&url), "projections")
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/json")
-            .send_string(&body.to_string())
-        {
+        match background_read_request(
+            quipu_read_request(self.agent.post(&url), "projections")
+                .set("Content-Type", "application/json")
+                .set("Accept", "application/json"),
+            Some(body.to_string().as_bytes()),
+        ) {
             Ok(r) => {
                 let text = r.into_string().map_err(|_| invalid())?;
                 serde_json::from_str(&text).map(Some).map_err(|_| invalid())
             }
             Err(ureq::Error::Status(404 | 405, _)) => Ok(None),
-            Err(ureq::Error::Status(code, r)) => Err(status_error(
-                "projections",
-                code,
-                &r.into_string().unwrap_or_default(),
-            )),
+            Err(ureq::Error::Status(code, r)) => Err(read_status_error("projections", code, r)),
             Err(ureq::Error::Transport(t)) => Err(transport(&url, &t)),
         }
     }

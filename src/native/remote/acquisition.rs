@@ -2,7 +2,7 @@
 //!
 //! A trusted caller supplies the source identity and verifier manifest. This is
 //! integrity verification, not producer authentication or production eligibility.
-use super::{quipu_read_request, RemoteBackend};
+use super::{background_read_until, quipu_read_request, RemoteBackend};
 use crate::error::{ErrorKind, Result, SdError};
 use crate::pendant::sha256;
 use serde::{Deserialize, Serialize};
@@ -257,12 +257,15 @@ impl RemoteBackend {
             .map_err(|_| invalid("private verifier permissions"))?;
         }
         drop(executable);
-        let version = quipu_read_request(
-            self.agent.get(&format!("{}/version", self.base)),
-            "acquisition-version",
+        let version = background_read_until(
+            quipu_read_request(
+                self.agent.get(&format!("{}/version", self.base)),
+                "acquisition-version",
+            )
+            .timeout(remaining(deadline)?),
+            None,
+            deadline,
         )
-        .timeout(remaining(deadline)?)
-        .call()
         .map_err(http_error)?;
         let version = bounded_read(version.into_reader(), 65_536, deadline)?;
         let advertised: Value =
@@ -274,13 +277,16 @@ impl RemoteBackend {
             return Err(invalid("composed contract not advertised"));
         }
         let request_bytes = serde_json::to_vec(request).map_err(|_| invalid("request encoding"))?;
-        let response = quipu_read_request(
-            self.agent.post(&format!("{}/acquire/composed", self.base)),
-            "acquisition",
+        let response = background_read_until(
+            quipu_read_request(
+                self.agent.post(&format!("{}/acquire/composed", self.base)),
+                "acquisition",
+            )
+            .timeout(remaining(deadline)?)
+            .set("Content-Type", "application/json"),
+            Some(&request_bytes),
+            deadline,
         )
-        .timeout(remaining(deadline)?)
-        .set("Content-Type", "application/json")
-        .send_bytes(&request_bytes)
         .map_err(http_error)?;
         // JSON escaping and receipt metadata count against the caller's wire budget too.
         let wire = bounded_read(response.into_reader(), request.max_bytes, deadline)?;

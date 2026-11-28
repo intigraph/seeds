@@ -54,6 +54,13 @@ pub const DEFAULT_STORE_FILE: &str = "seeds.db";
 /// The default id prefix.
 pub const DEFAULT_PREFIX: &str = "sd";
 
+/// Non-interactive pollers may opt into Quipu's lower read priority.
+/// Unknown or unset values preserve interactive behavior.
+pub(super) fn background_reads() -> bool {
+    std::env::var("SEEDS_PRIORITY")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("background"))
+}
+
 /// One config file's contents.
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

@@ -888,6 +888,17 @@ impl RemoteBackend {
         body: &str,
         auth: bool,
     ) -> std::result::Result<String, (bool, SdError)> {
+        self.send_timed(path, content_type, body, auth, None)
+    }
+
+    fn send_timed(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: &str,
+        auth: bool,
+        advisory_timeout: Option<Duration>,
+    ) -> std::result::Result<String, (bool, SdError)> {
         let url = format!("{}{path}", self.base);
         let request = self.agent.post(&url);
         let request = if self.signer.is_some() {
@@ -934,15 +945,30 @@ impl RemoteBackend {
                 }
             }
         }
+        if let Some(timeout) = advisory_timeout {
+            req = req.timeout(timeout);
+        }
         super::result::request_phase(matches!(path, "/update" | "/graph/create"));
-        let response = if path == "/query" && !auth && self.signer.is_none() {
-            retry_read(|| req.clone().send_string(body).map_err(Box::new)).map_err(|error| *error)
-        } else {
-            req.send_string(body)
-        };
+        let response =
+            if path == "/query" && !auth && self.signer.is_none() && advisory_timeout.is_none() {
+                retry_read(|| req.clone().send_string(body).map_err(Box::new))
+                    .map_err(|error| *error)
+            } else {
+                req.send_string(body)
+            };
         match response {
             Ok(r) if require_substring && r.header("X-Quipu-Substring-Index") != Some("v6") => Err((false,
                 SdError::refused("remote title+description/full search requires the supported complete substring index; server did not acknowledge readiness, refusing a snapshot fallback"))),
+            Ok(r) if advisory_timeout.is_some() => {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                r.into_reader().take(65_537).read_to_end(&mut bytes)
+                    .map_err(|_| (true, SdError::failed("directive advisory response unreadable")))?;
+                if bytes.len() > 65_536 {
+                    return Err((false, SdError::failed("directive advisory response byte bound")));
+                }
+                String::from_utf8(bytes).map_err(|_| (false, SdError::failed("directive advisory response not UTF-8")))
+            }
             Ok(r) => r.into_string().map_err(|e| {
                 (
                     true,
@@ -952,6 +978,8 @@ impl RemoteBackend {
             Err(ureq::Error::Transport(t)) => Err((true, transport(&self.base, &t))),
             // The server refused the body for its size before evaluating
             // it: definite, and the caller may split the write.
+            Err(_) if advisory_timeout.is_some() => Err((false,
+                SdError::failed("directive advisory read refused or unavailable"))),
             Err(ureq::Error::Status(413, _)) => Err((
                 false,
                 SdError::refused(format!(
@@ -2424,6 +2452,21 @@ impl Backend for RemoteBackend {
         let text = self.post("/query", "application/json", &body.to_string(), false)?;
         serde_json::from_str(&text)
             .map_err(|_| SdError::failed("unreadable blocker query response"))
+    }
+
+    fn directive_rank_query(&self, query: &str) -> Result<serde_json::Value> {
+        let body = json!({"query": query}).to_string();
+        let text = self
+            .send_timed(
+                "/query",
+                "application/json",
+                &body,
+                false,
+                Some(Duration::from_secs(2)),
+            )
+            .map_err(|(_, error)| error)?;
+        serde_json::from_str(&text)
+            .map_err(|_| SdError::failed("invalid directive advisory response"))
     }
 
     fn blocker_snapshot(&self, at: Option<u64>) -> Result<Snapshot> {

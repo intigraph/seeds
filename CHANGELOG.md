@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.5] - 2026-11-28
+
+### Perf
+
+- *(remote)* Cache process-local signing audiences (#365) ([df5e656](https://github.com/scbrown/seeds/commit/df5e6564c5cfa98eb82c75a432200e888bc39da9))
+
 ## [0.31.4] - 2026-11-28
 
 ### Fixed

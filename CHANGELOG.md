@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.6] - 2026-11-28
+
+### Added
+
+- *(metrics)* Use finite command task fallback when absent (#360) ([ea82058](https://github.com/scbrown/seeds/commit/ea82058b616f099f568bc979bcb99fe18d8f0dc2))
+
 ## [0.31.5] - 2026-11-28
 
 ### Perf

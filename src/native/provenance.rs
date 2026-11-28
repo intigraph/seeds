@@ -215,8 +215,17 @@ pub fn read_declarations_from(
     ]
 }
 
+fn read_priority(req: ureq::Request) -> ureq::Request {
+    if super::config::background_reads() {
+        req.set("X-Quipu-Priority", "background")
+    } else {
+        req
+    }
+}
+
 /// Apply read metadata only. Writer provenance/signatures use `apply` unchanged.
 pub fn apply_read(mut req: ureq::Request, operation: &str) -> ureq::Request {
+    req = read_priority(req);
     req = req.set("X-Quipu-Client", &super::command_context::client());
     // Preserve the writer's legacy first-request snapshot, even when that
     // request is a read. Read declarations remain separate from that snapshot.
@@ -236,6 +245,7 @@ pub fn apply_read(mut req: ureq::Request, operation: &str) -> ureq::Request {
 /// [`apply_signed`]); the signature covers method, path, content type and
 /// body, so these diagnostic headers do not alter it.
 pub fn apply_signed_read(mut req: ureq::Request, operation: &str) -> ureq::Request {
+    req = read_priority(req);
     for (name, value) in signed_read_headers_from(
         |k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned()),
         operation,

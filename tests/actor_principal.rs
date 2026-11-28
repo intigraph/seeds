@@ -2,6 +2,9 @@
 #![cfg(feature = "native")]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+#[path = "../src/native/test_tcp.rs"]
+mod test_tcp;
+
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -46,13 +49,13 @@ fn shared_host_key_observes_each_actor_without_replacing_it_and_enforce_refuses(
     let captured = requests.clone();
     let worker = std::thread::spawn(move || {
         while !worker_stop.load(Ordering::Relaxed) {
-            let (stream, _) = match listener.accept() {
-                Ok(v) => v,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                    continue;
-                }
-                Err(e) => panic!("accept: {e}"),
+            let Some((stream, _)) = test_tcp::accept_until(
+                &listener,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                || worker_stop.load(Ordering::Relaxed),
+            )
+            .unwrap() else {
+                break;
             };
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))

@@ -11,6 +11,7 @@
 - [Lanes and WIP caps](lanes.md)
 - [How it works](architecture.md)
   - [The storage model](storage.md)
+  - [Board fluents: integration contract](board-fluents.md)
   - [Configuration](config.md)
   - [Storage modes](storage-modes.md)
   - [Operations log](operations-log.md)

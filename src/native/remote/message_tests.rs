@@ -247,7 +247,13 @@ fn committed_message_with_lost_response_is_not_written_again() {
     let proxy = std::thread::spawn(move || {
         let mut updates = 0;
         for _ in 0..5 {
-            let (stream, _) = listener.accept().unwrap();
+            let (stream, _) = crate::native::test_tcp::accept_until(
+                &listener,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                || false,
+            )
+            .unwrap()
+            .unwrap();
             let mut r = BufReader::new(stream);
             let mut line = String::new();
             r.read_line(&mut line).unwrap();

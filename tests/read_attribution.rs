@@ -5,6 +5,9 @@
     clippy::disallowed_types,
     clippy::unwrap_used
 )]
+#[path = "../src/native/test_tcp.rs"]
+mod test_tcp;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::Command;
@@ -45,13 +48,13 @@ fn probe(extra: &[(&str, &str)]) -> Vec<Headers> {
     let stop = done.clone();
     let server = std::thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) {
-            let (stream, _) = match listener.accept() {
-                Ok(value) => value,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-                Err(e) => panic!("fixture listener: {e}"),
+            let Some((stream, _)) = test_tcp::accept_until(
+                &listener,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                || stop.load(Ordering::Relaxed),
+            )
+            .unwrap() else {
+                break;
             };
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))

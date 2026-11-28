@@ -482,15 +482,10 @@ mod wire_tests {
             let expected = if advertised { 3 } else { 2 };
             let deadline = Instant::now() + Duration::from_secs(5);
             while seen.len() < expected {
-                let (mut stream, _) = match listener.accept() {
-                    Ok(pair) => pair,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "missing expected client request");
-                        thread::sleep(Duration::from_millis(5));
-                        continue;
-                    }
-                    Err(e) => panic!("fixture accept: {e}"),
-                };
+                let (mut stream, _) =
+                    crate::native::test_tcp::accept_until(&listener, deadline, || false)
+                        .unwrap()
+                        .unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();

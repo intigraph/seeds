@@ -78,9 +78,13 @@ impl Proxy {
         let worker = std::thread::spawn(move || {
             let mut lost = false;
             while !done.load(Ordering::SeqCst) {
-                let Ok((stream, _)) = listener.accept() else {
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
+                let Some((stream, _)) = crate::native::test_tcp::accept_until(
+                    &listener,
+                    std::time::Instant::now() + std::time::Duration::from_secs(30),
+                    || done.load(Ordering::SeqCst),
+                )
+                .unwrap() else {
+                    break;
                 };
                 stream
                     .set_read_timeout(Some(Duration::from_secs(10)))

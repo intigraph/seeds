@@ -1,6 +1,7 @@
 //! aegis-az3d.1 phase 0: local measurement of projection query latency.
 //! Ignored by default; run explicitly. No network, no production state.
 #![cfg(feature = "native")]
+#![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::disallowed_methods, clippy::print_stdout)]
 
 use quipu::sparql::{query_temporal, QueryResult, TemporalContext};

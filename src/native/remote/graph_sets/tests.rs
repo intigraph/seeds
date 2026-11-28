@@ -19,13 +19,21 @@ fn profile(base: &str, root: PathBuf) -> Profile {
         principal: "test-principal".into(),
         credential_id: "test-key".into(),
         denied_control_graph: "urn:test:denied".into(),
+        read_graphs: {
+            let mut graphs = super::super::identity_graphs(PROJECT);
+            graphs.insert(super::super::provenance_graph(PROJECT));
+            graphs.into_iter().collect()
+        },
         state_dir: Some(root),
     }
 }
 fn cut(profile: &Profile, tx: u64) -> String {
+    cut_for(&profile.read_graphs, tx)
+}
+fn cut_for(selected: &[String], tx: u64) -> String {
     let mut members = serde_json::Map::new();
-    for graph in profile.members() {
-        members.insert(graph,json!({"store_id":"store","log_epoch":"epoch","local_tx":tx,"generation":1,"policy":"p1"}));
+    for graph in selected {
+        members.insert(graph.clone(),json!({"store_id":"store","log_epoch":"epoch","local_tx":tx,"generation":1,"policy":"p1"}));
     }
     format!(
         "qcut1.{}",
@@ -239,7 +247,8 @@ fn fixture(
     let p = profile(&s.base, p.state_dir.unwrap());
     (tmp, s, p)
 }
-fn finished(id: &str, cut: &str) -> Value {
+fn finished(id: &str, _read_cut: &str) -> Value {
+    let cut = cut_for(&profile("", PathBuf::new()).members(), 17);
     json!({"contract":STATUS_CONTRACT,"write_id":id,"state":"finished","store_id":"store","log_epoch":"epoch","commit":{"tx_id":17},"receipt":{"asserted":1,"retracted":0,"owner":{"store_id":"store","log_epoch":"epoch","local_tx":17,"cut":cut}}})
 }
 #[test]
@@ -433,7 +442,7 @@ fn cut_rejects_wrong_selection_lineage_noncanonical_and_behind_witness() {
     let mode = Mode::open(&r, p.clone()).unwrap();
     mode.check_cut(&cut(&p, 17)).unwrap();
     assert!(mode
-        .check_cut_for(&cut(&p, 16), &p.members(), Some(17))
+        .check_cut_for(&cut(&p, 16), &p.read_graphs, Some(17))
         .is_err());
     for change in ["selection", "epoch", "canonical"] {
         let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -704,4 +713,75 @@ fn declared_intent_normalizes_title_and_payload_aliases_and_ignores_clock() {
     intent::clear_main_tx(&mut data);
     assert!(data["tx"].is_null());
     assert_eq!(data["agent_context"]["tx"], 42);
+}
+
+#[test]
+fn read_family_is_explicit_complete_and_never_a_write_allowlist() {
+    let p = profile("http://localhost", PathBuf::new());
+    p.validate(&p.base, PROJECT).unwrap();
+    assert_eq!(p.read_graphs.len(), 7);
+    assert_eq!(p.members().len(), 3);
+    for graph in &p.read_graphs {
+        let mut missing = p.clone();
+        missing.read_graphs.retain(|g| g != graph);
+        assert!(missing.validate(&p.base, PROJECT).is_err());
+    }
+    for graph in [
+        p.read_graphs[0].clone(),
+        "urn:foreign".into(),
+        p.denied_control_graph.clone(),
+    ] {
+        let mut extra = p.clone();
+        extra.read_graphs.push(graph);
+        assert!(extra.validate(&p.base, PROJECT).is_err());
+    }
+    let (_tmp, s, p) = fixture(|_, _| panic!("read permission must not dispatch a write"));
+    let mut r = remote(&s);
+    r.graph_sets = Some(Mode::open(&r, p.clone()).unwrap());
+    let mode = r.graph_sets.as_ref().unwrap();
+    for graph in &p.read_graphs {
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(cut(&p, 17).strip_prefix("qcut1.").unwrap())
+            .unwrap();
+        let mut value: Value = serde_json::from_slice(&raw).unwrap();
+        let entry = value["members"]
+            .as_object_mut()
+            .unwrap()
+            .remove(graph)
+            .unwrap();
+        let missing = format!(
+            "qcut1.{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&value).unwrap())
+        );
+        assert!(mode.check_cut(&missing).is_err());
+        value["members"]["urn:foreign"] = entry;
+        let foreign = format!(
+            "qcut1.{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&value).unwrap())
+        );
+        assert!(mode.check_cut(&foreign).is_err());
+    }
+    let writes: BTreeSet<_> = p.members().into_iter().collect();
+    for graph in p.read_graphs.iter().filter(|g| !writes.contains(*g)) {
+        assert!(!r.graph_iris().unwrap().contains(graph));
+        let update = format!("INSERT DATA {{ GRAPH <{graph}> {{ <urn:s> <urn:p> 1 }} }}");
+        let mode = r.graph_sets.as_ref().unwrap();
+        assert!(mode
+            .commit(
+                &r,
+                &crate::backend::WriteBatch::default(),
+                &update,
+                "unused",
+                &[]
+            )
+            .is_err());
+    }
+    assert!(!s
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(path, _, _)| path == "/update"));
 }

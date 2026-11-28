@@ -161,6 +161,7 @@ impl Mode {
         form: &str,
         record: &[(String, Vec<Fact>)],
     ) -> Result<u64> {
+        self.admit_write(update)?;
         let intent = self.intent.borrow();
         let intent = intent
             .as_ref()
@@ -215,5 +216,41 @@ impl Mode {
         // The Backend scalar is a legacy main-store transaction slot, not an owner tx.
         let _ = tx;
         Ok(0)
+    }
+}
+
+impl Mode {
+    /// The read grant never authorizes a mutation of its additional members.
+    fn admit_write(&self, text: &str) -> Result<()> {
+        use spargebra::{
+            term::{GraphName, GraphNamePattern},
+            GraphUpdateOperation,
+        };
+        let update = spargebra::SparqlParser::new()
+            .parse_update(text)
+            .map_err(|_| invalid("write graph reach is unknown"))?;
+        let allowed = self.profile.members();
+        let named = |g: &GraphName| matches!(g, GraphName::NamedNode(n) if allowed.iter().any(|g| g == n.as_str()));
+        let pattern = |g: &GraphNamePattern| matches!(g, GraphNamePattern::NamedNode(n) if allowed.iter().any(|g| g == n.as_str()));
+        if update.operations.is_empty()
+            || update.operations.iter().any(|op| match op {
+                GraphUpdateOperation::InsertData { data }
+                | GraphUpdateOperation::DeleteData { data } => {
+                    data.iter().any(|q| !named(&q.graph_name))
+                }
+                GraphUpdateOperation::DeleteInsert {
+                    delete,
+                    insert,
+                    using,
+                    ..
+                } => {
+                    using.is_some() || delete.iter().chain(insert).any(|q| !pattern(&q.graph_name))
+                }
+                _ => true,
+            })
+        {
+            return Err(invalid("write targets outside the three writable members"));
+        }
+        Ok(())
     }
 }

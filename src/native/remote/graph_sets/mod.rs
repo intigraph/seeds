@@ -49,6 +49,8 @@ pub(super) struct Profile {
     pub principal: String,
     pub credential_id: String,
     pub denied_control_graph: String,
+    /// Explicit operator admission for the complete identity-read family.
+    pub read_graphs: Vec<String>,
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
 }
@@ -59,6 +61,11 @@ impl Profile {
             crate::vocab::ephemeral_graph(&self.project),
             super::provenance_graph(&self.project),
         ]
+    }
+    fn expected_reads(&self) -> std::collections::BTreeSet<String> {
+        let mut graphs = super::identity_graphs(&self.project);
+        graphs.insert(super::provenance_graph(&self.project));
+        graphs
     }
     fn validate(&self, base: &str, project: &str) -> Result<()> {
         if self.base != base
@@ -75,7 +82,19 @@ impl Profile {
                 .is_ok_and(|u| u.username().is_empty() && u.password().is_none())
             || !url::Url::parse(&self.denied_control_graph)
                 .is_ok_and(|u| u.username().is_empty() && u.password().is_none())
-            || self.members().contains(&self.denied_control_graph)
+            || self
+                .read_graphs
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != self.read_graphs.len()
+            || self
+                .read_graphs
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                != self.expected_reads()
+            || self.read_graphs.contains(&self.denied_control_graph)
         {
             return Err(invalid(
                 "profile endpoint, project, lineage, credential or control mismatch",

@@ -118,7 +118,7 @@ impl Mode {
             .ok_or_else(|| invalid("query byte bound"))?;
         let response = self
             .request(remote, "/graph-sets/query", true)
-            .send_string(&json!({"query":query,"graphs":self.profile.members()}).to_string())
+            .send_string(&json!({"query":query,"graphs":self.profile.read_graphs}).to_string())
             .map_err(http_error)?;
         let cut = response
             .header("quipu-composition-cut")
@@ -152,7 +152,7 @@ impl Mode {
         Ok((text, cut))
     }
     pub(super) fn check_cut(&self, token: &str) -> Result<()> {
-        self.check_cut_for(token, &self.profile.members(), None)
+        self.check_cut_for(token, &self.profile.read_graphs, None)
     }
     pub(super) fn check_cut_for(
         &self,

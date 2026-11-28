@@ -4,7 +4,8 @@ The native Unix client has a source pilot for an explicitly routed owner.
 It is disabled unless `SEEDS_GRAPH_SET_PROFILE` names a private, user-owned
 JSON file. Without that selection the existing requests and output stay the
 same. Selecting a profile requires a remote primary, one named bearer and
-already provisioned project, ephemeral and provenance graphs. Signing is
+already provisioned writable project, ephemeral and provenance graphs, plus
+the explicitly admitted identity-read family on the same owner. Signing is
 refused rather than downgraded.
 
 The profile has these fields:
@@ -18,7 +19,16 @@ The profile has these fields:
   "principal": "declared-expected-principal",
   "credential_id": "declared-expected-credential-id",
   "denied_control_graph": "urn:example:ungranted-control",
-  "state_dir": "/private/user/state/seeds/attempts"
+  "state_dir": "/private/user/state/seeds/attempts",
+  "read_graphs": [
+    "urn:example:project",
+    "urn:example:project#seeds-ephemeral",
+    "urn:example:project#seeds-archive",
+    "urn:example:project#operations-log",
+    "urn:example:project#operations-log-seeds-ephemeral",
+    "urn:example:project#operations-log-seeds-archive",
+    "urn:example:project#seeds-provenance"
+  ]
 }
 ```
 
@@ -37,7 +47,7 @@ an enabled `/update` v2 completion contract and the expected status and seal
 routes. It then verifies a granted composed `ASK` and an ungranted-graph control
 that must return HTTP 403 with only `composed read denied`. Missing support,
 wrong lineage, incomplete answers and denied reads refuse without a legacy
-fallback. Reads use `/graph-sets/query` with all three explicit graphs and
+fallback. Reads use `/graph-sets/query` with the complete seven-graph read set and
 validate the returned composition cut. Historical pins are unsupported; a
 behind-witness cut is not a historical replay facility.
 
@@ -90,3 +100,14 @@ Source qualification does not activate routing or authorize a cutover. Live
 credential, owner provisioning, composed cross-owner joins, CI, review and
 installed acceptance remain separate gates. Turn off profile selection to
 restore the legacy client path; retain unresolved envelopes for later recovery.
+
+The read set must equal the project's six work/log identity graphs plus its
+provenance graph, without duplicates or the denied control graph. It is required
+explicitly; an older three-graph profile refuses before update. The archive and
+operations-log reads preserve ID ownership and archived workflow-key idempotence.
+All members must be physically catalogued and granted on the same owner. This
+read admission never permits writes to archive or operations-log members: update
+templates remain restricted to project, project ephemeral and project provenance.
+Write receipts and intended-state/provenance proof branches retain that write set.
+The composed-read capacity cap is unchanged; a small fixture does not qualify
+production/archive size.

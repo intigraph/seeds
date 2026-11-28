@@ -36,6 +36,7 @@ fn classify(message: &str) -> usize {
 
 #[derive(Default)]
 pub(super) struct Refusals {
+    pub(super) spans: super::spans::Reader,
     totals: [u64; CODES.len()],
     suppressed: [u64; CODES.len()],
     last_log: [Option<u64>; CODES.len()],

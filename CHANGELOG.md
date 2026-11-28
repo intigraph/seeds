@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.4] - 2026-11-28
+
+### Fixed
+
+- *(asks)* Allow personal decisions without an epic link ([fa6a10e](https://github.com/scbrown/seeds/commit/fa6a10e9b5da53b3eca55e07180dc594c6c9d1cf))
+
 ## [0.31.3] - 2026-11-28
 
 ### Fixed

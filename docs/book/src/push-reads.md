@@ -156,3 +156,25 @@ reader's pages land in swap and reads slow down, the cause is host swap
 pressure, so keep the service out of swap and size its memory cap for the
 replica held resident. Refreshing an aged bootstrap cut shortens the replay
 at start; it is not a fix for growth.
+
+### Bounded phase diagnostics
+
+Slow reads (at least 1000 ms) and refusals emit `phase_span` diagnostics to
+stderr. Labels are restricted to `list`, `ready`, `show`, `blocked`,
+`read-stream-query`, and `other`; request arguments, item contents, credentials,
+bindings and error text are never included in these spans. Each process emits
+at most one diagnostic per category per minute. A short-lived CLI emits at most
+one. Reader lines include the count suppressed since the previous line.
+
+Reader `accept_to_render_ms` covers request decoding and any parked wait after
+acceptance, `render_ms` covers local rendering, and `send_ms` covers reply
+encoding and socket writes. Client `connect_ms` ends after socket connection;
+`connect_to_reply_ms` starts immediately before connection and ends after reply
+decoding. `observed_ms` also includes local reply validation. A stage not reached
+is `unknown`. These are elapsed wall spans and include descheduling, not just
+CPU time. The client interval excludes command startup and configuration reads.
+
+These observations do not change the IPC envelope, retry a refusal, or relax
+the maximum 5000 ms freshness bound. They are sampled diagnostics, not a count
+of every request or a correlated source-transaction trace. A natural observation
+on an installed build is required before attributing a production delay.

@@ -1259,3 +1259,60 @@ fn refused_answer_sends_stable_code_and_counts_reason() {
         .counters()
         .contains("refusals_total{reason=freshness_unknown}=1"));
 }
+
+#[test]
+fn instrumented_client_still_refuses_reply_above_five_second_cap() {
+    let mut f = Fixture::new();
+    f.prove(1, 3);
+    let request = f.request(&["sd", "blocked"]);
+    let mut reply = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+    reply.bound_ms = 5001;
+    let listener = UnixListener::bind(&f.config.socket).unwrap();
+    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        timeout(&stream).unwrap();
+        let _: Request = receive(&mut stream, MAX_REQUEST).unwrap();
+        send(&mut stream, &Ok::<_, String>(reply), MAX_REPLY).unwrap();
+    });
+    let cli = Cli::try_parse_from(["sd", "--json", "blocked"]).unwrap();
+    let error = read(&cli, &f.cfg, &context(), &f.config_path)
+        .err()
+        .unwrap();
+    assert!(
+        error.message.contains("exceeds 5000 ms"),
+        "{}",
+        error.message
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn instrumented_reader_still_refuses_expired_proof_and_emits_span() {
+    let mut f = Fixture::new();
+    f.prove(1, 0);
+    let mut clock = Clock::new();
+    // Advance the monotonic test origin without sleeping or changing system time.
+    clock.origin = Instant::now() - Duration::from_millis(5001);
+    clock.last = (Duration::from_millis(5001), SystemTime::now());
+    let (mut server, mut client) = UnixStream::pair().unwrap();
+    let mut refusals = refusals::Refusals::default();
+    let request = f.request(&["sd", "list"]);
+    answer(
+        &mut server,
+        request,
+        &mut f.board,
+        &f.config,
+        &f.cfg,
+        &mut clock,
+        5001,
+        0,
+        &mut refusals,
+    );
+    let reply: std::result::Result<Reply, String> = receive(&mut client, MAX_REPLY).unwrap();
+    assert!(reply.is_err());
+    assert!(refusals.spans.emitted(spans::category("list")));
+    let line = spans::last_emitted().expect("reader refusal must emit phase span");
+    assert!(line.contains("side=reader category=list"));
+    assert!(line.contains("render_ms=") && line.contains("send_ms="));
+}

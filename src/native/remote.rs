@@ -55,6 +55,7 @@ mod brief;
 mod comment_tests;
 #[cfg(test)]
 mod gateway_tests;
+mod handshake;
 pub mod history;
 mod message_listing;
 #[cfg(test)]
@@ -346,9 +347,12 @@ pub struct RemoteBackend {
     /// then carry no bearer.
     signer: Option<super::attest::Signer>,
     /// The store id every signed request names (`quipu-write-v2`), read from
-    /// the server's `/stats` once at connect and pinned for this connection.
+    /// the server's `/stats` (or bounded process-local metadata), pinned for
+    /// this connection.
     /// `None` with a signer only under the explicit `v1-legacy` setting.
     audience: Option<String>,
+    /// Custom trust roots always require a live store-identity read.
+    cache_audience: bool,
     agent: ureq::Agent,
     graph_registered: bool,
     /// The project file's `[lanes]` caps (aegis-8dda.3).
@@ -696,6 +700,7 @@ impl RemoteBackend {
             token,
             signer,
             audience: None,
+            cache_audience: ca_file.is_none() && ca_sha256.is_none(),
             agent,
             graph_registered: false,
             lane_caps: Default::default(),
@@ -764,6 +769,20 @@ impl RemoteBackend {
                 self.base
             ))
         };
+        // Reuse only store identity, never auth or replica freshness. A
+        // replaced store rejects signatures naming the previous audience.
+        if let Some(store_id) = self
+            .cache_audience
+            .then(|| handshake::get(&self.base))
+            .flatten()
+        {
+            if pin.as_ref().is_some_and(|pin| pin != &store_id) {
+                return Err(refuse(format!(
+                    "cached store {store_id} disagrees with signing_store_id"
+                )));
+            }
+            return Ok(Some(store_id));
+        }
         let response = retry_read(|| {
             quipu_read_request(self.agent.get(&format!("{}/stats", self.base)), "stats")
                 .call()
@@ -794,6 +813,9 @@ impl RemoteBackend {
                     "it reports store {store_id}, but signing_store_id pins {pin}"
                 )));
             }
+        }
+        if self.cache_audience {
+            handshake::put(&self.base, &store_id);
         }
         Ok(Some(store_id))
     }

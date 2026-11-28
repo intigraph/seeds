@@ -11,7 +11,7 @@
 //! | `X-Quipu-Model`   | `QUIPU_MODEL`; `SHANTY_MODEL`                                   |
 //! | `X-Quipu-Session` | `QUIPU_SESSION`; the harness's own: `CODEX_SESSION_ID` then `CODEX_THREAD_ID` in a Codex session, else `CLAUDE_CODE_SESSION_ID` |
 //! | `X-Quipu-Host`    | `QUIPU_HOST`; the machine's hostname                            |
-//! | `X-Quipu-Task`    | explicit valid `QUIPU_TASK` only; no inferred task              |
+//! | `X-Quipu-Task`    | explicit valid `QUIPU_TASK`; absent only: finite CLI verb       |
 //!
 //! An agent session is `CLAUDECODE=1` or a non-empty `CODEX_HOME`. Outside one,
 //! an inherited `SHANTY_AGENT` is ignored, so a cron or service that merely
@@ -108,7 +108,10 @@ pub fn headers_from(
             }
         }),
         get("QUIPU_HOST").or_else(|| hostname().filter(|h| !h.is_empty())),
-        get("QUIPU_TASK").and_then(|value| task_header(&value)),
+        match get("QUIPU_TASK") {
+            Some(value) => task_header(&value),
+            None => super::command_context::task().map(str::to_string),
+        },
     ];
     FIELDS
         .iter()
@@ -270,6 +273,27 @@ pub fn apply_signed(mut req: ureq::Request) -> ureq::Request {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn parsed_command_task_is_absent_only_fallback() {
+        use clap::Parser;
+        let cli = super::super::cli::Cli::try_parse_from(["sd", "show", "private-item"]).unwrap();
+        let _scope = super::super::command_context::Scope::new(&cli.command);
+        assert_eq!(run(&[], None)["X-Quipu-Task"], "sd-show");
+        assert_eq!(
+            run(&[("QUIPU_TASK", "Exact-Work")], None)["X-Quipu-Task"],
+            "exact-work"
+        );
+        for invalid in ["", "bad task", "private/item"] {
+            assert!(!run(&[("QUIPU_TASK", invalid)], None).contains_key("X-Quipu-Task"));
+        }
+        let read: BTreeMap<_, _> = read_headers_from(|_| None, || None, "query")
+            .into_iter()
+            .collect();
+        assert_eq!(read["X-Quipu-Task"], "sd-show");
+        assert!(!read.contains_key("X-Quipu-Agent"));
+        assert!(!read.contains_key("X-Quipu-Session"));
+    }
 
     fn run(vars: &[(&str, &str)], host: Option<&str>) -> BTreeMap<&'static str, String> {
         let env: BTreeMap<String, String> = vars

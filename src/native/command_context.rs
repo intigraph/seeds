@@ -10,6 +10,30 @@ pub(super) fn source() -> &'static str {
     SOURCE.with(Cell::get)
 }
 
+/// Finite metric vocabulary; never copy an argument or environment value.
+pub(super) fn task_for_source(source: &str) -> &'static str {
+    match source {
+        "sd-show" => "sd-show",
+        "sd-list" => "sd-list",
+        "sd-ready" => "sd-ready",
+        "sd-search" => "sd-search",
+        "sd-stats" => "sd-stats",
+        "sd-count" => "sd-count",
+        "sd-create" => "sd-create",
+        "sd-update" => "sd-update",
+        "sd-close" => "sd-close",
+        "sd-comments" => "sd-comments",
+        "sd-msg" => "sd-msg",
+        "sd-where" => "sd-where",
+        "sd-info" => "sd-info",
+        _ => "sd-other",
+    }
+}
+
+pub(super) fn task() -> Option<&'static str> {
+    CLIENT_COMMAND.with(|slot| slot.get().map(|_| task_for_source(source())))
+}
+
 /// The metric label uses only the parsed top-level command. Library calls
 /// outside a CLI scope retain the historical producer label.
 pub(super) fn client() -> String {
@@ -75,6 +99,17 @@ impl Drop for Scope {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn task_fallback_is_finite_and_unknown_sources_share_one_bucket() {
+        for n in 0..1000 {
+            assert_eq!(task_for_source(&format!("private-{n}")), "sd-other");
+        }
+        assert_eq!(task(), None);
+        let cli = super::super::cli::Cli::try_parse_from(["sd", "show", "private-item"]).unwrap();
+        let _scope = Scope::new(&cli.command);
+        assert_eq!(task(), Some("sd-show"));
+    }
 
     #[test]
     fn metric_client_is_command_only_for_every_request_kind() {

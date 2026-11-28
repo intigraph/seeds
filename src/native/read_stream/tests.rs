@@ -555,7 +555,17 @@ fn demo_cli_push_projection_without_primary_queries() {
     primary.set_nonblocking(true).unwrap();
     // Positive control: this listener really observes the configured destination.
     let control = std::net::TcpStream::connect(primary.local_addr().unwrap()).unwrap();
-    let (observed, _) = primary.accept().unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    let observed = loop {
+        match primary.accept() {
+            Ok((peer, _)) => break peer,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(std::time::Instant::now() < until, "control accept timeout");
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("control accept failed: {error}"),
+        }
+    };
     drop(observed);
     drop(control);
     f.config.primary_url = format!("http://{}", primary.local_addr().unwrap());

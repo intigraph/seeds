@@ -771,13 +771,8 @@ impl Seed {
     /// ([`canonical_time`]).
     pub fn time_problems(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.issue_type == "ask"
-            && (self.unblocks.is_none() || self.default.is_none() || self.expires_at.is_none())
-        {
-            out.push(format!(
-                "{}: ask requires unblocks, default and expires_at",
-                self.id
-            ));
+        if self.issue_type == "ask" && (self.default.is_none() || self.expires_at.is_none()) {
+            out.push(format!("{}: ask requires default and expires_at", self.id));
         }
         if let Some(rank) = &self.rank {
             if crate::rank::parse(rank).is_err() {

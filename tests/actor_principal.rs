@@ -171,6 +171,26 @@ fn shared_host_key_observes_each_actor_without_replacing_it_and_enforce_refuses(
     let first = run("worker-a", None);
     let second = run("worker-b", None);
     let refused = run("worker-c", Some("enforce"));
+    // Optional Ask linkage must never weaken authenticated actor enforcement.
+    let before_unlinked = requests.lock().unwrap().len();
+    let unlinked_refused = command("worker-c", Some("enforce"))
+        .args([
+            "--type",
+            "ask",
+            "--default",
+            "No change",
+            "--expires-at",
+            "2026-12-09T00:00:00Z",
+        ])
+        .output()
+        .unwrap();
+    assert!(!unlinked_refused.status.success());
+    assert!(String::from_utf8_lossy(&unlinked_refused.stderr)
+        .contains("differs from the authenticated principal"));
+    // Identity discovery is permitted; an enforced mismatch must not send /update.
+    assert!(!requests.lock().unwrap()[before_unlinked..]
+        .iter()
+        .any(|(h, _)| h.starts_with("POST /update ")));
     let off = run("worker-d", Some("off"));
     let matching = run("host-principal", Some("enforce"));
     // Turning off attribution must never turn off strict authentication.

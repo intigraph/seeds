@@ -6056,3 +6056,66 @@ fn overseer_ask_requires_complete_valid_metadata() {
     .is_err());
     assert!(b.snapshot(None).unwrap().seeds.is_empty());
 }
+
+#[test]
+fn overseer_ask_without_an_epic_can_be_created_and_migrated() {
+    let mut b = backend();
+    let (ask, _) = engine::create(
+        &mut b,
+        &ctx(1),
+        &CreateReq {
+            title: "Choose a personal option".into(),
+            issue_type: Some("ask".into()),
+            default: Some("No change".into()),
+            expires_at: Some("2026-12-09T00:00:00Z".into()),
+            ..CreateReq::default()
+        },
+    )
+    .unwrap();
+    let task = mk(&mut b, "Personal choice to migrate", 2);
+    let (changed, _) = engine::update(
+        &mut b,
+        &ctx(3),
+        std::slice::from_ref(&task),
+        &UpdateReq {
+            issue_type: Some("ask".into()),
+            default: Some("Later".into()),
+            expires_at: Some("2026-12-09T00:00:00Z".into()),
+            ..UpdateReq::default()
+        },
+    )
+    .unwrap();
+    for id in [&ask.id, &changed[0].id] {
+        let snapshot = b.snapshot(None).unwrap();
+        let read = snapshot.get(id).unwrap();
+        assert_eq!(read.issue_type, "ask");
+        assert_eq!(read.unblocks, None);
+        assert_eq!(read.parent, None);
+        assert!(read.default.is_some() && read.expires_at.is_some());
+    }
+}
+
+#[test]
+fn overseer_unlinked_ask_still_requires_default_and_expiry_atomically() {
+    for (default, expires_at) in [(None, Some("2026-12-09T00:00:00Z")), (Some("Later"), None)] {
+        let mut b = backend();
+        let task = mk(&mut b, "Personal choice to migrate", 1);
+        let before = b.snapshot(None).unwrap();
+        let error = engine::update(
+            &mut b,
+            &ctx(2),
+            &[task],
+            &UpdateReq {
+                issue_type: Some("ask".into()),
+                default: default.map(str::to_owned),
+                expires_at: expires_at.map(str::to_owned),
+                ..UpdateReq::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.message.contains("ask requires"));
+        let after = b.snapshot(None).unwrap();
+        assert_eq!(after.tx, before.tx);
+        assert_eq!(after.seeds, before.seeds);
+    }
+}

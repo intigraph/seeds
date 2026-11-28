@@ -768,15 +768,21 @@ fn read_family_is_explicit_complete_and_never_a_write_allowlist() {
         assert!(!r.graph_iris().unwrap().contains(graph));
         let update = format!("INSERT DATA {{ GRAPH <{graph}> {{ <urn:s> <urn:p> 1 }} }}");
         let mode = r.graph_sets.as_ref().unwrap();
-        assert!(mode
+        let error = mode
             .commit(
                 &r,
                 &crate::backend::WriteBatch::default(),
                 &update,
                 "unused",
-                &[]
+                &[],
             )
-            .is_err());
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("write targets outside the three writable members"),
+            "{error:?}"
+        );
     }
     assert!(!s
         .seen

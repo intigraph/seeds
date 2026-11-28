@@ -2,7 +2,8 @@
 //!
 //! Who wrote a fact must be machine-readable. Beside the bounded `X-Quipu-Client: seeds/<command>` metric label,
 //! each request carries up to six headers from the environment. The task
-//! label is explicitly declared diagnostic metadata; no task is inferred:
+//! label is diagnostic metadata: an explicit declaration takes precedence over
+//! a bounded parsed-command fallback:
 //!
 //! | header            | first of                                                        |
 //! |-------------------|-----------------------------------------------------------------|
@@ -19,7 +20,8 @@
 //! names itself with the overrides, e.g. `QUIPU_AGENT=nightly-sync
 //! QUIPU_HARNESS=cron`.
 //!
-//! An empty variable counts as unset. A field that cannot be filled is
+//! An empty variable counts as unset except `QUIPU_TASK`: its presence suppresses
+//! the command fallback even when its value is invalid. A field that cannot be filled is
 //! OMITTED, never guessed. Values keep only printable ASCII (`0x21..=0x7e`
 //! and space), are trimmed of surrounding spaces and cut to 128 characters, so
 //! a header can never carry a CR/LF; a value left empty by that is omitted.
@@ -108,7 +110,8 @@ pub fn headers_from(
             }
         }),
         get("QUIPU_HOST").or_else(|| hostname().filter(|h| !h.is_empty())),
-        match get("QUIPU_TASK") {
+        // Presence, including an empty declaration, suppresses the fallback.
+        match env("QUIPU_TASK") {
             Some(value) => task_header(&value),
             None => super::command_context::task().map(str::to_string),
         },

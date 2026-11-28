@@ -3236,6 +3236,137 @@ fn list_filters_paginate_reverse_and_hide_deferred_like_br() {
 }
 
 #[test]
+fn close_requires_a_known_terminal_deploy_admission_and_is_atomic() {
+    for admission in [
+        serde_json::json!({"schema":"aegis.deploy-admission/v1", "phase":"planned"}),
+        serde_json::json!({"schema":"aegis.deploy-admission/v1", "phase":"inflight"}),
+        serde_json::json!({"schema":"aegis.deploy-admission/v1", "phase":"future"}),
+        serde_json::json!({"schema":"aegis.deploy-admission/v1"}),
+        serde_json::json!({"schema":"unknown/v2", "phase":"drained"}),
+        serde_json::json!({"phase":"cancelled"}),
+        serde_json::Value::Null,
+    ] {
+        let mut b = backend();
+        let ordinary = mk(&mut b, "ordinary", 1);
+        let operation = mk(&mut b, "operation", 2);
+        let context = serde_json::json!({"deploy_admission": admission}).to_string();
+        engine::update(
+            &mut b,
+            &ctx(3),
+            std::slice::from_ref(&operation),
+            &UpdateReq {
+                agent_context: Some(context.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for force in [false, true] {
+            let error = engine::close(
+                &mut b,
+                &ctx(4),
+                &[ordinary.clone(), operation.clone()],
+                Some("done"),
+                force,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Refused);
+            let after = b.snapshot(None).unwrap();
+            assert_eq!(after.get(&ordinary).unwrap().status, "open");
+            assert_eq!(after.get(&operation).unwrap().status, "open");
+            assert_eq!(
+                after.get(&operation).unwrap().agent_context.as_deref(),
+                Some(context.as_str())
+            );
+        }
+    }
+}
+
+#[test]
+fn a_marked_operation_without_admission_metadata_cannot_close() {
+    for context in [None, Some("{}"), Some("[]")] {
+        let mut b = backend();
+        let (seed, _) = engine::create(
+            &mut b,
+            &ctx(1),
+            &CreateReq {
+                title: "operation".into(),
+                labels: vec!["deploy-operation".into()],
+                agent_context: context.map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            engine::close(&mut b, &ctx(2), &[seed.id], Some("done"), true)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Refused
+        );
+    }
+}
+
+#[test]
+fn known_terminal_admissions_and_unrelated_contexts_can_close() {
+    for context in [
+        r#"{"deploy_admission":{"schema":"aegis.deploy-admission/v1","phase":"drained"}}"#,
+        r#"{"deploy_admission":{"schema":"aegis.deploy-admission/v1","phase":"cancelled"}}"#,
+        r#"{"instructions":"ordinary context"}"#,
+        "[]",
+    ] {
+        let mut b = backend();
+        let (seed, _) = engine::create(
+            &mut b,
+            &ctx(1),
+            &CreateReq {
+                title: "item".into(),
+                agent_context: Some(context.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (closed, _, _) =
+            engine::close(&mut b, &ctx(2), &[seed.id], Some("done"), false).unwrap();
+        assert_eq!(closed[0].status, "closed");
+    }
+}
+
+#[test]
+fn closing_updates_cannot_erase_an_open_admission_or_add_a_new_one() {
+    let mut b = backend();
+    let open = r#"{"deploy_admission":{"schema":"aegis.deploy-admission/v1","phase":"planned"}}"#;
+    let (operation, _) = engine::create(
+        &mut b,
+        &ctx(1),
+        &CreateReq {
+            title: "operation".into(),
+            agent_context: Some(open.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ordinary = mk(&mut b, "ordinary", 2);
+    for (id, context) in [(&operation.id, ""), (&ordinary, open)] {
+        assert_eq!(
+            engine::update(
+                &mut b,
+                &ctx(3),
+                std::slice::from_ref(id),
+                &UpdateReq {
+                    status: Some("closed".into()),
+                    agent_context: Some(context.into()),
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Refused
+        );
+        assert_eq!(b.snapshot(None).unwrap().get(id).unwrap().status, "open");
+    }
+}
+
+#[test]
 fn transition_comments_land_in_the_same_tx_and_only_on_changed_seeds() {
     let mut b = backend();
     let (x, y) = (mk(&mut b, "x", 1), mk(&mut b, "y", 2));

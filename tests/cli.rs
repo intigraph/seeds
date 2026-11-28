@@ -568,6 +568,39 @@ fn concurrent_creates_of_one_workflow_step_make_one_seed() {
 }
 
 #[test]
+fn close_refuses_an_open_deploy_admission_even_with_force() {
+    let sb = Sandbox::new("open-deploy-admission");
+    let id = sb
+        .ok(&["create", "operation", "--silent"])
+        .trim()
+        .to_string();
+    let context =
+        r#"{"deploy_admission":{"schema":"aegis.deploy-admission/v1","phase":"planned"}}"#;
+    sb.ok(&["update", &id, "--agent-context", context]);
+    let before = sb.json(&["show", &id]);
+    for args in [
+        vec!["close", &id, "--force", "--reason", "done"],
+        vec!["update", &id, "--status", "closed"],
+    ] {
+        let out = sb.run(&args);
+        assert_eq!(code(&out), 5, "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("deploy admission"));
+        let after = sb.json(&["show", &id]);
+        assert_eq!(after[0]["status"], "open");
+        assert_eq!(after[0]["agent_context"], before[0]["agent_context"]);
+    }
+    sb.ok(&[
+        "update",
+        &id,
+        "--force",
+        "--agent-context",
+        r#"{"deploy_admission":{"schema":"aegis.deploy-admission/v1","phase":"cancelled"}}"#,
+    ]);
+    sb.ok(&["close", &id, "--reason", "admission cancelled"]);
+    assert_eq!(sb.json(&["show", &id])[0]["status"], "closed");
+}
+
+#[test]
 fn close_records_how_a_seed_ended() {
     let sb = Sandbox::new("outcome");
     let a = sb.ok(&["create", "a", "--silent"]).trim().to_string();

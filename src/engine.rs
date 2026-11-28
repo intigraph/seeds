@@ -2482,6 +2482,10 @@ pub fn ready(b: &dyn Backend, ctx: &Ctx, req: &ReadyReq, at: Option<u64>) -> Res
         "oldest" => sort_seeds(&mut seeds, Some("created"))?,
         _ => sort_seeds(&mut seeds, Some(sort))?,
     }
+    if sort == "priority,rank" {
+        let boosted = crate::directive_rank::evidence(b, &seeds, at);
+        crate::directive_rank::order(&mut seeds, &boosted);
+    }
     let limit = req.limit.unwrap_or(0);
     let counts = if scoped {
         b.dependent_counts(&page_ids(&seeds, 0, limit))?

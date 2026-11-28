@@ -297,6 +297,12 @@ pub trait Backend {
         ))
     }
 
+    /// Optional bounded advisory evidence. Unsupported/error means no boost;
+    /// callers must never turn it into a failed ready listing.
+    fn directive_rank_query(&self, query: &str) -> Result<serde_json::Value> {
+        self.blocker_query(query, None, None)
+    }
+
     /// Seeds carrying external-blocker metadata. Remote implementations use
     /// indexed discovery; the local/wasm default retains its complete snapshot.
     fn blocker_snapshot(&self, at: Option<u64>) -> Result<Snapshot> {

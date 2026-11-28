@@ -153,11 +153,21 @@ fn probe(extra: &[(&str, &str)]) -> Vec<Headers> {
 }
 
 #[test]
-fn unknown_and_stale_context_stay_unknown_on_real_requests() {
+fn unknown_and_stale_callers_keep_bounded_parsed_task_on_real_requests() {
     for extra in [vec![], vec![("SHANTY_AGENT", "stale-crew")]] {
         for headers in probe(&extra) {
             assert!(!headers.contains_key("x-quipu-agent"));
+            assert_eq!(headers["x-quipu-task"], "sd-show");
+        }
+    }
+}
+
+#[test]
+fn explicit_empty_and_invalid_tasks_suppress_real_transport_fallback() {
+    for invalid in ["", "bad task", "private/item"] {
+        for headers in probe(&[("QUIPU_TASK", invalid)]) {
             assert!(!headers.contains_key("x-quipu-task"));
+            assert!(!headers.contains_key("x-quipu-agent"));
         }
     }
 }
@@ -188,6 +198,7 @@ fn explicit_and_known_harness_context_cross_real_transport() {
 fn outer_st_command_crosses_all_five_actual_cli_requests() {
     for headers in probe(&[("QUIPU_SOURCE", "st-anchor"), ("QUIPU_OPERATION", "show")]) {
         assert_eq!(headers["x-quipu-source"], "st-anchor");
+        assert_eq!(headers["x-quipu-task"], "sd-show");
         assert_eq!(headers["x-quipu-operation"], "show");
         assert!(!headers.contains_key("x-quipu-agent"));
     }

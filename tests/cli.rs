@@ -5,6 +5,9 @@
 // filesystem the core is barred from (clippy.toml).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+#[path = "../src/native/test_tcp.rs"]
+mod test_tcp;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -114,8 +117,12 @@ fn remote_export_at_refuses_before_http_or_artifact_creation() {
     let count = requests.clone();
     let server = std::thread::spawn(move || {
         while !stop.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
+            match test_tcp::accept_until(
+                &listener,
+                std::time::Instant::now() + Duration::from_secs(30),
+                || stop.load(Ordering::SeqCst),
+            ) {
+                Ok(Some((mut stream, _))) => {
                     count.fetch_add(1, Ordering::SeqCst);
                     stream
                         .set_read_timeout(Some(Duration::from_secs(1)))
@@ -126,9 +133,7 @@ fn remote_export_at_refuses_before_http_or_artifact_creation() {
                     let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                     let _ = stream.write_all(reply.as_bytes());
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                Ok(None) => break,
                 Err(e) => panic!("private listener: {e}"),
             }
         }
@@ -847,7 +852,13 @@ fn result_envelope_http_status_has_no_private_response_body() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let thread = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let (mut stream, _) = test_tcp::accept_until(
+                &listener,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                || false,
+            )
+            .unwrap()
+            .unwrap();
             let mut buf = [0u8; 4096];
             let _ = stream.read(&mut buf).unwrap();
             let body = "Bearer private-response-body";
@@ -899,7 +910,13 @@ fn result_envelope_malformed_remote_read_stays_failed() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let thread = std::thread::spawn(move || {
         for reply in ["ok", "private malformed response"] {
-            let (stream, _) = listener.accept().unwrap();
+            let (stream, _) = test_tcp::accept_until(
+                &listener,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                || false,
+            )
+            .unwrap()
+            .unwrap();
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                 .unwrap();
@@ -1497,7 +1514,11 @@ fn fake_release_server(status: &str, body: &str) -> String {
     let url = format!("http://{}/releases/latest", listener.local_addr().unwrap());
     let (status, body) = (status.to_string(), body.to_string());
     std::thread::spawn(move || {
-        if let Ok((mut s, _)) = listener.accept() {
+        if let Ok(Some((mut s, _))) = test_tcp::accept_until(
+            &listener,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            || false,
+        ) {
             let mut buf = [0u8; 4096];
             let _ = s.read(&mut buf);
             let _ = write!(
@@ -3067,13 +3088,13 @@ impl SlowSearchServer {
         let delayed_queries = Arc::new(AtomicUsize::new(0));
         let thread = std::thread::spawn(move || {
             while !halt.load(Ordering::SeqCst) {
-                let (mut stream, _) = match listener.accept() {
-                    Ok(pair) => pair,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                        continue;
-                    }
-                    Err(e) => panic!("mock search listener: {e}"),
+                let Some((mut stream, _)) = test_tcp::accept_until(
+                    &listener,
+                    std::time::Instant::now() + std::time::Duration::from_secs(30),
+                    || halt.load(Ordering::SeqCst),
+                )
+                .unwrap() else {
+                    break;
                 };
                 let seen = seen.clone();
                 let delayed_queries = delayed_queries.clone();
@@ -4141,15 +4162,9 @@ fn retained_history_cli_preserves_wire_and_known_comment_selection() {
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut paths = Vec::new();
             while paths.len() < 3 {
-                let (mut stream, _) = match listener.accept() {
-                    Ok(value) => value,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "missing CLI request");
-                        std::thread::sleep(Duration::from_millis(5));
-                        continue;
-                    }
-                    Err(e) => panic!("listener: {e}"),
-                };
+                let (mut stream, _) = test_tcp::accept_until(&listener, deadline, || false)
+                    .unwrap()
+                    .unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();

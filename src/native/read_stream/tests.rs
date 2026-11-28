@@ -512,7 +512,7 @@ fn replication_wire_uses_only_dedicated_bearer_and_does_not_follow_redirects() {
         let mut paths = Vec::new();
         for response in ["HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
             format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")] {
-            let (mut peer,_)=listener.accept().unwrap();
+            let (mut peer,_)=crate::native::test_tcp::accept_until(&listener, std::time::Instant::now()+Duration::from_secs(2), || false).unwrap().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut request=BufReader::new(peer.try_clone().unwrap());
             let mut headers=String::new();
@@ -556,16 +556,9 @@ fn demo_cli_push_projection_without_primary_queries() {
     // Positive control: this listener really observes the configured destination.
     let control = std::net::TcpStream::connect(primary.local_addr().unwrap()).unwrap();
     let until = std::time::Instant::now() + Duration::from_secs(2);
-    let observed = loop {
-        match primary.accept() {
-            Ok((peer, _)) => break peer,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(std::time::Instant::now() < until, "control accept timeout");
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("control accept failed: {error}"),
-        }
-    };
+    let (observed, _) = crate::native::test_tcp::accept_until(&primary, until, || false)
+        .unwrap()
+        .unwrap();
     drop(observed);
     drop(control);
     f.config.primary_url = format!("http://{}", primary.local_addr().unwrap());
@@ -921,8 +914,12 @@ fn replication_http_budget_covers_stream_and_challenge_dispatch() {
     let worker = std::thread::spawn(move || {
         let mut paths = Vec::new();
         loop {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
+            match crate::native::test_tcp::accept_until(
+                &listener,
+                std::time::Instant::now() + Duration::from_secs(30),
+                || stop.load(Ordering::Acquire),
+            ) {
+                Ok(Some((mut stream, _))) => {
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
@@ -942,12 +939,7 @@ fn replication_http_budget_covers_stream_and_challenge_dispatch() {
                         )
                         .unwrap();
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if stop.load(Ordering::Acquire) {
-                        return paths;
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
+                Ok(None) => return paths,
                 Err(e) => panic!("loopback accept failed: {e}"),
             }
         }

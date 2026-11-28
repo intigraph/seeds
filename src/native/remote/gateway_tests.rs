@@ -10,7 +10,13 @@ pub(super) fn server(
     let worker = std::thread::spawn(move || {
         let mut requests = Vec::new();
         for (code, body) in replies {
-            let (stream, _) = listener.accept().unwrap();
+            let (stream, _) = crate::native::test_tcp::accept_until(
+                &listener,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                || false,
+            )
+            .unwrap()
+            .unwrap();
             let mut reader = BufReader::new(stream);
             let mut first = String::new();
             reader.read_line(&mut first).unwrap();
@@ -389,7 +395,13 @@ fn signed_identity_checks_binding_and_never_sends_declared_actor() {
             // /health and /identity.
             let stats = r#"{"store_id":"urn:uuid:gateway-fixture"}"#.to_string();
             for body in [stats, "ok".to_string(), value.to_string()] {
-                let (stream, _) = listener.accept().unwrap();
+                let (stream, _) = crate::native::test_tcp::accept_until(
+                    &listener,
+                    std::time::Instant::now() + std::time::Duration::from_secs(30),
+                    || false,
+                )
+                .unwrap()
+                .unwrap();
                 let mut reader = BufReader::new(stream);
                 let mut headers = String::new();
                 let mut length = 0;
@@ -487,11 +499,14 @@ fn an_unusable_stats_refuses_before_anything_is_signed() {
         let worker = std::thread::spawn(move || {
             let mut captured = Vec::new();
             while !worker_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let Ok((stream, _)) = listener.accept() else {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                    continue;
+                let Some((stream, _)) = crate::native::test_tcp::accept_until(
+                    &listener,
+                    std::time::Instant::now() + std::time::Duration::from_secs(30),
+                    || worker_stop.load(std::sync::atomic::Ordering::Relaxed),
+                )
+                .unwrap() else {
+                    break;
                 };
-                stream.set_nonblocking(false).unwrap();
                 let mut reader = BufReader::new(stream);
                 let mut headers = String::new();
                 loop {
@@ -639,7 +654,13 @@ fn signed_reads_declare_source_and_operation_but_never_the_actor() {
             r#"{"results":{"bindings":[]}}"#,
         ];
         for body in bodies {
-            let (stream, _) = listener.accept().unwrap();
+            let (stream, _) = crate::native::test_tcp::accept_until(
+                &listener,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                || false,
+            )
+            .unwrap()
+            .unwrap();
             let mut reader = BufReader::new(stream);
             let mut headers = String::new();
             let mut length = 0;

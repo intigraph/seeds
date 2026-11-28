@@ -78,7 +78,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("https://{host}:{}", listener.local_addr().unwrap().port());
         let worker = thread::spawn(move || {
-            let (socket, _) = listener.accept().unwrap();
+            let (socket, _) = crate::native::test_tcp::accept_until(
+                &listener,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                || false,
+            )
+            .unwrap()
+            .unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();

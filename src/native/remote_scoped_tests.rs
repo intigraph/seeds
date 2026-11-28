@@ -1256,7 +1256,13 @@ fn owner_ready_discovery_errors_never_become_an_empty_ready_set() {
             // Health once, then exhaust the bounded transient-read retries.
             let requests = if status.starts_with("503") { 6 } else { 2 };
             for number in 0..requests {
-                let (mut stream, _) = listener.accept().unwrap();
+                let (mut stream, _) = crate::native::test_tcp::accept_until(
+                    &listener,
+                    std::time::Instant::now() + std::time::Duration::from_secs(30),
+                    || false,
+                )
+                .unwrap()
+                .unwrap();
                 let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();

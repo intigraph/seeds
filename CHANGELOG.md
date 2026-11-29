@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.8] - 2026-11-29
+
+### Added
+
+- Opt-in graph-set client with durable attempt recovery (#356) ([2df98fa](https://github.com/scbrown/seeds/commit/2df98fad07022bb90cc7232187904dc26a44d3f4))
+
+### Fixed
+
+- *(graph-sets)* Consume verified zero-change terminal attempts ([0169b34](https://github.com/scbrown/seeds/commit/0169b34e8f9dc77b3c95d04d0eb079f67b0b1705))
+
 ## [0.31.7] - 2026-11-28
 
 ### Added

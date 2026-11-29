@@ -246,6 +246,27 @@ fn missing_expired_disconnected_and_changed_bindings_never_return_an_empty_board
 }
 
 #[test]
+fn accepted_ipc_waits_for_delayed_frame_without_blocking_the_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("delayed.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut client = UnixStream::connect(&path).unwrap();
+    let (mut accepted, _) = listener.accept().unwrap();
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        send(&mut client, &json!({"delayed": "complete"}), MAX_REQUEST).unwrap();
+    });
+    // On Darwin this stream inherits nonblocking mode from the listener.
+    // The production setup must wait for the actual frame, not refuse at once.
+    timeout(&accepted).unwrap();
+    let value: Value = receive(&mut accepted, MAX_REQUEST).unwrap();
+    assert_eq!(value, json!({"delayed": "complete"}));
+    writer.join().unwrap();
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+}
+
+#[test]
 fn actual_private_ipc_preserves_json_and_charges_client_roundtrip() {
     let mut f = Fixture::new();
     f.prove(1, 3);

@@ -342,6 +342,9 @@ fn receive<T: serde::de::DeserializeOwned>(stream: &mut UnixStream, limit: usize
     decode(&bytes)
 }
 fn timeout(stream: &UnixStream) -> Result<()> {
+    // Darwin inherits O_NONBLOCK from the polling listener; timeouts alone
+    // do not clear it. Each accepted IPC connection reads bounded frames.
+    io(stream.set_nonblocking(false))?;
     io(stream.set_read_timeout(Some(IO_TIMEOUT)))?;
     io(stream.set_write_timeout(Some(IO_TIMEOUT)))
 }

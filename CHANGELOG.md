@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.9] - 2026-11-29
+
+### Added
+
+- *(diagnostics)* Split list backend and local render timing (#376) ([ef37227](https://github.com/scbrown/seeds/commit/ef3722794a62487d67d0f2c6b4921ed609f1f637))
+
 ## [0.31.8] - 2026-11-29
 
 ### Added

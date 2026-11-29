@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.7] - 2026-11-28
+
+### Added
+
+- Opt in to background Quipu reads with bounded backoff (#372) ([196fb44](https://github.com/scbrown/seeds/commit/196fb44a0e7e0d4593aec0b30610e0953aa184ed))
+
+### Fixed
+
+- Refuse closing items with non-terminal deploy admissions (#369) ([6da6592](https://github.com/scbrown/seeds/commit/6da65920d81a4001a380a8572f38b0d399a62c68))
+
 ## [0.31.6] - 2026-11-28
 
 ### Added

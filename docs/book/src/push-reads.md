@@ -174,6 +174,16 @@ decoding. `observed_ms` also includes local reply validation. A stage not reache
 is `unknown`. These are elapsed wall spans and include descheduling, not just
 CPU time. The client interval excludes command startup and configuration reads.
 
+A slow or failed `list` also emits `list_phase_span`, limited to one line per
+minute per process. `backend_query_ms` sums the original backend read calls,
+including transport (for remote backends), query evaluation and response
+materialization. For a local replica it measures local backend work, not an HTTP
+round trip. `local_render_ms` is the rest of the list operation, including local
+filtering, sorting and output formatting. These non-overlapping wall spans help
+separate backend work from local work; backend time is not pure network latency.
+Failures keep their original result and the span contains only timings and a
+`failed` flag. No command arguments or query bodies are logged.
+
 These observations do not change the IPC envelope, retry a refusal, or relax
 the maximum 5000 ms freshness bound. They are sampled diagnostics, not a count
 of every request or a correlated source-transaction trace. A natural observation

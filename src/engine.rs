@@ -3163,6 +3163,12 @@ pub fn update(
             s.labels.remove(&l);
         }
         if let Some(st) = &status {
+            if st == "closed" {
+                // Metadata edits in this same request cannot erase an open
+                // admission, or add one to an item being closed.
+                require_terminal_deploy_admission(before)?;
+                require_terminal_deploy_admission(&s)?;
+            }
             set_status(&mut s, st, &ctx.now, None);
         }
         if req.claim || status.as_deref() == Some("in_progress") {
@@ -4463,6 +4469,48 @@ fn set_status_as(
     s.status = status.to_string();
 }
 
+/// An admission remains live independently of its tracker's lifecycle.
+fn require_terminal_deploy_admission(seed: &Seed) -> Result<()> {
+    let marked = seed.labels.contains("deploy-operation");
+    let refused = |detail: &str| {
+        SdError::refused(format!(
+            "{}: deploy admission {detail}; resolve or cancel it before closing. \
+             Closing an item does not release its admission. Nothing was written.",
+            seed.id
+        ))
+    };
+    let Some(raw) = seed
+        .agent_context
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return if marked {
+            Err(refused("is UNKNOWN (missing agent context)"))
+        } else {
+            Ok(())
+        };
+    };
+    let context: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| refused("is UNKNOWN (invalid agent context)"))?;
+    let Some(admission) = context.get("deploy_admission") else {
+        return if marked {
+            Err(refused("is UNKNOWN (missing deploy_admission record)"))
+        } else {
+            Ok(())
+        };
+    };
+    if admission.get("schema").and_then(serde_json::Value::as_str)
+        != Some("aegis.deploy-admission/v1")
+    {
+        return Err(refused("has an UNKNOWN schema"));
+    }
+    match admission.get("phase").and_then(serde_json::Value::as_str) {
+        Some("drained" | "cancelled") => Ok(()),
+        Some(phase) => Err(refused(&format!("phase {phase:?} is not terminal"))),
+        None => Err(refused("phase is UNKNOWN")),
+    }
+}
+
 /// `sd close`: all named seeds close in one transaction, or none do. A seed
 /// with open `blocks` dependencies is refused unless `force`.
 pub fn close(
@@ -4506,6 +4554,7 @@ pub fn close_as(
             warnings.push(format!("{id} was already closed; left unchanged"));
             continue;
         }
+        require_terminal_deploy_admission(before)?;
         let blockers = snap.open_blockers(before);
         if !blockers.is_empty() && !force {
             return Err(SdError::refused(format!(

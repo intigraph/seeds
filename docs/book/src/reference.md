@@ -211,3 +211,15 @@ added by this output mode.
 When present it retains the native write operation IRI, provenance graph and
 item IDs, without field differences or bodies. This is separate from the new
 per-invocation `operation_id`; use the persisted witness for exact reconciliation.
+
+### Connection metadata reuse
+
+Within one process, connections using default trust roots may reuse a verified
+store signing audience for at most 30 seconds (up to 64 endpoints). A configured
+store pin is still checked on every connection. Custom trust roots always fetch
+the audience again. This cache contains no credentials or authenticated identity.
+A replaced store rejects requests signed for the previous audience.
+
+Health checks, replica staleness and authenticated identity remain live. The
+cache does not reuse freshness answers or suppress a refusal, and does not
+persist across separate command invocations.

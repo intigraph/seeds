@@ -2,6 +2,44 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.7] - 2026-11-28
+
+### Added
+
+- Opt in to background Quipu reads with bounded backoff (#372) ([196fb44](https://github.com/scbrown/seeds/commit/196fb44a0e7e0d4593aec0b30610e0953aa184ed))
+
+### Fixed
+
+- Refuse closing items with non-terminal deploy admissions (#369) ([6da6592](https://github.com/scbrown/seeds/commit/6da65920d81a4001a380a8572f38b0d399a62c68))
+
+## [0.31.6] - 2026-11-28
+
+### Added
+
+- *(metrics)* Use finite command task fallback when absent (#360) ([ea82058](https://github.com/scbrown/seeds/commit/ea82058b616f099f568bc979bcb99fe18d8f0dc2))
+
+## [0.31.5] - 2026-11-28
+
+### Perf
+
+- *(remote)* Cache process-local signing audiences (#365) ([df5e656](https://github.com/scbrown/seeds/commit/df5e6564c5cfa98eb82c75a432200e888bc39da9))
+
+## [0.31.4] - 2026-11-28
+
+### Fixed
+
+- *(asks)* Allow personal decisions without an epic link ([fa6a10e](https://github.com/scbrown/seeds/commit/fa6a10e9b5da53b3eca55e07180dc594c6c9d1cf))
+
+## [0.31.3] - 2026-11-28
+
+### Fixed
+
+- *(native)* Classify and journal reader refusals (#358) ([480d9a8](https://github.com/scbrown/seeds/commit/480d9a842697db93f9cb9a24b4c76cb64531eb69))
+
+### Perf
+
+- *(remote)* Avoid per-row graph counts in ready (#357) ([72ee6f5](https://github.com/scbrown/seeds/commit/72ee6f51b307c14c6e8cf95cae7138b196997642))
+
 ## [0.31.2] - 2026-11-28
 
 ### Documentation

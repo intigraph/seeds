@@ -155,6 +155,14 @@ busy error in the query-timeout class (`"quipu query timed out: ..."`, details
 on a timeout does so here too; it is never a refusal. A write answered 429 is
 not replayed: nothing was written, and the error carries `http_status: 429`.
 
+Non-interactive pollers can opt in with `SEEDS_PRIORITY=background`. Quipu
+reads then carry `X-Quipu-Priority: background`; writes never carry it.
+Background reads retry **once** on 429, or on 503/408 with `Retry-After`,
+using the same delta-seconds/HTTP-date parser and 5 s wait cap. An absent or
+invalid 429 delay waits 1 s. A second busy answer is an error (UNKNOWN), never
+an empty result. Unset or unrecognized priority keeps interactive behavior.
+This setting does not enable server shedding or configure any poller.
+
 A comment is its own entity, `https://seeds.local/item/<id>/comment/<n>`, typed
 `schema:Comment`, with `schema:parentItem` (the seed), `schema:position`
 (1-based), `schema:author` (a principal IRI), `schema:text` and

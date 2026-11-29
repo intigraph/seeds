@@ -30,6 +30,8 @@ mod retained_history_cli;
 mod show;
 pub mod store;
 pub mod stream_projection;
+#[cfg(test)]
+pub(crate) mod test_tcp;
 pub mod transfer;
 
 use serde_json::Value as Json;

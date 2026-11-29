@@ -1,6 +1,9 @@
 #![cfg(feature = "native")]
 // Native CLI fixtures require process/filesystem APIs forbidden to the core.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+#[path = "../src/native/test_tcp.rs"]
+mod test_tcp;
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -193,33 +196,28 @@ fn slow_server_is_partial_under_one_second_and_worker_is_reaped() {
     let (send, recv) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
         let start = Instant::now();
-        while start.elapsed().as_secs() < 3 {
-            match socket.accept() {
-                Ok((mut conn, _)) => {
-                    conn.set_read_timeout(Some(std::time::Duration::from_secs(1)))
-                        .unwrap();
-                    let mut request = Vec::new();
-                    while !request.ends_with(b"\r\n\r\n") {
-                        let mut byte = [0];
-                        assert_eq!(conn.read(&mut byte).unwrap(), 1);
-                        request.push(byte[0]);
-                        assert!(request.len() < 4096);
-                    }
-                    send.send(String::from_utf8(request).unwrap()).unwrap();
-                    std::thread::sleep(std::time::Duration::from_millis(900));
+        match test_tcp::accept_until(&socket, start + std::time::Duration::from_secs(3), || false) {
+            Ok(Some((mut conn, _))) => {
+                conn.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
                     let mut byte = [0];
-                    assert_eq!(
-                        conn.read(&mut byte).unwrap(),
-                        0,
-                        "deadline must close the worker connection"
-                    );
-                    return;
+                    assert_eq!(conn.read(&mut byte).unwrap(), 1);
+                    request.push(byte[0]);
+                    assert!(request.len() < 4096);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(5))
-                }
-                Err(e) => panic!("{e}"),
+                send.send(String::from_utf8(request).unwrap()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(900));
+                let mut byte = [0];
+                assert_eq!(
+                    conn.read(&mut byte).unwrap(),
+                    0,
+                    "deadline must close the worker connection"
+                );
             }
+            Ok(None) => unreachable!("fixture has no stop flag"),
+            Err(e) => panic!("{e}"),
         }
     });
     let start = Instant::now();
@@ -267,8 +265,12 @@ fn healthy_remote_summary_uses_only_read_endpoints_and_the_configured_graph() {
     let seen = requests.clone();
     let server = std::thread::spawn(move || {
         while !done.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((mut conn, _)) => {
+            match test_tcp::accept_until(
+                &listener,
+                Instant::now() + std::time::Duration::from_secs(30),
+                || done.load(Ordering::SeqCst),
+            ) {
+                Ok(Some((mut conn, _))) => {
                     conn.set_read_timeout(Some(std::time::Duration::from_secs(2)))
                         .unwrap();
                     let mut header = Vec::new();
@@ -317,9 +319,7 @@ fn healthy_remote_summary_uses_only_read_endpoints_and_the_configured_graph() {
                     let body = response.to_string();
                     let _=write!(conn,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(2))
-                }
+                Ok(None) => break,
                 Err(e) => panic!("{e}"),
             }
         }

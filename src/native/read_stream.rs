@@ -28,6 +28,8 @@ use std::{
 };
 
 mod query_scope;
+mod refusals;
+mod spans;
 mod transport;
 
 #[derive(Serialize, Deserialize)]
@@ -368,7 +370,9 @@ pub fn read(cli: &Cli, cfg: &Resolved, ctx: &Ctx, path: &Path) -> Result<Outcome
         return Err(unknown("socket is not private to its admitted UID"));
     }
     let started = Instant::now();
+    let mut span = spans::Client::new(cli.command.name(), started);
     let mut stream = io(UnixStream::connect(&c.socket))?;
+    span.connected();
     timeout(&stream)?;
     io(stream.set_read_timeout(Some(reply_timeout(cfg.read_park_ms))))?;
     send(
@@ -391,6 +395,7 @@ pub fn read(cli: &Cli, cfg: &Resolved, ctx: &Ctx, path: &Path) -> Result<Outcome
         MAX_REQUEST,
     )?;
     let reply: std::result::Result<Reply, String> = receive(&mut stream, MAX_REPLY)?;
+    span.replied();
     let mut reply = reply.map_err(|reason| relayed_refusal(&reason))?;
     let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if reply.version != 1
@@ -422,6 +427,7 @@ pub fn read(cli: &Cli, cfg: &Resolved, ctx: &Ctx, path: &Path) -> Result<Outcome
         reply.result.stderr.push('\n');
     }
     reply.result.stderr.push_str(&notice);
+    span.succeeded();
     Ok(reply.result)
 }
 
@@ -894,6 +900,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
     let mut parked: ParkQueue<(UnixStream, Request)> = ParkQueue::default();
     let mut parked_total: u64 = 0;
     let mut stats_at: u64 = 0;
+    let mut refusals = refusals::Refusals::default();
     loop {
         let (now, changed) = clock.sample();
         if changed {
@@ -982,6 +989,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                     &mut clock,
                     since,
                     waited,
+                    &mut refusals,
                 );
             }
             // A long park outlives one proof: keep asking, inside the
@@ -997,6 +1005,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
         }
         if now.saturating_sub(stats_at) >= STATS_EVERY_MS {
             stats_at = now;
+            eprintln!("sd read-stream: {}", refusals.counters());
             eprintln!(
                 "sd read-stream: challenges scheduled={} on_demand={} parked_reads={} as_of_fallbacks={} (since start) {}",
                 live.scheduled_sent,
@@ -1024,7 +1033,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                     Err(e) => {
                         let _ = send(
                             &mut stream,
-                            &Err::<Reply, _>(refusal_reason(&e.message)),
+                            &Err::<Reply, _>(refusals.report(accepted, &e.message)),
                             MAX_REPLY,
                         );
                     }
@@ -1070,6 +1079,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                                 &mut clock,
                                 accepted,
                                 0,
+                                &mut refusals,
                             );
                         }
                     }
@@ -1224,11 +1234,13 @@ fn answer(
     clock: &mut Clock,
     since: u64,
     waited: u64,
+    refusals: &mut refusals::Refusals,
 ) {
     let (now, changed) = clock.sample();
     if changed {
         board.clock_discontinuity();
     }
+    let category = spans::category(&request.command);
     let budget = request.max_ms;
     let result = render(board, c, cfg, request, now);
     let (after, changed) = clock.sample();
@@ -1265,7 +1277,18 @@ fn answer(
                 ))
             }
         });
-    let _ = send(stream, &result, MAX_REPLY);
+    let result = result.map_err(|reason| refusals.report(after, &reason));
+    let failed = result.is_err();
+    let sending = Instant::now();
+    let sent = send(stream, &result, MAX_REPLY);
+    refusals.spans.report(
+        after,
+        category,
+        now.saturating_sub(since),
+        after.saturating_sub(now),
+        spans::millis(sending.elapsed()),
+        failed || sent.is_err(),
+    );
 }
 
 #[cfg(test)]

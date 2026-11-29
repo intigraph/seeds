@@ -2,7 +2,8 @@
 //!
 //! Who wrote a fact must be machine-readable. Beside the bounded `X-Quipu-Client: seeds/<command>` metric label,
 //! each request carries up to six headers from the environment. The task
-//! label is explicitly declared diagnostic metadata; no task is inferred:
+//! label is diagnostic metadata: an explicit declaration takes precedence over
+//! a bounded parsed-command fallback:
 //!
 //! | header            | first of                                                        |
 //! |-------------------|-----------------------------------------------------------------|
@@ -11,7 +12,7 @@
 //! | `X-Quipu-Model`   | `QUIPU_MODEL`; `SHANTY_MODEL`                                   |
 //! | `X-Quipu-Session` | `QUIPU_SESSION`; the harness's own: `CODEX_SESSION_ID` then `CODEX_THREAD_ID` in a Codex session, else `CLAUDE_CODE_SESSION_ID` |
 //! | `X-Quipu-Host`    | `QUIPU_HOST`; the machine's hostname                            |
-//! | `X-Quipu-Task`    | explicit valid `QUIPU_TASK` only; no inferred task              |
+//! | `X-Quipu-Task`    | explicit valid `QUIPU_TASK`; absent only: finite CLI verb       |
 //!
 //! An agent session is `CLAUDECODE=1` or a non-empty `CODEX_HOME`. Outside one,
 //! an inherited `SHANTY_AGENT` is ignored, so a cron or service that merely
@@ -19,7 +20,8 @@
 //! names itself with the overrides, e.g. `QUIPU_AGENT=nightly-sync
 //! QUIPU_HARNESS=cron`.
 //!
-//! An empty variable counts as unset. A field that cannot be filled is
+//! An empty variable counts as unset except `QUIPU_TASK`: its presence suppresses
+//! the command fallback even when its value is invalid. A field that cannot be filled is
 //! OMITTED, never guessed. Values keep only printable ASCII (`0x21..=0x7e`
 //! and space), are trimmed of surrounding spaces and cut to 128 characters, so
 //! a header can never carry a CR/LF; a value left empty by that is omitted.
@@ -108,7 +110,11 @@ pub fn headers_from(
             }
         }),
         get("QUIPU_HOST").or_else(|| hostname().filter(|h| !h.is_empty())),
-        get("QUIPU_TASK").and_then(|value| task_header(&value)),
+        // Presence, including an empty declaration, suppresses the fallback.
+        match env("QUIPU_TASK") {
+            Some(value) => task_header(&value),
+            None => super::command_context::task().map(str::to_string),
+        },
     ];
     FIELDS
         .iter()
@@ -209,8 +215,17 @@ pub fn read_declarations_from(
     ]
 }
 
+fn read_priority(req: ureq::Request) -> ureq::Request {
+    if super::config::background_reads() {
+        req.set("X-Quipu-Priority", "background")
+    } else {
+        req
+    }
+}
+
 /// Apply read metadata only. Writer provenance/signatures use `apply` unchanged.
 pub fn apply_read(mut req: ureq::Request, operation: &str) -> ureq::Request {
+    req = read_priority(req);
     req = req.set("X-Quipu-Client", &super::command_context::client());
     // Preserve the writer's legacy first-request snapshot, even when that
     // request is a read. Read declarations remain separate from that snapshot.
@@ -230,6 +245,7 @@ pub fn apply_read(mut req: ureq::Request, operation: &str) -> ureq::Request {
 /// [`apply_signed`]); the signature covers method, path, content type and
 /// body, so these diagnostic headers do not alter it.
 pub fn apply_signed_read(mut req: ureq::Request, operation: &str) -> ureq::Request {
+    req = read_priority(req);
     for (name, value) in signed_read_headers_from(
         |k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned()),
         operation,
@@ -270,6 +286,27 @@ pub fn apply_signed(mut req: ureq::Request) -> ureq::Request {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn parsed_command_task_is_absent_only_fallback() {
+        use clap::Parser;
+        let cli = super::super::cli::Cli::try_parse_from(["sd", "show", "private-item"]).unwrap();
+        let _scope = super::super::command_context::Scope::new(&cli.command);
+        assert_eq!(run(&[], None)["X-Quipu-Task"], "sd-show");
+        assert_eq!(
+            run(&[("QUIPU_TASK", "Exact-Work")], None)["X-Quipu-Task"],
+            "exact-work"
+        );
+        for invalid in ["", "bad task", "private/item"] {
+            assert!(!run(&[("QUIPU_TASK", invalid)], None).contains_key("X-Quipu-Task"));
+        }
+        let read: BTreeMap<_, _> = read_headers_from(|_| None, || None, "query")
+            .into_iter()
+            .collect();
+        assert_eq!(read["X-Quipu-Task"], "sd-show");
+        assert!(!read.contains_key("X-Quipu-Agent"));
+        assert!(!read.contains_key("X-Quipu-Session"));
+    }
 
     fn run(vars: &[(&str, &str)], host: Option<&str>) -> BTreeMap<&'static str, String> {
         let env: BTreeMap<String, String> = vars

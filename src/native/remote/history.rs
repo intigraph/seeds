@@ -1,6 +1,6 @@
 //! Explicit retained MAIN fact history, never a composed version-history proof.
 //! The caller supplies trusted source lineage. Responses cannot enroll a source.
-use super::{quipu_read_request, RemoteBackend};
+use super::{background_read_until, quipu_read_request, RemoteBackend};
 use crate::error::{ErrorKind, Result, SdError};
 use serde::Serialize;
 use serde_json::Value;
@@ -260,12 +260,15 @@ impl RemoteBackend {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| invalid("deadline"))?;
-        let version = quipu_read_request(
-            self.agent.get(&format!("{}/version", self.base)),
-            "history-version",
+        let version = background_read_until(
+            quipu_read_request(
+                self.agent.get(&format!("{}/version", self.base)),
+                "history-version",
+            )
+            .timeout(remaining(deadline)?),
+            None,
+            deadline,
         )
-        .timeout(remaining(deadline)?)
-        .call()
         .map_err(http_error)?;
         let advertised: Value =
             serde_json::from_slice(&bounded(version.into_reader(), 65536, deadline)?)
@@ -277,13 +280,16 @@ impl RemoteBackend {
             return Err(invalid("contract not advertised"));
         }
         let body = serde_json::to_vec(request).map_err(|_| invalid("request JSON"))?;
-        let response = quipu_read_request(
-            self.agent.post(&format!("{}/entity_history", self.base)),
-            "history",
+        let response = background_read_until(
+            quipu_read_request(
+                self.agent.post(&format!("{}/entity_history", self.base)),
+                "history",
+            )
+            .timeout(remaining(deadline)?)
+            .set("Content-Type", "application/json"),
+            Some(&body),
+            deadline,
         )
-        .timeout(remaining(deadline)?)
-        .set("Content-Type", "application/json")
-        .send_bytes(&body)
         .map_err(http_error)?;
         let history = validate_response(
             request,
@@ -482,15 +488,10 @@ mod wire_tests {
             let expected = if advertised { 3 } else { 2 };
             let deadline = Instant::now() + Duration::from_secs(5);
             while seen.len() < expected {
-                let (mut stream, _) = match listener.accept() {
-                    Ok(pair) => pair,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "missing expected client request");
-                        thread::sleep(Duration::from_millis(5));
-                        continue;
-                    }
-                    Err(e) => panic!("fixture accept: {e}"),
-                };
+                let (mut stream, _) =
+                    crate::native::test_tcp::accept_until(&listener, deadline, || false)
+                        .unwrap()
+                        .unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();

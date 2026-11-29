@@ -2,6 +2,9 @@
 #![cfg(feature = "native")]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+#[path = "../src/native/test_tcp.rs"]
+mod test_tcp;
+
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -46,13 +49,13 @@ fn shared_host_key_observes_each_actor_without_replacing_it_and_enforce_refuses(
     let captured = requests.clone();
     let worker = std::thread::spawn(move || {
         while !worker_stop.load(Ordering::Relaxed) {
-            let (stream, _) = match listener.accept() {
-                Ok(v) => v,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                    continue;
-                }
-                Err(e) => panic!("accept: {e}"),
+            let Some((stream, _)) = test_tcp::accept_until(
+                &listener,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                || worker_stop.load(Ordering::Relaxed),
+            )
+            .unwrap() else {
+                break;
             };
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -171,6 +174,26 @@ fn shared_host_key_observes_each_actor_without_replacing_it_and_enforce_refuses(
     let first = run("worker-a", None);
     let second = run("worker-b", None);
     let refused = run("worker-c", Some("enforce"));
+    // Optional Ask linkage must never weaken authenticated actor enforcement.
+    let before_unlinked = requests.lock().unwrap().len();
+    let unlinked_refused = command("worker-c", Some("enforce"))
+        .args([
+            "--type",
+            "ask",
+            "--default",
+            "No change",
+            "--expires-at",
+            "2026-12-09T00:00:00Z",
+        ])
+        .output()
+        .unwrap();
+    assert!(!unlinked_refused.status.success());
+    assert!(String::from_utf8_lossy(&unlinked_refused.stderr)
+        .contains("differs from the authenticated principal"));
+    // Identity discovery is permitted; an enforced mismatch must not send /update.
+    assert!(!requests.lock().unwrap()[before_unlinked..]
+        .iter()
+        .any(|(h, _)| h.starts_with("POST /update ")));
     let off = run("worker-d", Some("off"));
     let matching = run("host-principal", Some("enforce"));
     // Turning off attribution must never turn off strict authentication.

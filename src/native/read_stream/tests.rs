@@ -512,7 +512,7 @@ fn replication_wire_uses_only_dedicated_bearer_and_does_not_follow_redirects() {
         let mut paths = Vec::new();
         for response in ["HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
             format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")] {
-            let (mut peer,_)=listener.accept().unwrap();
+            let (mut peer,_)=crate::native::test_tcp::accept_until(&listener, std::time::Instant::now()+Duration::from_secs(2), || false).unwrap().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut request=BufReader::new(peer.try_clone().unwrap());
             let mut headers=String::new();
@@ -555,7 +555,10 @@ fn demo_cli_push_projection_without_primary_queries() {
     primary.set_nonblocking(true).unwrap();
     // Positive control: this listener really observes the configured destination.
     let control = std::net::TcpStream::connect(primary.local_addr().unwrap()).unwrap();
-    let (observed, _) = primary.accept().unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    let (observed, _) = crate::native::test_tcp::accept_until(&primary, until, || false)
+        .unwrap()
+        .unwrap();
     drop(observed);
     drop(control);
     f.config.primary_url = format!("http://{}", primary.local_addr().unwrap());
@@ -911,8 +914,12 @@ fn replication_http_budget_covers_stream_and_challenge_dispatch() {
     let worker = std::thread::spawn(move || {
         let mut paths = Vec::new();
         loop {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
+            match crate::native::test_tcp::accept_until(
+                &listener,
+                std::time::Instant::now() + Duration::from_secs(30),
+                || stop.load(Ordering::Acquire),
+            ) {
+                Ok(Some((mut stream, _))) => {
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
@@ -932,12 +939,7 @@ fn replication_http_budget_covers_stream_and_challenge_dispatch() {
                         )
                         .unwrap();
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if stop.load(Ordering::Acquire) {
-                        return paths;
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
+                Ok(None) => return paths,
                 Err(e) => panic!("loopback accept failed: {e}"),
             }
         }
@@ -1109,6 +1111,7 @@ fn unparked_reply_decodes_with_an_older_client_and_parked_hold_starts_at_accept(
         &mut clock,
         now,
         0,
+        &mut refusals::Refusals::default(),
     );
     let mut header = [0; 4];
     client.read_exact(&mut header).unwrap();
@@ -1134,6 +1137,7 @@ fn unparked_reply_decodes_with_an_older_client_and_parked_hold_starts_at_accept(
         &mut clock,
         since,
         released - since,
+        &mut refusals::Refusals::default(),
     );
     let reply: std::result::Result<Reply, String> = receive(&mut client, MAX_REPLY).unwrap();
     let held = reply.unwrap().held_ms;
@@ -1222,4 +1226,93 @@ fn a_zero_park_never_waits() {
     assert_eq!(park_ms(&r, &off), 0);
     r.park_ms = Some(0);
     assert_eq!(park_ms(&r, &f.cfg), 0);
+}
+
+/// Exercise the real server answer and the client relay, without a live service.
+#[test]
+fn refused_answer_sends_stable_code_and_counts_reason() {
+    let mut f = Fixture::new();
+    let mut clock = Clock::new();
+    let mut refusals = refusals::Refusals::default();
+    let (mut server, mut client) = UnixStream::pair().unwrap();
+    let request = f.request(&["sd", "list"]);
+    answer(
+        &mut server,
+        request,
+        &mut f.board,
+        &f.config,
+        &f.cfg,
+        &mut clock,
+        0,
+        5006,
+        &mut refusals,
+    );
+    let reply: std::result::Result<Reply, String> = receive(&mut client, MAX_REPLY).unwrap();
+    let error = relayed_refusal(&reply.err().expect("unproved replica must refuse"));
+    assert!(
+        error.message.contains("[reason=freshness_unknown]"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("after waiting 5006 ms"));
+    assert!(refusals
+        .counters()
+        .contains("refusals_total{reason=freshness_unknown}=1"));
+}
+
+#[test]
+fn instrumented_client_still_refuses_reply_above_five_second_cap() {
+    let mut f = Fixture::new();
+    f.prove(1, 3);
+    let request = f.request(&["sd", "blocked"]);
+    let mut reply = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+    reply.bound_ms = 5001;
+    let listener = UnixListener::bind(&f.config.socket).unwrap();
+    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        timeout(&stream).unwrap();
+        let _: Request = receive(&mut stream, MAX_REQUEST).unwrap();
+        send(&mut stream, &Ok::<_, String>(reply), MAX_REPLY).unwrap();
+    });
+    let cli = Cli::try_parse_from(["sd", "--json", "blocked"]).unwrap();
+    let error = read(&cli, &f.cfg, &context(), &f.config_path)
+        .err()
+        .unwrap();
+    assert!(
+        error.message.contains("exceeds 5000 ms"),
+        "{}",
+        error.message
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn instrumented_reader_still_refuses_expired_proof_and_emits_span() {
+    let mut f = Fixture::new();
+    f.prove(1, 0);
+    let mut clock = Clock::new();
+    // Advance the monotonic test origin without sleeping or changing system time.
+    clock.origin = Instant::now() - Duration::from_millis(5001);
+    clock.last = (Duration::from_millis(5001), SystemTime::now());
+    let (mut server, mut client) = UnixStream::pair().unwrap();
+    let mut refusals = refusals::Refusals::default();
+    let request = f.request(&["sd", "list"]);
+    answer(
+        &mut server,
+        request,
+        &mut f.board,
+        &f.config,
+        &f.cfg,
+        &mut clock,
+        5001,
+        0,
+        &mut refusals,
+    );
+    let reply: std::result::Result<Reply, String> = receive(&mut client, MAX_REPLY).unwrap();
+    assert!(reply.is_err());
+    assert!(refusals.spans.emitted(spans::category("list")));
+    let line = spans::last_emitted().expect("reader refusal must emit phase span");
+    assert!(line.contains("side=reader category=list"));
+    assert!(line.contains("render_ms=") && line.contains("send_ms="));
 }

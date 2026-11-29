@@ -38,7 +38,7 @@
       "source": "src/native/config.rs",
       "subject": "http://aegis.gastown.local/ontology/code/seeds/src%2Fnative%2Fconfig.rs",
       "summary": "Storage configuration resolves explicit flags before environment, project configuration and user configuration. Conflicting or unreadable routing refuses rather than choosing a different store.",
-      "source_sha256": "5f7e9b85bcf4266b2f8d3fda47680041e89d9acb8d0fe83eb55a5738933e84fc",
+      "source_sha256": "3149ffd1197f5d8942d8240154497d1b7bf5d9e880e401877c041e73a2e8037f",
       "properties": {
         "interfaceKind": "config",
         "publicName": "--store, --quipu, --graph; SEEDS_QUIPU_STORE, SEEDS_QUIPU_URL, SEEDS_GRAPH; .seeds/config.toml"
@@ -71,7 +71,7 @@
       "source": "docs/book/src/storage.md",
       "subject": "http://aegis.gastown.local/ontology/doc/seeds/docs%2Fbook%2Fsrc%2Fstorage.md",
       "summary": "One project is one named graph. A work item is a schema.org Action; public vocabulary and Quechua governance terms are preferred over tracker-specific terms.",
-      "source_sha256": "b389a8a45dbbf363853dd60e082b7e5a74933ebe8010e0d82fd89658ad73a441",
+      "source_sha256": "0d0d48dda9d0d8ba610f9f4a5043409a062eb5cce5f725e9f7185fffd70286d2",
       "type": "DecisionRecord",
       "properties": {
         "status": "active",
@@ -101,7 +101,7 @@
       "source": "docs/book/src/reference.md",
       "subject": "http://aegis.gastown.local/ontology/doc/seeds/docs%2Fbook%2Fsrc%2Freference.md",
       "summary": "Read the sd global options, verbs, JSON and exit-code contracts before changing a caller-facing behavior.",
-      "source_sha256": "2ad6f05dc892a2639e0f64877d3caed7656640d34291341c4c741b9992ff45eb",
+      "source_sha256": "57750fa75d7cea27ec8daf8a553b31e179ea7b9457974da3fd95870d1e209088",
       "properties": {
         "startHereOrder": 2
       }

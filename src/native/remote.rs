@@ -57,11 +57,14 @@ mod comment_tests;
 mod gateway_tests;
 #[cfg(unix)]
 mod graph_sets;
+mod handshake;
 pub mod history;
 mod message_listing;
 #[cfg(test)]
 mod message_tests;
 mod owner_query;
+#[cfg(test)]
+mod priority_tests;
 mod projection;
 #[cfg(unix)]
 mod read_budget;
@@ -350,9 +353,12 @@ pub struct RemoteBackend {
     /// then carry no bearer.
     signer: Option<super::attest::Signer>,
     /// The store id every signed request names (`quipu-write-v2`), read from
-    /// the server's `/stats` once at connect and pinned for this connection.
+    /// the server's `/stats` (or bounded process-local metadata), pinned for
+    /// this connection.
     /// `None` with a signer only under the explicit `v1-legacy` setting.
     audience: Option<String>,
+    /// Custom trust roots always require a live store-identity read.
+    cache_audience: bool,
     agent: ureq::Agent,
     graph_registered: bool,
     /// The project file's `[lanes]` caps (aegis-8dda.3).
@@ -530,6 +536,12 @@ fn http_date(value: &str) -> Option<std::time::SystemTime> {
 /// [`BUSY_RETRIES`] waits: in the [`QUERY_TIMEOUT`] class, so a caller that
 /// asks again for less on a timeout does so here too.
 fn busy_error(what: &str, response: ureq::Response) -> SdError {
+    let code = response.status();
+    let retries = if super::config::background_reads() {
+        1
+    } else {
+        BUSY_RETRIES
+    };
     let wait = retry_after(response.header("Retry-After"), std::time::SystemTime::now());
     let body: String = response
         .into_string()
@@ -537,16 +549,25 @@ fn busy_error(what: &str, response: ureq::Response) -> SdError {
         .chars()
         .take(500)
         .collect();
-    SdError::failed(format!(
-        "{QUERY_TIMEOUT}: quipu {what} is busy (HTTP 429) after {BUSY_RETRIES} retries: {body}"
-    ))
-    .with_details(json!({"http_status": 429, "retry_after_s": wait.as_secs()}))
+    let message = if super::config::background_reads() {
+        format!("{QUERY_TIMEOUT}: quipu {what} is busy (HTTP {code}); retry after {}s (after {retries} retries): {body}", wait.as_secs())
+    } else {
+        format!(
+            "{QUERY_TIMEOUT}: quipu {what} is busy (HTTP 429) after {BUSY_RETRIES} retries: {body}"
+        )
+    };
+    SdError::failed(message)
+        .with_details(json!({"http_status": code, "retry_after_s": wait.as_secs()}))
 }
 
 /// [`status_error`] for a read: a 429 that outlasted its retries is
 /// [`busy_error`], never a refusal.
 fn read_status_error(what: &str, code: u16, response: ureq::Response) -> SdError {
-    if code == 429 {
+    if code == 429
+        || (super::config::background_reads()
+            && matches!(code, 408 | 503)
+            && response.header("Retry-After").is_some())
+    {
         return busy_error(what, response);
     }
     status_error(what, code, &response.into_string().unwrap_or_default())
@@ -636,6 +657,9 @@ fn attestation_verdict(code: u16, body: &str) -> Option<(String, Option<String>)
 fn retry_read(
     mut request: impl FnMut() -> std::result::Result<ureq::Response, Box<ureq::Error>>,
 ) -> std::result::Result<ureq::Response, Box<ureq::Error>> {
+    if super::config::background_reads() {
+        return retry_background_read(request, std::thread::sleep);
+    }
     let delays = [1, 2, 4, 8];
     let mut attempt = 0;
     let mut busy = 0;
@@ -656,6 +680,79 @@ fn retry_read(
             _ => return result,
         }
     }
+}
+
+/// Preserve single-attempt interactive reads on these endpoints.
+// Callers match ureq status/transport variants directly.
+#[allow(clippy::result_large_err)]
+fn background_read_request(
+    request: ureq::Request,
+    body: Option<&[u8]>,
+) -> std::result::Result<ureq::Response, ureq::Error> {
+    let dispatch = || match body {
+        Some(bytes) => request.clone().send_bytes(bytes).map_err(Box::new),
+        None => request.clone().call().map_err(Box::new),
+    };
+    if super::config::background_reads() {
+        retry_background_read(dispatch, std::thread::sleep).map_err(|e| *e)
+    } else {
+        dispatch().map_err(|e| *e)
+    }
+}
+
+/// History/acquisition retain their total deadline across a background retry.
+// Keep the same concrete HTTP error contract as background_read_request.
+#[allow(clippy::result_large_err)]
+fn background_read_until(
+    request: ureq::Request,
+    body: Option<&[u8]>,
+    deadline: std::time::Instant,
+) -> std::result::Result<ureq::Response, ureq::Error> {
+    let dispatch = || {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(Box::new(ureq::Error::from(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "read deadline exhausted",
+            ))));
+        }
+        match body {
+            Some(bytes) => request
+                .clone()
+                .timeout(remaining)
+                .send_bytes(bytes)
+                .map_err(Box::new),
+            None => request.clone().timeout(remaining).call().map_err(Box::new),
+        }
+    };
+    if super::config::background_reads() {
+        retry_background_read(dispatch, |wait| {
+            std::thread::sleep(
+                wait.min(deadline.saturating_duration_since(std::time::Instant::now())),
+            )
+        })
+        .map_err(|e| *e)
+    } else {
+        background_read_request(request, body)
+    }
+}
+
+/// Background reads have one shared retry budget, including mixed statuses.
+fn retry_background_read(
+    mut request: impl FnMut() -> std::result::Result<ureq::Response, Box<ureq::Error>>,
+    mut sleep: impl FnMut(Duration),
+) -> std::result::Result<ureq::Response, Box<ureq::Error>> {
+    let result = request();
+    if let Err(ureq::Error::Status(code, response)) = result.as_ref().map_err(|e| e.as_ref()) {
+        if *code == 429 || (matches!(code, 408 | 503) && response.header("Retry-After").is_some()) {
+            sleep(retry_after(
+                response.header("Retry-After"),
+                std::time::SystemTime::now(),
+            ));
+            return request();
+        }
+    }
+    result
 }
 
 impl RemoteBackend {
@@ -702,6 +799,7 @@ impl RemoteBackend {
             audience: None,
             #[cfg(unix)]
             graph_sets: None,
+            cache_audience: ca_file.is_none() && ca_sha256.is_none(),
             agent,
             graph_registered: false,
             lane_caps: Default::default(),
@@ -778,6 +876,20 @@ impl RemoteBackend {
                 self.base
             ))
         };
+        // Reuse only store identity, never auth or replica freshness. A
+        // replaced store rejects signatures naming the previous audience.
+        if let Some(store_id) = self
+            .cache_audience
+            .then(|| handshake::get(&self.base))
+            .flatten()
+        {
+            if pin.as_ref().is_some_and(|pin| pin != &store_id) {
+                return Err(refuse(format!(
+                    "cached store {store_id} disagrees with signing_store_id"
+                )));
+            }
+            return Ok(Some(store_id));
+        }
         let response = retry_read(|| {
             quipu_read_request(self.agent.get(&format!("{}/stats", self.base)), "stats")
                 .call()
@@ -808,6 +920,9 @@ impl RemoteBackend {
                     "it reports store {store_id}, but signing_store_id pins {pin}"
                 )));
             }
+        }
+        if self.cache_audience {
+            handshake::put(&self.base, &store_id);
         }
         Ok(Some(store_id))
     }
@@ -962,7 +1077,30 @@ impl RemoteBackend {
             }
         }
         super::result::request_phase(matches!(path, "/update" | "/graph/create"));
-        let response = if path == "/query" && !auth && self.signer.is_none() {
+        let response = if matches!(path, "/query" | "/resolve")
+            && !auth
+            && super::config::background_reads()
+        {
+            retry_read(|| {
+                let mut attempt = req.clone();
+                if let Some(signer) = &self.signer {
+                    let header = signer
+                        .header_now(
+                            "POST",
+                            path,
+                            content_type,
+                            body.as_bytes(),
+                            self.audience.as_deref(),
+                        )
+                        .map_err(|e| {
+                            Box::new(ureq::Error::from(std::io::Error::other(e.to_string())))
+                        })?;
+                    attempt = attempt.set(super::attest::HEADER, &header);
+                }
+                attempt.send_string(body).map_err(Box::new)
+            })
+            .map_err(|error| *error)
+        } else if path == "/query" && !auth && self.signer.is_none() {
             retry_read(|| req.clone().send_string(body).map_err(Box::new)).map_err(|error| *error)
         } else {
             req.send_string(body)
@@ -988,6 +1126,11 @@ impl RemoteBackend {
                     body.len()
                 )),
             )),
+            Err(ureq::Error::Status(code @ (429 | 503 | 408), r))
+                if !auth && matches!(path, "/query" | "/resolve") && super::config::background_reads()
+                    && (code == 429 || r.header("Retry-After").is_some()) => {
+                Err((false, busy_error(path, r)))
+            }
             Err(ureq::Error::Status(408, r)) if path == "/query" => Err((
                 false,
                 SdError::failed(format!(
@@ -1730,6 +1873,27 @@ impl RemoteBackend {
         Ok(())
     }
 
+    fn signed_graphs(&self) -> Result<ureq::Response> {
+        let request = || {
+            self.signed_request("GET", "/graphs", "", b"")
+                .map_err(|e| Box::new(ureq::Error::from(std::io::Error::other(e.to_string()))))
+                .and_then(|r| {
+                    super::provenance::apply_signed_read(r, "graphs")
+                        .call()
+                        .map_err(Box::new)
+                })
+        };
+        let response = if super::config::background_reads() {
+            retry_background_read(request, std::thread::sleep)
+        } else {
+            request()
+        };
+        response.map_err(|e| match *e {
+            ureq::Error::Status(code, r) => read_status_error("graphs", code, r),
+            ureq::Error::Transport(t) => transport(&self.base, &t),
+        })
+    }
+
     /// The server's registered graph IRIs, or `None` if it would not say (an
     /// older server, or any failure): then every graph is created, as before.
     fn graph_iris(&self) -> Option<std::collections::BTreeSet<String>> {
@@ -1739,11 +1903,7 @@ impl RemoteBackend {
         }
 
         let response = if self.signer.is_some() {
-            self.signed_request("GET", "/graphs", "", b"")
-                .map(|r| super::provenance::apply_signed_read(r, "graphs"))
-                .ok()?
-                .call()
-                .ok()?
+            self.signed_graphs().ok()?
         } else {
             retry_read(|| {
                 quipu_read_request(self.agent.get(&format!("{}/graphs", self.base)), "graphs")
@@ -2317,10 +2477,7 @@ impl Backend for RemoteBackend {
 
     fn message_windows(&self) -> Result<Vec<String>> {
         let response = if self.signer.is_some() {
-            self.signed_request("GET", "/graphs", "", b"")
-                .map(|r| super::provenance::apply_signed_read(r, "graphs"))?
-                .call()
-                .map_err(|e| SdError::failed(format!("message window registry unreadable: {e}")))?
+            self.signed_graphs()?
         } else {
             retry_read(|| {
                 quipu_read_request(self.agent.get(&format!("{}/graphs", self.base)), "graphs")
@@ -4210,6 +4367,64 @@ mod tests {
             format!("Retry-After: {retry_after}\r\n"),
             r#"{"error":"busy"}"#.to_string(),
         )
+    }
+
+    #[test]
+    fn background_busy_reads_share_one_retry_and_cap_the_wait() {
+        for (first, second, header) in [
+            (429, 429, Some("99")),
+            (503, 408, Some("2")),
+            (408, 503, Some("0")),
+            (429, 429, None),
+        ] {
+            let mut calls = 0;
+            let mut waits = Vec::new();
+            let result = retry_background_read(
+                || {
+                    calls += 1;
+                    let code = if calls == 1 { first } else { second };
+                    let mut wire = format!("HTTP/1.1 {code} Busy\r\nContent-Length: 0\r\n");
+                    if let Some(value) = header {
+                        wire.push_str(&format!("Retry-After: {value}\r\n"));
+                    }
+                    wire.push_str("\r\n");
+                    Err(Box::new(ureq::Error::Status(code, wire.parse().unwrap())))
+                },
+                |wait| waits.push(wait),
+            );
+            assert_eq!(calls, 2);
+            assert_eq!(
+                waits,
+                vec![match header {
+                    Some("99") => BUSY_WAIT_CAP,
+                    Some("2") => Duration::from_secs(2),
+                    Some("0") => Duration::ZERO,
+                    _ => Duration::from_secs(1),
+                }]
+            );
+            assert!(
+                matches!(result, Err(e) if matches!(*e, ureq::Error::Status(code, _) if code == second))
+            );
+        }
+    }
+
+    #[test]
+    fn background_reads_do_not_replay_unmarked_failures_or_refusals() {
+        for code in [400, 401, 403, 408, 500, 502, 503] {
+            let mut calls = 0;
+            let result = retry_background_read(
+                || {
+                    calls += 1;
+                    Err(Box::new(ureq::Error::Status(
+                        code,
+                        ureq::Response::new(code, "Failure", "").unwrap(),
+                    )))
+                },
+                |_| panic!("unexpected wait"),
+            );
+            assert!(result.is_err());
+            assert_eq!(calls, 1);
+        }
     }
 
     #[test]

@@ -25,6 +25,7 @@
   - [show](verbs/show.md)
   - [list](verbs/list.md)
   - [ready](verbs/ready.md)
+  - [Operator-directive tiebreaking](directive-ranking.md)
   - [search](verbs/search.md)
   - [Remote full-field search](full-field-search.md)
   - [stale](verbs/stale.md)

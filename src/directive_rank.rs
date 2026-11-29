@@ -267,4 +267,61 @@ mod tests {
             assert_eq!(fixture.reads.get(), 1);
         }
     }
+
+    #[test]
+    fn historical_and_over_bound_candidates_skip_advisory_reads() {
+        let fixture = Fixture {
+            snap: Default::default(),
+            fail: false,
+            reads: std::cell::Cell::new(0),
+        };
+        let rows = vec![seed("operator", 2, None)];
+        assert!(evidence(&fixture, &rows, Some(1)).is_empty());
+        let rows: Vec<_> = (0..=MAX_CANDIDATES)
+            .map(|i| seed(&format!("item-{i}"), 2, None))
+            .collect();
+        assert!(evidence(&fixture, &rows, None).is_empty());
+        assert!(evidence(&fixture, &[], None).is_empty());
+        assert_eq!(fixture.reads.get(), 0);
+    }
+
+    #[test]
+    fn alternate_ready_sorts_do_not_read_operator_evidence() {
+        let mut snap = crate::model::Snapshot::default();
+        for (id, created) in [
+            ("plain", "2020-01-01T00:00:00Z"),
+            ("operator", "2021-01-01T00:00:00Z"),
+        ] {
+            let mut row = seed(id, 2, None);
+            row.status = "open".into();
+            row.issue_type = "task".into();
+            row.created_at = created.into();
+            snap.seeds.insert(id.into(), row);
+        }
+        let fixture = Fixture {
+            snap,
+            fail: false,
+            reads: std::cell::Cell::new(0),
+        };
+        let ctx = crate::backend::Ctx {
+            now: "2026-01-01T00:00:00Z".into(),
+            actor: "test".into(),
+            prefix: "test".into(),
+            claims: Default::default(),
+        };
+        for sort in ["priority", "oldest", "hybrid"] {
+            let page = crate::engine::ready(
+                &fixture,
+                &ctx,
+                &crate::engine::ReadyReq {
+                    sort: Some(sort.into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(page.issues[0].id, "plain", "{sort}");
+        }
+        assert_eq!(fixture.reads.get(), 0);
+    }
 }

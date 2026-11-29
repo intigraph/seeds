@@ -60,7 +60,7 @@
       "source": "src/lib.rs",
       "subject": "http://aegis.gastown.local/ontology/code/seeds/src%2Flib.rs",
       "summary": "The Rust library exposes the work-item model and backend abstraction independently of native process, file, clock and network integration.",
-      "source_sha256": "95177de19e4727cfe1e32ada2a253c3e6fc9542565311801fc3fdfbd8010be5f",
+      "source_sha256": "886662244b18e4bece70604abe948a7e6b01a4944fa25c1d911f18a67f47bd1f",
       "properties": {
         "interfaceKind": "library",
         "publicName": "seeds Rust core"

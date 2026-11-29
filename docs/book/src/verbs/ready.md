@@ -2,7 +2,8 @@
 
 List seeds that are ready to work on: status `open`, no `blocks` dependency on
 a seed that is not closed, and no defer date in the future. Sorted by priority,
-then explicit rank, then due date for tied ranks. Unranked items follow ranked
+then explicit rank, then [operator-Directive evidence](../directive-ranking.md),
+then due date for tied ranks. Unranked items follow ranked
 ones within each priority, oldest first. `--sort priority` retains age ordering.
 
 ```bash

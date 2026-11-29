@@ -259,6 +259,68 @@ fn finished(id: &str, read_cut: &str) -> Value {
 }
 
 #[test]
+fn zero_change_finished_consumes_terminal_custody_but_invalid_receipt_stays() {
+    for invalid_owner in [false, true] {
+        let token = cut(&profile("", PathBuf::new()), 17);
+        let (_tmp, s, p) = fixture(move |path, body| {
+            assert_eq!(path, "/update/status");
+            let id = serde_json::from_str::<Value>(body).unwrap()["write_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut status = finished(&id, &token);
+            status["commit"]["tx_id"] = Value::Null;
+            status["receipt"]["tx"] = Value::Null;
+            status["receipt"]["asserted"] = json!(0);
+            status["receipt"]["graphs"] = json!([]);
+            status["receipt"]["owner"]["write_mutated"] = json!([]);
+            status["receipt"]["owner"]["local_tx"] = Value::Null;
+            if invalid_owner {
+                status["receipt"]["owner"]["store_id"] = json!("wrong-owner");
+            }
+            (200, status, None)
+        });
+        let mut r = remote(&s);
+        let mode = Mode::open(&r, p).unwrap();
+        let cli = crate::native::cli::Cli::try_parse_from([
+            "sd", "update", "test-one", "--title", "guarded",
+        ])
+        .unwrap();
+        let mut a = attempt();
+        a.base = s.base.clone();
+        a.intent_digest = intent::make(&cli, "tester", PROJECT).unwrap().digest;
+        mode.journal.persist(&a, true).unwrap();
+        r.graph_sets = Some(mode);
+        let error = r.graph_set_prepare(&cli, &ctx()).unwrap_err();
+        let pending = r.graph_sets.as_ref().unwrap().journal.pending().unwrap();
+        if invalid_owner {
+            assert_eq!(error.kind.exit_code(), 8);
+            assert_eq!(pending.len(), 1, "unverified receipt lost custody");
+            continue;
+        }
+        assert!(matches!(error.kind, ErrorKind::Conflict));
+        assert!(pending.is_empty(), "verified no-op wedged item custody");
+        // Neither retrying the failed intent nor a different intent may reuse
+        // its result as success or remain blocked by its old revision guard.
+        assert!(r.graph_set_prepare(&cli, &ctx()).unwrap().is_none());
+        for args in [
+            vec!["sd", "update", "test-one", "--title", "later"],
+            vec!["sd", "close", "test-one", "--reason", "later"],
+            vec!["sd", "comments", "add", "test-one", "later"],
+        ] {
+            let next = crate::native::cli::Cli::try_parse_from(args).unwrap();
+            assert!(r.graph_set_prepare(&next, &ctx()).unwrap().is_none());
+        }
+        assert!(!s
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(path, _, _)| path == "/update"));
+    }
+}
+
+#[test]
 fn preflight_controls_and_composed_routing_never_use_legacy_query() {
     let (_tmp, s, p) = fixture(|_, _| panic!("unexpected endpoint"));
     let mut r = remote(&s);

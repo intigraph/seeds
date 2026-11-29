@@ -61,14 +61,17 @@ impl Mode {
                     .map_err(|_| a.unknown("receipt_contract_invalid", tx))?;
                 let (changed, _) = super::super::update_report(&receipt.to_string())
                     .ok_or_else(|| a.unknown("receipt_counts_invalid", tx))?;
-                // A guarded no-op is not a successful new intent.
-                if changed == 0 {
-                    return Err(SdError::conflict(
-                        "graph-set guarded write did not apply; terminal envelope retained",
-                    ));
-                }
                 a.phase = "finished".into();
                 self.journal.persist(a, false)?;
+                // A verified guarded no-op is terminal, but not a successful intent.
+                // Consume its custody before reporting the conflict so a stale
+                // revision guard cannot block later commands on the same item.
+                if changed == 0 {
+                    self.journal.remove_terminal(a)?;
+                    return Err(SdError::conflict(
+                        "graph-set guarded write did not apply; terminal envelope consumed",
+                    ));
+                }
                 Ok(
                     json!({"recovered":true,"state":"finished","write_id":a.write_id,
                     "item":a.item_ids.first(),"item_ids":a.item_ids,"owner":owner,

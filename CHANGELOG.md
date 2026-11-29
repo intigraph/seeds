@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [0.31.10] - 2026-11-29
 
+### Fixed
+
+- Normalize accepted Unix sockets to blocking mode before reading push-stream requests (#368).
+
 ## [0.31.9] - 2026-11-29
 
 ### Added

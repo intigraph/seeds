@@ -18,6 +18,7 @@ pub mod config;
 pub mod credentials;
 mod cutover;
 mod intake;
+mod list_spans;
 pub mod prime;
 mod project_artifact;
 pub mod provenance;
@@ -3019,7 +3020,9 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                 // Only the JSON envelope prints dependent counts.
                 skip_dependent_counts: !json,
             };
-            let p = engine::list(b, &req, at)?;
+            let span = list_spans::Span::new();
+            let measured = span.backend(b);
+            let p = engine::list(&measured, &req, at)?;
             let mut warnings = vec![];
             if p.has_more {
                 warnings.push(format!(
@@ -3033,7 +3036,9 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                 Some(csv) => csv,
                 None => output::page_text_layout(&p, "matching", layout),
             };
-            Ok(ok(json, output::list_json(&p), text, warnings))
+            let outcome = ok(json, output::list_json(&p), text, warnings);
+            span.finish();
+            Ok(outcome)
         }
         Command::Ready(a) => {
             let assignee = match a.assignee.as_deref() {

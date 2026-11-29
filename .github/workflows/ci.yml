@@ -24,6 +24,8 @@ jobs:
     name: macOS key initialization
     runs-on: macos-latest
     steps:
+      - name: Required-check refusal probe (aegis-cx2; must stay red)
+        run: exit 1
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

@@ -1,0 +1,166 @@
+//! Current local status presence, without a correlated absence scan per seed.
+use super::*;
+
+impl QuipuBackend {
+    /// Whether a WorkItem lacks a plain status literal, which reads as `open`.
+    /// No cache: a newly applied external write changes the next selection.
+    /// The caller validates the local transaction cut after selection; attached
+    /// stores cannot use this probe to establish absence across files.
+    pub(super) fn has_default_status_candidates(&self, graph: &str) -> Result<bool> {
+        let _phase = self.phase(ReadPhase::SelectionQuery);
+        let Some(g) = self.store.lookup(graph)? else {
+            return Ok(false);
+        };
+        let Some(ty) = self.store.lookup(vocab::RDF_TYPE)? else {
+            return Ok(false);
+        };
+        let Some(class) = self.store.lookup(&term::work_item())? else {
+            return Ok(false);
+        };
+        let status = self.store.lookup(&term::status())?;
+        let mut attributes = vec![ty];
+        if let Some(status) = status {
+            attributes.push(status);
+        }
+        let mut items = BTreeSet::new();
+        let mut explicit = BTreeSet::new();
+        for fact in self
+            .store
+            .current_facts_for_attributes_in_graph(&attributes, g)?
+        {
+            if fact.attribute == ty && fact.value == Value::Ref(class) {
+                items.insert(fact.entity);
+            }
+            if Some(fact.attribute) == status && matches!(fact.value, Value::Str(_)) {
+                explicit.insert(fact.entity);
+            }
+        }
+        Ok(items.iter().any(|item| !explicit.contains(item)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_probe_preserves_selection_with_external_statuses() {
+        let mut backend = QuipuBackend::read_only(Store::open_in_memory().unwrap(), "urn:board");
+        let graph = backend.store.graph_create("urn:board").unwrap();
+        let ty = backend.store.intern(vocab::RDF_TYPE).unwrap();
+        let class = backend.store.intern(&term::work_item()).unwrap();
+        let status = backend.store.intern(&term::status()).unwrap();
+        for (n, value) in [
+            Some(Value::Str("closed".into())),
+            Some(Value::Str("open".into())),
+            Some(Value::Str("external".into())),
+            None,
+            Some(Value::Int(2)),
+            Some(Value::Lang {
+                lexical: "closed".into(),
+                lang: "en".into(),
+            }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entity = backend.store.intern(&format!("urn:item:{n}")).unwrap();
+            let mut facts = vec![(ty, Value::Ref(class))];
+            if let Some(value) = value {
+                facts.push((status, value));
+            }
+            let datums: Vec<_> = facts
+                .into_iter()
+                .map(|(attribute, value)| Datum {
+                    entity,
+                    attribute,
+                    value,
+                    valid_from: "2026-01-01T00:00:00Z".into(),
+                    valid_to: None,
+                    op: Op::Assert,
+                })
+                .collect();
+            backend
+                .store
+                .transact_to_graph(&datums, "2026-01-01T00:00:00Z", None, None, graph)
+                .unwrap();
+            for other_statuses in [false, true] {
+                let query = crate::backend::SeedQuery {
+                    statuses: Some(["open".into()].into()),
+                    other_statuses,
+                    ..Default::default()
+                };
+                let expected = backend
+                    .subjects_matching("urn:board", &vocab::seed_query_pattern(&query).unwrap())
+                    .unwrap();
+                let pattern = vocab::seed_query_pattern_var_with_status_defaults(
+                    &query,
+                    "?s",
+                    backend.has_default_status_candidates("urn:board").unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    expected,
+                    backend.subjects_matching("urn:board", &pattern).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn status_presence_is_graph_local_current_and_plain_literal_only() {
+        let mut backend = QuipuBackend::read_only(Store::open_in_memory().unwrap(), "urn:board");
+        assert!(!backend.has_default_status_candidates("urn:absent").unwrap());
+        let g = backend.store.graph_create("urn:board").unwrap();
+        let other = backend.store.graph_create("urn:other").unwrap();
+        let entity = backend.store.intern("urn:seed").unwrap();
+        let ty = backend.store.intern(vocab::RDF_TYPE).unwrap();
+        let class = backend.store.intern(&term::work_item()).unwrap();
+        let status = backend.store.intern(&term::status()).unwrap();
+        let datum = |attribute, value, op| Datum {
+            entity,
+            attribute,
+            value,
+            valid_from: "2026-01-01T00:00:00Z".into(),
+            valid_to: None,
+            op,
+        };
+        let apply = |backend: &mut QuipuBackend, graph, facts: Vec<Datum>| {
+            backend
+                .store
+                .transact_to_graph(&facts, "2026-01-01T00:00:00Z", None, None, graph)
+                .unwrap();
+        };
+        apply(
+            &mut backend,
+            g,
+            vec![datum(ty, Value::Ref(class), Op::Assert)],
+        );
+        assert!(backend.has_default_status_candidates("urn:board").unwrap());
+        apply(
+            &mut backend,
+            other,
+            vec![datum(status, Value::Str("closed".into()), Op::Assert)],
+        );
+        assert!(backend.has_default_status_candidates("urn:board").unwrap());
+        for value in [
+            Value::Int(1),
+            Value::Lang {
+                lexical: "open".into(),
+                lang: "en".into(),
+            },
+        ] {
+            apply(&mut backend, g, vec![datum(status, value, Op::Assert)]);
+            assert!(backend.has_default_status_candidates("urn:board").unwrap());
+        }
+        let plain = Value::Str("closed".into());
+        apply(
+            &mut backend,
+            g,
+            vec![datum(status, plain.clone(), Op::Assert)],
+        );
+        assert!(!backend.has_default_status_candidates("urn:board").unwrap());
+        apply(&mut backend, g, vec![datum(status, plain, Op::Retract)]);
+        assert!(backend.has_default_status_candidates("urn:board").unwrap());
+    }
+}

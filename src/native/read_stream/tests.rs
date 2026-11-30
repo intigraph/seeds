@@ -1345,7 +1345,8 @@ fn list_backend_phase_receipt_preserves_outer_freshness_refusal() {
     fn delayed(phase: crate::quipu_backend::ReadPhase, begin: bool) {
         super::super::list_spans::observe_backend(phase, begin);
         if begin && matches!(phase, crate::quipu_backend::ReadPhase::SelectionQuery) {
-            // Four synthetic calls cross the slow-log threshold as well as the proof cap.
+            // Synthetic selection/probe calls cross the slow-log threshold
+            // as well as the proof cap.
             thread::sleep(Duration::from_millis(300));
         }
     }
@@ -1381,7 +1382,7 @@ fn list_backend_phase_receipt_preserves_outer_freshness_refusal() {
     let line = super::super::list_spans::last_line().unwrap();
     assert!(line.contains("failed=false"), "{line}");
     assert!(line.contains("freshness_outcome=refused"), "{line}");
-    assert!(line.contains("selection_query_calls=4"), "{line}");
+    assert!(line.contains("selection_query_calls=6"), "{line}");
     assert!(line.contains("phase_accounting_valid=true"), "{line}");
     assert!(!line.contains(GRAPH));
     assert!(!line.contains(&f.id));

@@ -21,6 +21,7 @@ use crate::validate;
 use crate::vocab::{self, term};
 
 mod read_phases;
+mod status_defaults;
 pub use read_phases::{ReadObserver, ReadPhase};
 
 /// The name the seeds shapes are registered under in a store, so a pendant
@@ -758,7 +759,7 @@ impl Backend for QuipuBackend {
     }
 
     fn snapshot_where(&self, q: &crate::backend::SeedQuery) -> Result<Snapshot> {
-        let Some(pattern) = vocab::seed_query_pattern(q) else {
+        let Some(original) = vocab::seed_query_pattern(q) else {
             return self.snapshot(None);
         };
         let mut subjects = BTreeSet::new();
@@ -766,7 +767,33 @@ impl Backend for QuipuBackend {
             self.graph_iri.clone(),
             vocab::ephemeral_graph(&self.graph_iri),
         ] {
-            subjects.extend(self.subjects_matching(&graph, &pattern)?);
+            // A replica cannot change during rendering. A file-backed store
+            // can, so validate the local transaction cut after selection.
+            // Attached files have independent cuts: keep their default plan.
+            let probe_cut = if self.store.attachments().is_empty()
+                && q.statuses
+                    .as_ref()
+                    .is_some_and(|statuses| statuses.contains("open"))
+            {
+                Some(self.store.transaction_head()?)
+            } else {
+                None
+            };
+            let include_defaults = if probe_cut.is_some() {
+                self.has_default_status_candidates(&graph)?
+            } else {
+                true
+            };
+            let pattern =
+                vocab::seed_query_pattern_var_with_status_defaults(q, "?s", include_defaults)
+                    .unwrap_or_else(|| original.clone());
+            let mut selected = self.subjects_matching(&graph, &pattern)?;
+            if !include_defaults && probe_cut != Some(self.store.transaction_head()?) {
+                // One conservative retry, not a cached absence claim. A
+                // concurrent external writer may have introduced a default.
+                selected = self.subjects_matching(&graph, &original)?;
+            }
+            subjects.extend(selected);
         }
         self.snapshot_of(&subjects)
     }

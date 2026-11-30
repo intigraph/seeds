@@ -339,8 +339,9 @@ mod phase_tests {
             crate::output::list_json(&observed)
         );
         let line = span.line();
-        // Two graphs for matching seeds, then two for dependent hydration.
-        assert_eq!(field(&line, "selection_query_calls="), 4);
+        // Two local status-presence probes, two matching reads, and two
+        // dependent reads. The probes stay inside the selection accounting.
+        assert_eq!(field(&line, "selection_query_calls="), 6);
         assert!(field(&line, "facts_read_calls=") > 0);
         assert!(field(&line, "facts_decode_calls=") > 0);
         assert!(field(&line, "snapshot_build_calls=") > 0);

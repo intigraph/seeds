@@ -175,7 +175,8 @@ is `unknown`. These are elapsed wall spans and include descheduling, not just
 CPU time. The client interval excludes command startup and configuration reads.
 
 A slow or failed `list` also emits `list_phase_span`, limited to one line per
-minute per process. `backend_query_ms` sums the original backend read calls,
+fixed outer freshness outcome per minute per process (at most three lines).
+An accepted slow read cannot hide the first refused query shape. `backend_query_ms` sums the original backend read calls,
 including transport (for remote backends), query evaluation and response
 materialization. For a local replica it measures local backend work, not an HTTP
 round trip. `local_render_ms` is the rest of the list operation, including local
@@ -206,16 +207,17 @@ this plan nor a fast inner result changes the reader's outer freshness limit.
 Local owner queries for `in_progress`, `blocked`, `hooked` or `deferred` also
 use the combined owner plan when their other filters allow it. A query that
 does not request `open` cannot select a missing status, so it needs neither
-the status-presence probe nor its transaction-cut retry. Closed-status and
-attached-store queries retain their existing plans.
+the status-presence probe nor its transaction-cut retry. Attached-store
+queries retain their existing conservative plans.
 
-For an otherwise simple local owner/active-status query with labels, selection
-reads the owner/status superset and the caller applies the exact labels after
-hydration, as the backend contract permits. This avoids repeated scoped label
-joins without broadening selection beyond that owner's active statuses. Other
-filters, closed/unknown statuses and attached stores keep their existing plans;
-missing-status probes, transaction-cut retries and the outer proof limit remain
-unchanged. Synthetic timing is not an installed freshness acceptance result.
+For an otherwise simple local owner query with a nonempty status set and labels,
+selection reads the owner/status superset and the caller applies exact labels
+after hydration, as the backend contract permits. Closed/custom status sets and
+inclusion of other statuses retain their original meaning. This avoids repeated
+scoped label joins without broadening beyond the same owner/status matches.
+Other filters and attached stores keep their existing plans; missing-status
+probes, transaction-cut retries and the outer proof limit remain unchanged.
+Synthetic timing is not an installed freshness acceptance result.
 
 `backend_remainder_ms` exposes backend time outside those boundaries, including
 unobserved backend implementations; zero phase times alone do not mean no work.
@@ -223,7 +225,7 @@ unobserved backend implementations; zero phase times alone do not mean no work.
 statuses, status includes open, other statuses, type, type is task, assignee,
 labels, priority, parent and lane respectively. Bit 10 marks a nonempty,
 active-family-only status set without other statuses; bit 11 marks the presence
-of `closed`. These fixed categories distinguish the active-owner plan from other
+of `closed`. These fixed categories distinguish active-family, closed and other
 status shapes without retaining filter values.
 `selection_shape_calls` counts scoped selection requests in this list operation;
 the mask combines their bits when there is more than one. A zero call count
@@ -244,8 +246,8 @@ before a post-render proof decision. Send and client validation remain separate
 in the existing outer/client spans. No request identifiers, query bodies, item
 contents or error text are logged, and observations are never joined by guessed
 timestamps. A successful fast list is normally omitted; an outer freshness
-refusal can emit even when its inner list was fast, under the same one-line per
-minute process cap. Failed and early-exit requests cannot leave a pending sample
+refusal can emit even when its inner list was fast, under its own fixed-outcome
+one-line per minute process cap. Failed and early-exit requests cannot leave a pending sample
 for a later request or another thread.
 
 These observations do not change the IPC envelope, retry a refusal, or relax

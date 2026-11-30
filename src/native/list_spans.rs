@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+static LAST: Mutex<[Option<Instant>; 3]> = Mutex::new([None; 3]);
 
 pub(super) struct Span {
     started: Instant,
@@ -136,6 +136,14 @@ pub(super) enum Freshness {
     Refused,
 }
 impl Freshness {
+    fn slot(self) -> usize {
+        match self {
+            Self::NotEvaluated => 0,
+            Self::Accepted => 1,
+            Self::Refused => 2,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::NotEvaluated => "not_evaluated",
@@ -160,9 +168,10 @@ fn publish(observation: Observation, freshness: Freshness) {
     #[cfg(test)]
     LAST_LINE.with(|slot| slot.replace(Some(line.clone())));
     let now = Instant::now();
-    // Same one-list-line/minute cap, nonblocking and diagnostic only.
+    // One line per fixed outer outcome/minute, nonblocking and diagnostic
+    // only. A preceding accepted slow read must not hide a refused query shape.
     if let Ok(mut last) = LAST.try_lock() {
-        if admitted(&mut last, now) {
+        if admitted(&mut last[freshness.slot()], now) {
             eprintln!("{line}");
         }
     }
@@ -305,6 +314,29 @@ mod tests {
         assert!(field(&line, "local_render_ms=") >= 25);
         assert!(line.ends_with("failed=false"));
         assert!(!measured.scoped_reads());
+    }
+
+    #[test]
+    fn accepted_slow_read_cannot_mask_first_refused_shape() {
+        let now = Instant::now();
+        let mut last = [None; 3];
+        assert!(admitted(&mut last[Freshness::Accepted.slot()], now));
+        assert!(admitted(&mut last[Freshness::Refused.slot()], now));
+        assert!(admitted(&mut last[Freshness::NotEvaluated.slot()], now));
+        for outcome in [
+            Freshness::Accepted,
+            Freshness::Refused,
+            Freshness::NotEvaluated,
+        ] {
+            assert!(!admitted(
+                &mut last[outcome.slot()],
+                now + Duration::from_secs(59)
+            ));
+            assert!(admitted(
+                &mut last[outcome.slot()],
+                now + Duration::from_secs(60)
+            ));
+        }
     }
 
     fn field(line: &str, key: &str) -> u128 {
@@ -510,6 +542,29 @@ mod phase_tests {
         assert!(!admitted(&mut last, now + Duration::from_secs(59)));
         assert!(admitted(&mut last, now + Duration::from_secs(60)));
         assert!(!admitted(&mut last, now + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn accepted_slow_read_cannot_mask_first_refused_shape() {
+        let now = Instant::now();
+        let mut last = [None; 3];
+        assert!(admitted(&mut last[Freshness::Accepted.slot()], now));
+        assert!(admitted(&mut last[Freshness::Refused.slot()], now));
+        assert!(admitted(&mut last[Freshness::NotEvaluated.slot()], now));
+        for outcome in [
+            Freshness::Accepted,
+            Freshness::Refused,
+            Freshness::NotEvaluated,
+        ] {
+            assert!(!admitted(
+                &mut last[outcome.slot()],
+                now + Duration::from_secs(59)
+            ));
+            assert!(admitted(
+                &mut last[outcome.slot()],
+                now + Duration::from_secs(60)
+            ));
+        }
     }
 
     fn field(line: &str, key: &str) -> u128 {

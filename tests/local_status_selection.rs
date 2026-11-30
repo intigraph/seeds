@@ -13,18 +13,26 @@ use seeds::{
 #[test]
 fn explicit_status_board_keeps_results_without_correlated_default_scan() {
     for status in ["open", "in_progress", "blocked", "hooked", "deferred"] {
-        compare_status_selection(status, false);
+        compare_status_selection(status, false, false);
     }
 }
 
 #[test]
 fn labeled_owner_status_selection_keeps_exact_caller_results() {
     for status in ["open", "in_progress", "blocked", "hooked", "deferred"] {
-        compare_status_selection(status, true);
+        compare_status_selection(status, true, false);
     }
 }
 
-fn compare_status_selection(wanted: &str, labeled: bool) {
+#[test]
+fn labeled_owner_closed_and_other_statuses_keep_exact_caller_results() {
+    for status in ["closed", "custom"] {
+        compare_status_selection(status, true, false);
+    }
+    compare_status_selection("open", true, true);
+}
+
+fn compare_status_selection(wanted: &str, labeled: bool, other_statuses: bool) {
     let mut backend = QuipuBackend::read_only(Store::open_in_memory().unwrap(), "urn:board");
     let graph = backend.store_mut().graph_create("urn:board").unwrap();
     let ty = backend.store().intern(vocab::RDF_TYPE).unwrap();
@@ -47,11 +55,24 @@ fn compare_status_selection(wanted: &str, labeled: bool) {
             (ty, Value::Ref(class)),
             (
                 status,
-                Value::Str(if n < 20 { wanted } else { "closed" }.into()),
+                Value::Str(
+                    if n < 20 || n == 999 {
+                        wanted
+                    } else if other_statuses && n < 30 {
+                        "custom"
+                    } else if wanted == "closed" {
+                        "open"
+                    } else {
+                        "closed"
+                    }
+                    .into(),
+                ),
             ),
             (
                 owner,
-                if n % 2 == 0 {
+                if n == 999 {
+                    Value::Str("foreign".into())
+                } else if n % 2 == 0 {
                     Value::Str("reader".into())
                 } else {
                     Value::Ref(reader)
@@ -69,7 +90,10 @@ fn compare_status_selection(wanted: &str, labeled: bool) {
             });
         }
         if labeled {
-            for (present, value) in [(n % 3 != 2, "selected { ?s"), (n % 4 < 2, "second")] {
+            for (present, value) in [
+                (n == 999 || n % 3 != 2, "selected { ?s"),
+                (n == 999 || n % 4 < 2, "second"),
+            ] {
                 if present {
                     datums.push(Datum {
                         entity,
@@ -90,6 +114,7 @@ fn compare_status_selection(wanted: &str, labeled: bool) {
     let query = SeedQuery {
         assignee: Some("reader".into()),
         statuses: Some([wanted.into()].into()),
+        other_statuses,
         labels: if labeled {
             ["selected { ?s".into(), "second".into()].into()
         } else {
@@ -105,15 +130,16 @@ fn compare_status_selection(wanted: &str, labeled: bool) {
     let new = std::time::Instant::now();
     let selected = backend.snapshot_where(&query).unwrap();
     let after = new.elapsed();
+    let eligible = if other_statuses { 30 } else { 20 };
     let expected_count = if labeled {
-        (0..20).filter(|n| n % 3 != 2 && n % 4 < 2).count()
+        (0..eligible).filter(|n| n % 3 != 2 && n % 4 < 2).count()
     } else {
-        20
+        eligible
     };
     assert_eq!(legacy.rows().len(), expected_count);
     // A backend may return a superset; the caller applies every exact filter.
-    // It must remain bounded to this owner's active family, not the board.
-    assert!(selected.seeds.len() <= 20);
+    // It must remain bounded to this owner/status family, not the board.
+    assert!(selected.seeds.len() <= eligible);
     assert_eq!(
         selected.seeds.values().filter(|s| query.matches(s)).count(),
         expected_count
@@ -136,7 +162,7 @@ fn compare_status_selection(wanted: &str, labeled: bool) {
         .collect();
     assert_eq!(expected, actual);
     eprintln!(
-        "synthetic_status_selection status={wanted} labeled={labeled} items=1000 legacy_selection_us={} optimized_snapshot_us={}",
+        "synthetic_status_selection status={wanted} labeled={labeled} other_statuses={other_statuses} items=1000 legacy_selection_us={} optimized_snapshot_us={}",
         before.as_micros(),
         after.as_micros()
     );

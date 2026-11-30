@@ -564,6 +564,14 @@ pub trait Backend {
         self.snapshot(at)
     }
 
+    /// One seed and all its comments at the same historical cut. The seed-only
+    /// history seam stays independent of comment-family size. Local backends
+    /// retain their complete snapshot; an implementation's seed-only seam
+    /// cannot establish comment completeness.
+    fn snapshot_seed_comments_at(&self, _id: &str, at: u64) -> Result<Snapshot> {
+        self.snapshot(Some(at))
+    }
+
     /// The current state of every seed that may match `q`: a SUPERSET of the
     /// seeds that do (the caller applies its exact filter again), never a
     /// subset. Comments are not guaranteed. The default is the whole

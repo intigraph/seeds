@@ -32,6 +32,7 @@ struct CommentReads {
     fail_items: bool,
     snapshots: std::cell::RefCell<Vec<Option<u64>>>,
     items: std::cell::RefCell<Vec<Vec<String>>>,
+    historical: std::cell::RefCell<Vec<(String, u64)>>,
 }
 
 impl Backend for CommentReads {
@@ -48,6 +49,20 @@ impl Backend for CommentReads {
             return Err(seeds::error::SdError::failed("item read unavailable"));
         }
         self.inner.snapshot_items(ids)
+    }
+    fn snapshot_seed_comments_at(
+        &self,
+        id: &str,
+        at: u64,
+    ) -> seeds::error::Result<seeds::model::Snapshot> {
+        self.historical.borrow_mut().push((id.to_string(), at));
+        if self.fail_items {
+            return Err(seeds::error::SdError::failed("historical family UNKNOWN"));
+        }
+        let mut snapshot = self.inner.snapshot(Some(at))?;
+        snapshot.seeds.retain(|key, _| key == id);
+        snapshot.comments.retain(|comment| comment.seed == id);
+        Ok(snapshot)
     }
     fn ready_ids(&self, at: Option<u64>) -> seeds::error::Result<Vec<String>> {
         self.inner.ready_ids(at)
@@ -75,6 +90,7 @@ fn comment_reader() -> (CommentReads, String, String, u64) {
             fail_items: false,
             snapshots: Default::default(),
             items: Default::default(),
+            historical: Default::default(),
         },
         id,
         other,
@@ -210,13 +226,29 @@ fn comment_list_reads_only_the_named_current_item() {
 fn comment_list_keeps_pinned_and_unindexed_snapshot_semantics() {
     let (mut reader, id, _, first_tx) = comment_reader();
     let historical = engine::comment_list(&reader, &id, Some(first_tx)).unwrap();
+    assert_eq!(
+        historical,
+        engine::comment_list(&reader.inner, &id, Some(first_tx)).unwrap()
+    );
     assert_eq!(historical.len(), 1);
     assert_eq!(historical[0].text, "first");
-    assert_eq!(*reader.snapshots.borrow(), vec![Some(first_tx)]);
+    assert_eq!(*reader.historical.borrow(), vec![(id.clone(), first_tx)]);
+    assert!(reader.snapshots.borrow().is_empty());
     assert!(reader.items.borrow().is_empty());
     reader.indexed = false;
     assert_eq!(engine::comment_list(&reader, &id, None).unwrap().len(), 2);
-    assert_eq!(*reader.snapshots.borrow(), vec![Some(first_tx), None]);
+    assert_eq!(*reader.snapshots.borrow(), vec![None]);
+    assert!(reader.items.borrow().is_empty());
+}
+
+#[test]
+fn comment_list_historical_family_errors_do_not_fall_back() {
+    let (mut reader, id, _, tx) = comment_reader();
+    reader.fail_items = true;
+    let error = engine::comment_list(&reader, &id, Some(tx)).unwrap_err();
+    assert_eq!(error.message, "historical family UNKNOWN");
+    assert_eq!(*reader.historical.borrow(), vec![(id, tx)]);
+    assert!(reader.snapshots.borrow().is_empty());
     assert!(reader.items.borrow().is_empty());
 }
 
@@ -758,6 +790,7 @@ fn parent_dependency_reads_only_exact_ancestor_context_and_refuses_cycles() {
         fail_items: false,
         snapshots: Default::default(),
         items: Default::default(),
+        historical: Default::default(),
     };
     engine::dep_add(&mut b, &ctx(6), &child, &parent, "parent-child").unwrap();
     assert!(
@@ -784,6 +817,7 @@ fn update_parent_reads_only_proposed_ancestors_and_detaches_without_them() {
         fail_items: false,
         snapshots: Default::default(),
         items: Default::default(),
+        historical: Default::default(),
     };
     let (changed, _) = engine::update(
         &mut b,
@@ -844,6 +878,7 @@ fn update_parent_and_claim_still_refuses_an_open_blocker() {
         fail_items: false,
         snapshots: Default::default(),
         items: Default::default(),
+        historical: Default::default(),
     };
     let error = engine::update(
         &mut b,
@@ -964,6 +999,7 @@ fn blocker_read_failure_and_manual_holds_do_not_unlock() {
         fail_items: false,
         snapshots: Default::default(),
         items: Default::default(),
+        historical: Default::default(),
     };
     // This backend's missing query capability is a read failure, never done.
     blockers::engine::reconcile(&mut b, &ctx(5), &id).unwrap();
@@ -5493,6 +5529,7 @@ fn bulk_uses_scoped_reads_and_resolves_forward_file_references() {
         fail_items: false,
         snapshots: Default::default(),
         items: Default::default(),
+        historical: Default::default(),
     };
     let md = "## Child\n### Parent\n@2\n### Assignee\nowner\n### Labels\nalpha,beta\n### Dependencies\n@3\n## Epic\n### Type\nepic\n## Other\n";
     let items = engine::parse_bulk_markdown(md).unwrap();

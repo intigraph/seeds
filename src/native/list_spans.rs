@@ -7,8 +7,12 @@ use crate::{
     error::{Result, SdError},
     model::Snapshot,
 };
+mod backend_phases;
+
+pub(super) use backend_phases::observe as observe_backend;
+
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     sync::Mutex,
     time::{Duration, Instant},
@@ -20,6 +24,7 @@ pub(super) struct Span {
     started: Instant,
     backend: Cell<Duration>,
     succeeded: Cell<bool>,
+    phases: backend_phases::Capture,
 }
 
 impl Span {
@@ -28,6 +33,7 @@ impl Span {
             started: Instant::now(),
             backend: Cell::new(Duration::ZERO),
             succeeded: Cell::new(false),
+            phases: backend_phases::Capture::new(),
         }
     }
 
@@ -47,30 +53,136 @@ impl Span {
         self.succeeded.set(true);
     }
 
+    #[cfg(test)]
     fn line(&self) -> String {
+        self.line_with(&self.phases.sample())
+    }
+
+    fn line_with(&self, sample: &backend_phases::Sample) -> String {
         let total = self.started.elapsed();
         format!(
-            "sd read-stream: list_phase_span backend_query_ms={} local_render_ms={} failed={}",
+            "sd read-stream: list_phase_span backend_query_ms={} local_render_ms={} list_total_ms={}{} failed={}",
             self.backend.get().as_millis(),
             total.saturating_sub(self.backend.get()).as_millis(),
+            total.as_millis(),
+            sample.fields(self.backend.get()),
             !self.succeeded.get()
         )
     }
 }
 
+struct Observation {
+    line: String,
+    elapsed: Duration,
+    failed: bool,
+}
+thread_local! {
+    static DEFER: Cell<bool> = const { Cell::new(false) };
+    static PENDING: RefCell<Option<Observation>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static LAST_LINE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn last_line() -> Option<String> {
+    LAST_LINE.with(|slot| slot.take())
+}
+
+/// Freshness is decided by the existing outer proof gate, never inner success.
+#[derive(Clone, Copy)]
+pub(super) enum Freshness {
+    NotEvaluated,
+    Accepted,
+    Refused,
+}
+impl Freshness {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotEvaluated => "not_evaluated",
+            Self::Accepted => "accepted",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+fn publish(observation: Observation, freshness: Freshness) {
+    if !observation.failed
+        && !matches!(freshness, Freshness::Refused)
+        && observation.elapsed < Duration::from_secs(1)
+    {
+        return;
+    }
+    let line = format!(
+        "{} freshness_outcome={}",
+        observation.line,
+        freshness.label()
+    );
+    #[cfg(test)]
+    LAST_LINE.with(|slot| slot.replace(Some(line.clone())));
+    let now = Instant::now();
+    // Same one-list-line/minute cap, nonblocking and diagnostic only.
+    if let Ok(mut last) = LAST.try_lock() {
+        if admitted(&mut last, now) {
+            eprintln!("{line}");
+        }
+    }
+}
+
+fn admitted(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last
+        .is_some_and(|previous| now.saturating_duration_since(previous) < Duration::from_secs(60))
+    {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// Holds the inner observation until the SAME request's outer proof is decided.
+/// An early exit cannot leave a stale sample for another request/thread.
+pub(super) struct ReaderCapture {
+    previous: bool,
+    pending: Option<Observation>,
+}
+impl ReaderCapture {
+    pub(super) fn new() -> Self {
+        Self {
+            previous: DEFER.with(|value| value.replace(true)),
+            pending: PENDING.with(|slot| slot.replace(None)),
+        }
+    }
+    pub(super) fn finish(self, freshness: Freshness, wait_ms: u64, render_ms: u64) {
+        if let Some(mut observation) = PENDING.with(|slot| slot.take()) {
+            observation.line.push_str(&format!(
+                " reader_wait_ms={wait_ms} reader_render_ms={render_ms} reader_remainder_ms={}",
+                u128::from(render_ms).saturating_sub(observation.elapsed.as_millis())
+            ));
+            publish(observation, freshness);
+        }
+    }
+}
+impl Drop for ReaderCapture {
+    fn drop(&mut self) {
+        DEFER.with(|value| value.set(self.previous));
+        PENDING.with(|slot| {
+            slot.replace(self.pending.take());
+        });
+    }
+}
 impl Drop for Span {
     fn drop(&mut self) {
-        if self.succeeded.get() && self.started.elapsed() < Duration::from_secs(1) {
-            return;
-        }
-        let now = Instant::now();
-        // A poisoned diagnostic lock cannot fail or alter a read.
-        if let Ok(mut last) = LAST.lock() {
-            if last.is_some_and(|previous| now.duration_since(previous) < Duration::from_secs(60)) {
-                return;
-            }
-            *last = Some(now);
-            eprintln!("{}", self.line());
+        let sample = self.phases.finish();
+        let observation = Observation {
+            line: self.line_with(&sample),
+            elapsed: self.started.elapsed(),
+            failed: !self.succeeded.get(),
+        };
+        if DEFER.with(Cell::get) {
+            PENDING.with(|slot| {
+                slot.replace(Some(observation));
+            });
+        } else {
+            publish(observation, Freshness::NotEvaluated);
         }
     }
 }
@@ -187,5 +299,131 @@ mod tests {
         assert!(field(&line, "backend_query_ms=") < 25);
         assert!(line.ends_with("failed=true"));
         assert!(!line.contains("fixture"));
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+    use crate::{
+        backend::Ctx,
+        engine,
+        quipu_backend::{QuipuBackend, ReadPhase},
+    };
+
+    #[test]
+    fn actual_embedded_seams_preserve_synthetic_results() {
+        let mut backend = QuipuBackend::in_memory("urn:test:phase-board").unwrap();
+        let ctx = Ctx {
+            now: "2026-01-01T00:00:00Z".into(),
+            actor: "fixture".into(),
+            prefix: "sd".into(),
+            claims: Claims::default(),
+        };
+        engine::create(
+            &mut backend,
+            &ctx,
+            &engine::CreateReq {
+                title: "synthetic".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let req = ListReq::default();
+        let plain = engine::list(&backend, &req, None).unwrap();
+        backend.set_read_observer(Some(observe_backend));
+        let span = Span::new();
+        let observed = engine::list(&span.backend(&backend), &req, None).unwrap();
+        assert_eq!(
+            crate::output::list_json(&plain),
+            crate::output::list_json(&observed)
+        );
+        let line = span.line();
+        // Two graphs for matching seeds, then two for dependent hydration.
+        assert_eq!(field(&line, "selection_query_calls="), 4);
+        assert!(field(&line, "facts_read_calls=") > 0);
+        assert!(field(&line, "facts_decode_calls=") > 0);
+        assert!(field(&line, "snapshot_build_calls=") > 0);
+        assert!(line.contains("phase_accounting_valid=true"));
+        assert!(!line.contains("synthetic"));
+    }
+
+    #[test]
+    fn error_and_uncovered_time_are_not_misattributed_to_known_phases() {
+        let span = Span::new();
+        let error: Result<()> = span.query(|| {
+            observe_backend(ReadPhase::SelectionQuery, true);
+            std::thread::sleep(Duration::from_millis(15));
+            observe_backend(ReadPhase::SelectionQuery, false);
+            // No known phase covers this synthetic delay: it MUST be remainder.
+            std::thread::sleep(Duration::from_millis(15));
+            Err(SdError::refused("synthetic-private-error"))
+        });
+        assert!(error
+            .unwrap_err()
+            .message
+            .contains("synthetic-private-error"));
+        let line = span.line();
+        assert!(field(&line, "selection_query_ms=") >= 15);
+        assert!(field(&line, "backend_remainder_ms=") >= 15);
+        assert!(line.ends_with("failed=true"));
+        assert!(!line.contains("synthetic-private-error"));
+    }
+
+    #[test]
+    fn outcomes_are_request_local_and_early_exit_clears_pending_sample() {
+        {
+            let _capture = ReaderCapture::new();
+            let span = Span::new();
+            span.finish();
+            drop(span);
+            // Dropping without a decision must discard this inner success.
+        }
+        assert!(PENDING.with(|slot| slot.borrow().is_none()));
+        let capture = ReaderCapture::new();
+        let span = Span::new();
+        std::thread::sleep(Duration::from_millis(2));
+        // Inner failure; outer freshness was not evaluated.
+        drop(span);
+        capture.finish(Freshness::NotEvaluated, 7, 10);
+        let line = last_line().unwrap();
+        assert!(line.contains("failed=true"));
+        assert!(line.contains("freshness_outcome=not_evaluated"));
+        assert!(line.contains("reader_wait_ms=7"));
+        assert!(PENDING.with(|slot| slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn synthetic_success_reports_accepted_only_after_outer_decision() {
+        let capture = ReaderCapture::new();
+        let span = Span::new();
+        span.finish();
+        drop(span);
+        // Synthetic elapsed input exercises the slow-success emission arm
+        // without a real one-second wait or production request.
+        PENDING.with(|slot| slot.borrow_mut().as_mut().unwrap().elapsed = Duration::from_secs(1));
+        capture.finish(Freshness::Accepted, 20, 1005);
+        let line = last_line().unwrap();
+        assert!(line.contains("failed=false"));
+        assert!(line.contains("freshness_outcome=accepted"));
+        assert!(line.contains("reader_wait_ms=20"));
+    }
+
+    #[test]
+    fn process_limiter_does_not_emit_more_than_once_per_minute() {
+        let now = Instant::now();
+        let mut last = None;
+        assert!(admitted(&mut last, now));
+        assert!(!admitted(&mut last, now + Duration::from_secs(59)));
+        assert!(admitted(&mut last, now + Duration::from_secs(60)));
+        assert!(!admitted(&mut last, now + Duration::from_secs(61)));
+    }
+
+    fn field(line: &str, key: &str) -> u128 {
+        line.split_whitespace()
+            .find_map(|part| part.strip_prefix(key))
+            .unwrap()
+            .parse()
+            .unwrap()
     }
 }

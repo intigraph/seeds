@@ -1245,7 +1245,9 @@ fn answer(
     }
     let category = spans::category(&request.command);
     let budget = request.max_ms;
+    let list_capture = (request.command == "list").then(super::list_spans::ReaderCapture::new);
     let result = render(board, c, cfg, request, now);
+    let rendered = result.is_ok();
     let (after, changed) = clock.sample();
     if changed {
         board.clock_discontinuity();
@@ -1280,6 +1282,20 @@ fn answer(
                 ))
             }
         });
+    if let Some(capture) = list_capture {
+        let freshness = if !rendered {
+            super::list_spans::Freshness::NotEvaluated
+        } else if result.is_ok() {
+            super::list_spans::Freshness::Accepted
+        } else {
+            super::list_spans::Freshness::Refused
+        };
+        capture.finish(
+            freshness,
+            now.saturating_sub(since),
+            after.saturating_sub(now),
+        );
+    }
     let result = result.map_err(|reason| refusals.report(after, &reason));
     let failed = result.is_err();
     let sending = Instant::now();

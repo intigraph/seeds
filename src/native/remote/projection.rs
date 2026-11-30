@@ -357,7 +357,9 @@ predicate="https://schema.org/agent"
     }
 
     fn parity(remote: &RemoteBackend, req: &CountReq) -> CountSource {
-        let (actual, source) = remote.count_summary_with_source(req).unwrap();
+        let (actual, source) = remote
+            .count_summary_with_source(req)
+            .unwrap_or_else(|error| panic!("synthetic count request {req:?} failed: {error:?}"));
         let reference = remote.sparql_count_summary(req).unwrap();
         assert_eq!(actual.total, reference.total, "{req:?}");
         assert_eq!(actual.groups, reference.groups, "{req:?}");

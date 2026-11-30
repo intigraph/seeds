@@ -782,22 +782,13 @@ impl Backend for QuipuBackend {
             let include_defaults = if probe_cut.is_some() {
                 self.has_default_status_candidates(&graph)?
             } else {
-                // A local query without open cannot match a missing status.
-                // No absence probe is needed to use its combined owner plan.
-                // Attached stores retain their existing conservative plan.
-                !self.store.attachments().is_empty()
-                    || q.statuses
-                        .as_ref()
-                        .is_some_and(|statuses| statuses.contains("open"))
+                true
             };
             let pattern =
                 vocab::seed_query_pattern_var_with_status_defaults(q, "?s", include_defaults)
                     .unwrap_or_else(|| original.clone());
             let mut selected = self.subjects_matching(&graph, &pattern)?;
-            if !include_defaults
-                && probe_cut.is_some()
-                && probe_cut != Some(self.store.transaction_head()?)
-            {
+            if !include_defaults && probe_cut != Some(self.store.transaction_head()?) {
                 // One conservative retry, not a cached absence claim. A
                 // concurrent external writer may have introduced a default.
                 selected = self.subjects_matching(&graph, &original)?;

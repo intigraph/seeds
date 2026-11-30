@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.14] - 2026-11-30
+
+### Fixed
+
+- Use fast owner selection for non-open local statuses (#385) ([1fa4fe2](https://github.com/scbrown/seeds/commit/1fa4fe2725ac42f46f4dfc8d13d52209ce11f082))
+- Use fast owner selection for non-open local statuses (#385) (#388) ([eb96f4a](https://github.com/scbrown/seeds/commit/eb96f4a6ec864c5e7dc3e007bd18b1984bc1bd01))
+
+### Reverted
+
+- Withdraw owner selection after failed main CI (#387) ([41ce3a7](https://github.com/scbrown/seeds/commit/41ce3a71d2d7e2d82037a80f130206b8237c1ccb))
+
 ## [0.31.13] - 2026-11-30
 
 ### Fixed

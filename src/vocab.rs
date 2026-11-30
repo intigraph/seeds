@@ -433,7 +433,7 @@ pub(crate) fn seed_query_pattern_var_with_status_defaults(
     seed_query_pattern_scoped(q, "", subject, include_missing_status)
 }
 
-fn open_family_status(status: &str) -> bool {
+pub(crate) fn open_family_status(status: &str) -> bool {
     matches!(
         status,
         "open" | "in_progress" | "blocked" | "hooked" | "deferred"

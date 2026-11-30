@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.15] - 2026-11-30
+
+### Perf
+
+- *(list)* Filter labels after active-owner selection (#389) ([4822b64](https://github.com/scbrown/seeds/commit/4822b64c73690758d0b87566eadb71b01c42c4c6))
+
 ## [0.31.14] - 2026-11-30
 
 ### Fixed

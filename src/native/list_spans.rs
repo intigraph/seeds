@@ -24,6 +24,8 @@ pub(super) struct Span {
     started: Instant,
     backend: Cell<Duration>,
     succeeded: Cell<bool>,
+    selection_shapes: Cell<u16>,
+    selection_shape_calls: Cell<u64>,
     phases: backend_phases::Capture,
 }
 
@@ -33,6 +35,8 @@ impl Span {
             started: Instant::now(),
             backend: Cell::new(Duration::ZERO),
             succeeded: Cell::new(false),
+            selection_shapes: Cell::new(0),
+            selection_shape_calls: Cell::new(0),
             phases: backend_phases::Capture::new(),
         }
     }
@@ -53,6 +57,30 @@ impl Span {
         self.succeeded.set(true);
     }
 
+    fn selection_shape(&self, req: &SeedQuery) {
+        // Presence bits only: never retain filter values, names or counts.
+        let flags = [
+            req.statuses.is_some(),
+            req.statuses.as_ref().is_some_and(|s| s.contains("open")),
+            req.other_statuses,
+            req.issue_type.is_some(),
+            req.issue_type.as_deref() == Some("task"),
+            req.assignee.is_some(),
+            !req.labels.is_empty(),
+            req.priority.is_some(),
+            req.parent.is_some(),
+            req.lane.is_some(),
+        ];
+        let mask = flags
+            .into_iter()
+            .enumerate()
+            .fold(0, |mask, (bit, set)| mask | (u16::from(set) << bit));
+        self.selection_shapes
+            .set(self.selection_shapes.get() | mask);
+        self.selection_shape_calls
+            .set(self.selection_shape_calls.get().saturating_add(1));
+    }
+
     #[cfg(test)]
     fn line(&self) -> String {
         self.line_with(&self.phases.sample())
@@ -61,11 +89,13 @@ impl Span {
     fn line_with(&self, sample: &backend_phases::Sample) -> String {
         let total = self.started.elapsed();
         format!(
-            "sd read-stream: list_phase_span backend_query_ms={} local_render_ms={} list_total_ms={}{} failed={}",
+            "sd read-stream: list_phase_span backend_query_ms={} local_render_ms={} list_total_ms={}{} selection_shape_mask={} selection_shape_calls={} failed={}",
             self.backend.get().as_millis(),
             total.saturating_sub(self.backend.get()).as_millis(),
             total.as_millis(),
             sample.fields(self.backend.get()),
+            self.selection_shapes.get(),
+            self.selection_shape_calls.get(),
             !self.succeeded.get()
         )
     }
@@ -204,6 +234,7 @@ impl Backend for Measured<'_> {
         self.span.query(|| self.inner.list_page(req))
     }
     fn snapshot_where(&self, req: &SeedQuery) -> Result<Snapshot> {
+        self.span.selection_shape(req);
         self.span.query(|| self.inner.snapshot_where(req))
     }
     fn snapshot_seeds(&self, ids: &[String]) -> Result<Snapshot> {
@@ -310,6 +341,31 @@ mod phase_tests {
         engine,
         quipu_backend::{QuipuBackend, ReadPhase},
     };
+
+    #[test]
+    fn selection_shapes_preserve_results_without_logging_filter_values() {
+        let backend = QuipuBackend::in_memory("urn:test:shape-board").unwrap();
+        let span = Span::new();
+        for owner in ["private-owner-one", "private-owner-two"] {
+            let query = SeedQuery {
+                assignee: Some(owner.into()),
+                statuses: Some(["closed".into()].into()),
+                labels: ["private-label".into()].into(),
+                ..Default::default()
+            };
+            let expected = backend.snapshot_where(&query).unwrap();
+            let actual = span.backend(&backend).snapshot_where(&query).unwrap();
+            assert_eq!(expected.seeds, actual.seeds);
+        }
+        let line = span.line();
+        assert_eq!(field(&line, "selection_shape_mask="), 1 | 32 | 64);
+        assert_eq!(field(&line, "selection_shape_calls="), 2);
+        assert!(!line.contains("private-"));
+        assert!(!line.contains("closed"));
+        let other = Span::new();
+        assert_eq!(field(&other.line(), "selection_shape_mask="), 0);
+        assert_eq!(field(&other.line(), "selection_shape_calls="), 0);
+    }
 
     #[test]
     fn actual_embedded_seams_preserve_synthetic_results() {

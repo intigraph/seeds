@@ -203,6 +203,12 @@ Remote and historical reads keep their existing plans. The index probe is
 included in selection time and call counts. Neither
 this plan nor a fast inner result changes the reader's outer freshness limit.
 
+Local owner queries for `in_progress`, `blocked`, `hooked` or `deferred` also
+use the combined owner plan when their other filters allow it. A query that
+does not request `open` cannot select a missing status, so it needs neither
+the status-presence probe nor its transaction-cut retry. Closed-status and
+attached-store queries retain their existing plans.
+
 `backend_remainder_ms` exposes backend time outside those boundaries, including
 unobserved backend implementations; zero phase times alone do not mean no work.
 `selection_shape_mask` records only filter presence, with bits 0 through 9 for

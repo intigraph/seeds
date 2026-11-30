@@ -4753,8 +4753,25 @@ mod tests {
 
     impl Drop for Server {
         fn drop(&mut self) {
+            let pid = self.child.id();
+            let status = self.child.try_wait();
             let _ = self.child.kill();
             let _ = self.child.wait();
+            if std::thread::panicking() {
+                use std::io::{Read, Seek, SeekFrom};
+                eprintln!("owned quipu fixture pid={pid} status_before_cleanup={status:?}");
+                if let Ok(mut log) = std::fs::File::open(self.dir.join("server.stderr")) {
+                    if let Ok(metadata) = log.metadata() {
+                        let _ = log.seek(SeekFrom::Start(metadata.len().saturating_sub(16_384)));
+                        let mut tail = Vec::new();
+                        let _ = log.take(16_384).read_to_end(&mut tail);
+                        eprintln!(
+                            "owned quipu fixture stderr tail:\n{}",
+                            String::from_utf8_lossy(&tail)
+                        );
+                    }
+                }
+            }
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -4797,13 +4814,18 @@ mod tests {
                     "explicit owned-fixture index preparation failed"
                 );
             }
+            let stderr = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join("server.stderr"))
+                .unwrap();
             let child = std::process::Command::new(bin)
                 .args(["--db", dir.join("q.db").to_str().unwrap()])
                 .args(["--bind", &format!("127.0.0.1:{port}")])
                 .current_dir(&dir)
                 .env("HOME", &dir)
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+                .stderr(std::process::Stdio::from(stderr))
                 .spawn()
                 .unwrap();
             let mut server = Server {

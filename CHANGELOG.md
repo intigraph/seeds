@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.13] - 2026-11-30
+
+### Fixed
+
+- Skip needless default-status scans in local lists (#383) ([6405428](https://github.com/scbrown/seeds/commit/6405428db05ff483eb4028a2d7644cc773b27d11))
+
 ## [0.31.12] - 2026-11-30
 
 ### Added

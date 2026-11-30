@@ -181,8 +181,37 @@ materialization. For a local replica it measures local backend work, not an HTTP
 round trip. `local_render_ms` is the rest of the list operation, including local
 filtering, sorting and output formatting. These non-overlapping wall spans help
 separate backend work from local work; backend time is not pure network latency.
-Failures keep their original result and the span contains only timings and a
-`failed` flag. No command arguments or query bodies are logged.
+For the embedded replica, fixed local phases split selection query evaluation
+(`selection_query_ms`), subject decoding (`selection_decode_ms`), entity-fact
+fetches (`facts_read_ms`), fact decoding (`facts_decode_ms`) and item assembly
+(`snapshot_build_ms`). Whole-snapshot fallback uses `whole_query_ms` and
+`whole_decode_ms` instead. Each phase has a fixed numeric `_calls` count. These
+callbacks contain no clocks in the portable core; the native per-list observer
+measures monotonic elapsed time. No remote request exists on this serving path;
+query evaluation includes the embedded engine's result materialization, not a
+separate network or server-evaluation measurement.
+
+`backend_remainder_ms` exposes backend time outside those boundaries, including
+unobserved backend implementations; zero phase times alone do not mean no work.
+`phase_accounting_valid=false` flags incomplete/overlapping phase events instead
+of claiming a complete split. `list_total_ms` covers the entire inner operation.
+The same reader line adds `reader_wait_ms` (decode/queue/parked proof wait),
+`reader_render_ms` and `reader_remainder_ms` (reader render time outside the list).
+Durations round down to milliseconds; totals can differ by rounding. These are
+wall spans including descheduling, not CPU counters or causal attribution.
+
+`failed` retains the **inner list result**. The reader defers that observation
+until the same request's unchanged outer proof gate decides
+`freshness_outcome=accepted|refused|not_evaluated`. An inner `failed=false` can
+therefore accompany `freshness_outcome=refused`; this is not a successful client
+read. `not_evaluated` also labels standalone list diagnostics and outer exits
+before a post-render proof decision. Send and client validation remain separate
+in the existing outer/client spans. No request identifiers, query bodies, item
+contents or error text are logged, and observations are never joined by guessed
+timestamps. A successful fast list is normally omitted; an outer freshness
+refusal can emit even when its inner list was fast, under the same one-line per
+minute process cap. Failed and early-exit requests cannot leave a pending sample
+for a later request or another thread.
 
 These observations do not change the IPC envelope, retry a refusal, or relax
 the maximum 5000 ms freshness bound. They are sampled diagnostics, not a count

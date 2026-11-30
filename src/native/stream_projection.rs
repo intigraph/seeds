@@ -87,8 +87,10 @@ impl StreamBoard {
             policy_digest: binding.policy_digest.clone(),
             manifest_sha256,
         })?;
+        let mut backend = QuipuBackend::read_only(store, graph);
+        backend.set_read_observer(Some(super::list_spans::observe_backend));
         Ok(Self {
-            backend: QuipuBackend::read_only(store, graph),
+            backend,
             applier,
             manifest,
             bootstrapped: false,

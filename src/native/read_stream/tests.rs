@@ -1337,3 +1337,52 @@ fn instrumented_reader_still_refuses_expired_proof_and_emits_span() {
     assert!(line.contains("side=reader category=list"));
     assert!(line.contains("render_ms=") && line.contains("send_ms="));
 }
+
+/// Synthetic replica only: inner list succeeds but the unchanged outer proof
+/// gate refuses it. The SAME diagnostic must never claim freshness accepted.
+#[test]
+fn list_backend_phase_receipt_preserves_outer_freshness_refusal() {
+    fn delayed(phase: crate::quipu_backend::ReadPhase, begin: bool) {
+        super::super::list_spans::observe_backend(phase, begin);
+        if begin && matches!(phase, crate::quipu_backend::ReadPhase::SelectionQuery) {
+            // Four synthetic calls cross the slow-log threshold as well as the proof cap.
+            thread::sleep(Duration::from_millis(300));
+        }
+    }
+    let mut f = Fixture::new();
+    let mut clock = Clock::new();
+    let (now, _) = clock.sample();
+    f.prove(1, now);
+    f.board
+        .read(now, 5000, |b, _| {
+            b.set_read_observer(Some(delayed));
+            Ok(())
+        })
+        .unwrap();
+    let (mut server, mut client) = UnixStream::pair().unwrap();
+    let mut request = f.request(&["sd", "list"]);
+    request.max_ms = 500;
+    answer(
+        &mut server,
+        request,
+        &mut f.board,
+        &f.config,
+        &f.cfg,
+        &mut clock,
+        now,
+        0,
+        &mut refusals::Refusals::default(),
+    );
+    let reply: std::result::Result<Reply, String> = receive(&mut client, MAX_REPLY).unwrap();
+    assert!(reply
+        .err()
+        .expect("outer proof must refuse")
+        .contains("proof_budget"));
+    let line = super::super::list_spans::last_line().unwrap();
+    assert!(line.contains("failed=false"), "{line}");
+    assert!(line.contains("freshness_outcome=refused"), "{line}");
+    assert!(line.contains("selection_query_calls=4"), "{line}");
+    assert!(line.contains("phase_accounting_valid=true"), "{line}");
+    assert!(!line.contains(GRAPH));
+    assert!(!line.contains(&f.id));
+}

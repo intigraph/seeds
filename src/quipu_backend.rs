@@ -20,6 +20,9 @@ use crate::model::{Fact, Obj, Snapshot};
 use crate::validate;
 use crate::vocab::{self, term};
 
+mod read_phases;
+pub use read_phases::{ReadObserver, ReadPhase};
+
 /// The name the seeds shapes are registered under in a store, so a pendant
 /// exported from it carries them in `shapes.ttl`.
 pub const SHAPES_NAME: &str = "seeds";
@@ -30,6 +33,7 @@ pub struct QuipuBackend {
     graph_iri: String,
     writable: bool,
     lane_caps: crate::model::LaneCapSettings,
+    read_observer: Option<ReadObserver>,
 }
 
 /// Bound `UNION` branches per local dependents read (ids x edge predicates).
@@ -38,6 +42,16 @@ pub struct QuipuBackend {
 const DEPENDENT_BRANCHES_PER_READ: usize = 32;
 
 impl QuipuBackend {
+    /// Install optional clock-free read events (native diagnostics only).
+    /// Reads, results and authority remain identical without an observer.
+    pub fn set_read_observer(&mut self, observer: Option<ReadObserver>) {
+        self.read_observer = observer;
+    }
+
+    fn phase(&self, phase: ReadPhase) -> read_phases::Guard {
+        read_phases::Guard::new(self.read_observer, phase)
+    }
+
     /// Hand the backend the project file's `[lanes]` caps (aegis-8dda.3).
     pub fn set_lane_cap_config(&mut self, caps: crate::model::LaneCapSettings) {
         self.lane_caps = caps;
@@ -61,6 +75,7 @@ impl QuipuBackend {
             graph_iri: graph_iri.to_string(),
             writable: true,
             lane_caps: Default::default(),
+            read_observer: None,
         })
     }
 
@@ -71,6 +86,7 @@ impl QuipuBackend {
             graph_iri: graph_iri.to_string(),
             writable: false,
             lane_caps: Default::default(),
+            read_observer: None,
         }
     }
 
@@ -176,7 +192,12 @@ impl QuipuBackend {
             return Ok(None);
         };
         let mut out = Vec::new();
-        for f in self.store.entity_facts_in_graph(e, g)? {
+        let facts = {
+            let _phase = self.phase(ReadPhase::FactsRead);
+            self.store.entity_facts_in_graph(e, g)?
+        };
+        let _phase = self.phase(ReadPhase::FactsDecode);
+        for f in facts {
             if let Some(o) = self.obj_of(&f.value)? {
                 out.push((self.store.resolve(f.attribute)?, o));
             }
@@ -240,7 +261,11 @@ impl QuipuBackend {
     /// Every fact in one named graph, grouped by subject IRI.
     fn subjects(&self, graph: &str, at: Option<u64>) -> Result<BTreeMap<String, Vec<Fact>>> {
         let q = format!("SELECT ?s ?p ?o WHERE {{ GRAPH <{graph}> {{ ?s ?p ?o }} }}");
-        let result = query_temporal(&self.store, &q, &Self::ctx(at)?)?;
+        let result = {
+            let _phase = self.phase(ReadPhase::WholeQuery);
+            query_temporal(&self.store, &q, &Self::ctx(at)?)?
+        };
+        let _phase = self.phase(ReadPhase::WholeDecode);
         let mut by_subject: BTreeMap<String, Vec<Fact>> = BTreeMap::new();
         let mut names: BTreeMap<i64, String> = BTreeMap::new();
         for row in result.rows() {
@@ -268,7 +293,11 @@ impl QuipuBackend {
     /// state. A local store has no row cap or HTTP budget, so one query.
     fn subjects_matching(&self, graph: &str, pattern: &str) -> Result<BTreeSet<String>> {
         let q = format!("SELECT DISTINCT ?s WHERE {{ GRAPH <{graph}> {{ {pattern} }} }}");
-        let result = query_temporal(&self.store, &q, &Self::ctx(None)?)?;
+        let result = {
+            let _phase = self.phase(ReadPhase::SelectionQuery);
+            query_temporal(&self.store, &q, &Self::ctx(None)?)?
+        };
+        let _phase = self.phase(ReadPhase::SelectionDecode);
         let mut out = BTreeSet::new();
         for row in result.rows() {
             if let Some(Value::Ref(s)) = row.get("s") {
@@ -352,6 +381,7 @@ impl QuipuBackend {
             }
             graphs.push(facts);
         }
+        let _phase = self.phase(ReadPhase::SnapshotBuild);
         let mut snapshot = Snapshot::from_graphs(&graphs[0], &graphs[1]);
         snapshot.tx = u64::try_from(self.store.transaction_head()?).unwrap_or(0);
         Ok(snapshot)
@@ -698,6 +728,7 @@ impl Backend for QuipuBackend {
     fn snapshot(&self, at: Option<u64>) -> Result<Snapshot> {
         let project = self.subjects(&self.graph_iri, at)?;
         let ephemeral = self.subjects(&vocab::ephemeral_graph(&self.graph_iri), at)?;
+        let _phase = self.phase(ReadPhase::SnapshotBuild);
         let mut snap = Snapshot::from_graphs(&project, &ephemeral);
         snap.tx = u64::try_from(self.store.transaction_head()?).unwrap_or(0);
         if let Some(at) = at {

@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.16] - 2026-11-30
+
+### Fixed
+
+- Keep owner-label selections fast across status families (#391) ([a20a993](https://github.com/scbrown/seeds/commit/a20a99330c7c8770e9655d7eb1005fc1a2ebeb17))
+
 ## [0.31.15] - 2026-11-30
 
 ### Perf

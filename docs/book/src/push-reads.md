@@ -205,6 +205,12 @@ this plan nor a fast inner result changes the reader's outer freshness limit.
 
 `backend_remainder_ms` exposes backend time outside those boundaries, including
 unobserved backend implementations; zero phase times alone do not mean no work.
+`selection_shape_mask` records only filter presence, with bits 0 through 9 for
+statuses, status includes open, other statuses, type, type is task, assignee,
+labels, priority, parent and lane respectively. No filter values are retained.
+`selection_shape_calls` counts scoped selection requests in this list operation;
+the mask combines their bits when there is more than one. A zero call count
+means this operation did not use the observed scoped-selection boundary.
 `phase_accounting_valid=false` flags incomplete/overlapping phase events instead
 of claiming a complete split. `list_total_ms` covers the entire inner operation.
 The same reader line adds `reader_wait_ms` (decode/queue/parked proof wait),

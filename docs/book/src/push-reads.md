@@ -209,11 +209,22 @@ does not request `open` cannot select a missing status, so it needs neither
 the status-presence probe nor its transaction-cut retry. Closed-status and
 attached-store queries retain their existing plans.
 
+For an otherwise simple local owner/active-status query with labels, selection
+reads the owner/status superset and the caller applies the exact labels after
+hydration, as the backend contract permits. This avoids repeated scoped label
+joins without broadening selection beyond that owner's active statuses. Other
+filters, closed/unknown statuses and attached stores keep their existing plans;
+missing-status probes, transaction-cut retries and the outer proof limit remain
+unchanged. Synthetic timing is not an installed freshness acceptance result.
+
 `backend_remainder_ms` exposes backend time outside those boundaries, including
 unobserved backend implementations; zero phase times alone do not mean no work.
 `selection_shape_mask` records only filter presence, with bits 0 through 9 for
 statuses, status includes open, other statuses, type, type is task, assignee,
-labels, priority, parent and lane respectively. No filter values are retained.
+labels, priority, parent and lane respectively. Bit 10 marks a nonempty,
+active-family-only status set without other statuses; bit 11 marks the presence
+of `closed`. These fixed categories distinguish the active-owner plan from other
+status shapes without retaining filter values.
 `selection_shape_calls` counts scoped selection requests in this list operation;
 the mask combines their bits when there is more than one. A zero call count
 means this operation did not use the observed scoped-selection boundary.

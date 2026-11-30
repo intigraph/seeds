@@ -13,11 +13,18 @@ use seeds::{
 #[test]
 fn explicit_status_board_keeps_results_without_correlated_default_scan() {
     for status in ["open", "in_progress", "blocked", "hooked", "deferred"] {
-        compare_status_selection(status);
+        compare_status_selection(status, false);
     }
 }
 
-fn compare_status_selection(wanted: &str) {
+#[test]
+fn labeled_owner_status_selection_keeps_exact_caller_results() {
+    for status in ["open", "in_progress", "blocked", "hooked", "deferred"] {
+        compare_status_selection(status, true);
+    }
+}
+
+fn compare_status_selection(wanted: &str, labeled: bool) {
     let mut backend = QuipuBackend::read_only(Store::open_in_memory().unwrap(), "urn:board");
     let graph = backend.store_mut().graph_create("urn:board").unwrap();
     let ty = backend.store().intern(vocab::RDF_TYPE).unwrap();
@@ -29,6 +36,7 @@ fn compare_status_selection(wanted: &str) {
         .intern(&vocab::principal_iri("reader"))
         .unwrap();
     let id = backend.store().intern(&term::identifier()).unwrap();
+    let label = backend.store().intern(&term::label()).unwrap();
     let mut datums = Vec::new();
     for n in 0..1000 {
         let entity = backend
@@ -60,6 +68,20 @@ fn compare_status_selection(wanted: &str) {
                 op: Op::Assert,
             });
         }
+        if labeled {
+            for (present, value) in [(n % 3 != 2, "selected { ?s"), (n % 4 < 2, "second")] {
+                if present {
+                    datums.push(Datum {
+                        entity,
+                        attribute: label,
+                        value: Value::Str(value.into()),
+                        valid_from: "2026-01-01T00:00:00Z".into(),
+                        valid_to: None,
+                        op: Op::Assert,
+                    });
+                }
+            }
+        }
     }
     backend
         .store_mut()
@@ -68,6 +90,11 @@ fn compare_status_selection(wanted: &str) {
     let query = SeedQuery {
         assignee: Some("reader".into()),
         statuses: Some([wanted.into()].into()),
+        labels: if labeled {
+            ["selected { ?s".into(), "second".into()].into()
+        } else {
+            Default::default()
+        },
         ..Default::default()
     };
     let old = std::time::Instant::now();
@@ -78,9 +105,19 @@ fn compare_status_selection(wanted: &str) {
     let new = std::time::Instant::now();
     let selected = backend.snapshot_where(&query).unwrap();
     let after = new.elapsed();
-    assert_eq!(legacy.rows().len(), 20);
-    assert_eq!(selected.seeds.len(), 20);
-    assert!(selected.seeds.values().all(|s| query.matches(s)));
+    let expected_count = if labeled {
+        (0..20).filter(|n| n % 3 != 2 && n % 4 < 2).count()
+    } else {
+        20
+    };
+    assert_eq!(legacy.rows().len(), expected_count);
+    // A backend may return a superset; the caller applies every exact filter.
+    // It must remain bounded to this owner's active family, not the board.
+    assert!(selected.seeds.len() <= 20);
+    assert_eq!(
+        selected.seeds.values().filter(|s| query.matches(s)).count(),
+        expected_count
+    );
     let expected = legacy
         .rows()
         .iter()
@@ -93,12 +130,13 @@ fn compare_status_selection(wanted: &str) {
         .collect::<std::collections::BTreeSet<_>>();
     let actual = selected
         .seeds
-        .keys()
-        .map(|id| vocab::item_iri(id))
+        .iter()
+        .filter(|(_, seed)| query.matches(seed))
+        .map(|(id, _)| vocab::item_iri(id))
         .collect();
     assert_eq!(expected, actual);
     eprintln!(
-        "synthetic_status_selection status={wanted} items=1000 legacy_selection_us={} optimized_snapshot_us={}",
+        "synthetic_status_selection status={wanted} labeled={labeled} items=1000 legacy_selection_us={} optimized_snapshot_us={}",
         before.as_micros(),
         after.as_micros()
     );
@@ -140,6 +178,15 @@ fn write_between_probe_and_selection(phase: seeds::quipu_backend::ReadPhase, beg
 
 #[test]
 fn a_concurrent_external_default_status_is_not_lost_after_the_probe() {
+    compare_concurrent_default(false);
+}
+
+#[test]
+fn labeled_owner_keeps_a_concurrent_default_status_after_the_probe() {
+    compare_concurrent_default(true);
+}
+
+fn compare_concurrent_default(labeled: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("synthetic.db");
     let mut store = Store::open(path.to_str().unwrap()).unwrap();
@@ -172,10 +219,22 @@ fn a_concurrent_external_default_status_is_not_lost_after_the_probe() {
         .unwrap();
     let writer = Store::open(path.to_str().unwrap()).unwrap();
     let late = writer.intern(&vocab::item_iri("sd-late")).unwrap();
-    let datums = vec![
+    let mut datums = vec![
         datum(late, ty, Value::Ref(class)),
         datum(late, id, Value::Str("sd-late".into())),
     ];
+    if labeled {
+        datums.push(datum(
+            late,
+            store.intern(&term::assigned_to()).unwrap(),
+            Value::Str("reader".into()),
+        ));
+        datums.push(datum(
+            late,
+            store.intern(&term::label()).unwrap(),
+            Value::Str("selected".into()),
+        ));
+    }
     CONCURRENT_WRITE.with(|slot| {
         *slot.borrow_mut() = Some(ConcurrentWrite {
             writer,
@@ -188,6 +247,12 @@ fn a_concurrent_external_default_status_is_not_lost_after_the_probe() {
     backend.set_read_observer(Some(write_between_probe_and_selection));
     let query = SeedQuery {
         statuses: Some(["open".into()].into()),
+        assignee: labeled.then(|| "reader".into()),
+        labels: if labeled {
+            ["selected".into()].into()
+        } else {
+            Default::default()
+        },
         ..Default::default()
     };
     let selected = backend.snapshot_where(&query).unwrap();
@@ -203,4 +268,5 @@ fn a_concurrent_external_default_status_is_not_lost_after_the_probe() {
         ["sd-late"]
     );
     assert_eq!(selected.seeds["sd-late"].status, "open");
+    assert!(query.matches(&selected.seeds["sd-late"]));
 }

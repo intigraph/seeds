@@ -70,6 +70,16 @@ impl Span {
             req.priority.is_some(),
             req.parent.is_some(),
             req.lane.is_some(),
+            !req.other_statuses
+                && req.statuses.as_ref().is_some_and(|statuses| {
+                    !statuses.is_empty()
+                        && statuses
+                            .iter()
+                            .all(|status| crate::vocab::open_family_status(status))
+                }),
+            req.statuses
+                .as_ref()
+                .is_some_and(|statuses| statuses.contains("closed")),
         ];
         let mask = flags
             .into_iter()
@@ -358,13 +368,39 @@ mod phase_tests {
             assert_eq!(expected.seeds, actual.seeds);
         }
         let line = span.line();
-        assert_eq!(field(&line, "selection_shape_mask="), 1 | 32 | 64);
+        assert_eq!(
+            field(&line, "selection_shape_mask="),
+            1 | 32 | 64 | (1 << 11)
+        );
         assert_eq!(field(&line, "selection_shape_calls="), 2);
         assert!(!line.contains("private-"));
         assert!(!line.contains("closed"));
         let other = Span::new();
         assert_eq!(field(&other.line(), "selection_shape_mask="), 0);
         assert_eq!(field(&other.line(), "selection_shape_calls="), 0);
+    }
+
+    #[test]
+    fn status_shape_categories_distinguish_active_closed_and_other_without_values() {
+        for (statuses, other_statuses, active, closed) in [
+            (vec![], false, false, false),
+            (vec!["in_progress", "blocked"], false, true, false),
+            (vec!["open", "closed"], false, false, true),
+            (vec!["deferred"], true, false, false),
+            (vec!["private-status"], false, false, false),
+        ] {
+            let span = Span::new();
+            span.selection_shape(&SeedQuery {
+                statuses: Some(statuses.into_iter().map(String::from).collect()),
+                other_statuses,
+                ..Default::default()
+            });
+            let line = span.line();
+            let mask = field(&line, "selection_shape_mask=");
+            assert_eq!(mask & (1 << 10) != 0, active);
+            assert_eq!(mask & (1 << 11) != 0, closed);
+            assert!(!line.contains("private-"));
+        }
     }
 
     #[test]

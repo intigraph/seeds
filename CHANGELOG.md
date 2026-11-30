@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.12] - 2026-11-30
+
+### Added
+
+- *(diagnostics)* Split list backend phases and freshness outcomes ([31d38ff](https://github.com/scbrown/seeds/commit/31d38ff2c6e6d436e8492f8d4c8f6a0cc2ca07af))
+
 ## [0.31.11] - 2026-11-30
 
 ### Fixed

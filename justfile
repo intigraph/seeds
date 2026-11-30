@@ -51,6 +51,7 @@ check:
     cargo build --locked --bin sd
     CREDENTIAL_SD="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/debug/sd")')" python3 tests/credential_descriptor.py
     HISTORY_SD="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/debug/sd")')" python3 tests/history_wire.py
+    COMMENTS_SD="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/debug/sd")')" python3 tests/historical_comments_wire.py
     MESSAGE_SD="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/debug/sd")')" python3 tests/message_show_wire.py
     TRANSFER_SD="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/debug/sd")')" python3 tests/task_transfer.py
     cargo test --no-default-features

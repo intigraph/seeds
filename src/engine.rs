@@ -5103,8 +5103,11 @@ pub fn amend_extra(
 /// `sd comments list <id>`, as of `at`.
 pub fn comment_list(b: &dyn Backend, id: &str, at: Option<u64>) -> Result<Vec<Comment>> {
     // Exact-ID comment reads need neither unrelated seeds nor their comments.
-    // Keep historical pins on the transaction snapshot, as `show` does.
-    let snap = if scoped(b, at) {
+    // Historical comments need the target family at the exact same pin, never
+    // a current-state fallback or the unrelated board on a remote backend.
+    let snap = if let Some(tx) = at {
+        b.snapshot_seed_comments_at(id, tx)?
+    } else if scoped(b, at) {
         b.snapshot_items(&[id.to_string()])?
     } else {
         b.snapshot(at)?

@@ -2845,6 +2845,48 @@ impl Backend for RemoteBackend {
         Ok(snapshot)
     }
 
+    fn snapshot_seed_comments_at(&self, id: &str, at: u64) -> Result<Snapshot> {
+        // Prove target visibility through the existing seed-only historical
+        // seam. Do not make version-history probes hydrate comment families.
+        let mut snapshot = self.snapshot_seed_at(id, Some(at))?;
+        snapshot.get(id)?;
+        let subject = vocab::item_iri(id);
+        let (rows, truncated) = self.select_marked(
+            &item_family_query(&self.both_graphs(), &[&subject], true),
+            Some(at),
+        )?;
+        if truncated || rows.len() >= ROW_CAP {
+            return Err(SdError::failed(
+                "quipu truncated historical comments; view UNKNOWN, no fallback",
+            ));
+        }
+        let mut graphs = [Facts::new(), Facts::new()];
+        for mut row in rows {
+            let (Some(Obj::Str(graph)), Some(Obj::Iri(s)), Some(Obj::Iri(p)), Some(o)) = (
+                row.remove("g"),
+                row.remove("s"),
+                row.remove("p"),
+                row.remove("o"),
+            ) else {
+                return Err(SdError::failed(
+                    "quipu returned malformed historical comments; view UNKNOWN, no fallback",
+                ));
+            };
+            let index = match graph.as_str() {
+                "0" => 0,
+                "1" => 1,
+                _ => {
+                    return Err(SdError::failed(
+                        "quipu returned an unknown historical graph; view UNKNOWN, no fallback",
+                    ))
+                }
+            };
+            graphs[index].entry(s).or_default().push((p, o));
+        }
+        snapshot.comments = Snapshot::from_graphs(&graphs[0], &graphs[1]).comments;
+        Ok(snapshot)
+    }
+
     fn snapshot_items(&self, ids: &[String]) -> Result<Snapshot> {
         let items: BTreeSet<String> = ids.iter().map(|id| vocab::item_iri(id)).collect();
         if let Some(read) = self.item_families(&items)? {

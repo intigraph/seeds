@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.11] - 2026-11-30
+
+### Fixed
+
+- *(comments)* Scope historical reads to the pinned target family ([65315c6](https://github.com/scbrown/seeds/commit/65315c619af43c5d8e3c9e7cf3a02a9ed13f5152))
+
 ## [0.31.10] - 2026-11-29
 
 ### Fixed

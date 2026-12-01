@@ -34,6 +34,10 @@ fn context() -> Ctx {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_destination(quipu::share_scrub::ShareDestination::Outward)
+    }
+
+    fn with_destination(destination: quipu::share_scrub::ShareDestination) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let mut source = QuipuBackend::in_memory(GRAPH).unwrap();
@@ -61,6 +65,7 @@ impl Fixture {
                 context_graphs: vec![],
                 tx: None,
                 expected_store_id: source.store().store_id().unwrap(),
+                destination,
             },
             dir.path(),
             &Limits::default(),
@@ -421,6 +426,24 @@ fn private_inputs_refuse_fifo_symlink_and_growth_before_reading() {
     assert!(private_file(&link, 1024).is_err());
     assert!(private_file(&file, 3).is_err());
     assert_eq!(private_file(&file, 4).unwrap(), b"1234");
+}
+
+#[test]
+fn internal_destination_bootstrap_preserves_strict_manifest_validation() {
+    let mut fx = Fixture::with_destination(quipu::share_scrub::ShareDestination::Internal);
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(&fx.config.manifest).unwrap()).unwrap();
+    assert_eq!(manifest["destination"], "internal");
+    assert!(fx.config.bootstrap().is_ok());
+
+    // The new wire fields are understood; arbitrary extensions remain refused
+    // even when the operator's byte pin matches the changed input.
+    manifest["unrecognized_extension"] = json!(true);
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    fs::write(&fx.config.manifest, &bytes).unwrap();
+    fx.config.manifest_sha256 = super::super::attest::sha256_hex(&bytes);
+    let error = fx.config.bootstrap().err().unwrap().to_string();
+    assert!(error.contains("invalid bounded protocol input"), "{error}");
 }
 
 #[test]

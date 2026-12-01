@@ -53,6 +53,7 @@ impl Tree {
         let mut graphs = vec![GRAPH.into(), vocab::ephemeral_graph(GRAPH)];
         graphs.sort();
         let request = Request {
+            destination: quipu::share_scrub::ShareDestination::Outward,
             graphs: graphs.clone(),
             context_graphs: vec![],
             tx: None,

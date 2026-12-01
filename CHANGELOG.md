@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.18] - 2026-12-01
+
+### Fixed
+
+- *(read-stream)* Accept current signed bootstrap manifests (#395) ([5edf66f](https://github.com/scbrown/seeds/commit/5edf66ffc20dce4c65290087d2d450fa903330e3))
+
 ## [0.31.17] - 2026-12-01
 
 ### Fixed

@@ -393,21 +393,25 @@ pub(crate) fn seed_query_pattern_var_with_status_defaults(
         rest.assignee = None;
         let mut other_filters = rest.clone();
         other_filters.statuses = None;
-        let simple_open_family = !include_missing_status
-            && !q.other_statuses
+        other_filters.other_statuses = false;
+        let simple_status_family = !include_missing_status
             && other_filters.is_unconstrained()
-            && q.statuses.as_ref().is_some_and(|statuses| {
-                !statuses.is_empty() && statuses.iter().all(|status| open_family_status(status))
-            });
-        if simple_open_family {
-            // One status-driven BGP covers both supported owner encodings.
-            // Duplicating it in two UNION arms repeats the type/status join.
-            let owner_var = format!("{subject}_owner");
-            let scope = format!(
-                "{subject} <{}> {owner_var} . FILTER EXISTS {{ {subject} a <{}> }} FILTER(sameTerm({owner_var}, <{}>) || sameTerm({owner_var}, \"{}\")) ",
-                term::assigned_to(), term::work_item(), principal_iri(owner), escape_literal(owner),
-            );
-            return seed_query_pattern_scoped(&rest, &scope, subject, false);
+            && q.statuses
+                .as_ref()
+                .is_some_and(|statuses| !statuses.is_empty());
+        if simple_status_family {
+            // Bind the indexed owner before checking statuses. A status-first
+            // join scans closed history belonging to every other owner.
+            let status = seed_query_pattern_scoped(&rest, "", subject, false)
+                .expect("explicit statuses are constrained");
+            let owners = [
+                format!("<{}>", principal_iri(owner)),
+                format!("\"{}\"", escape_literal(owner)),
+            ];
+            return Some(owners.into_iter().map(|value| format!(
+                "{{ {subject} <{}> {value} . FILTER EXISTS {{ {subject} a <{}> }} FILTER EXISTS {{ {status} }} }}",
+                term::assigned_to(), term::work_item(),
+            )).collect::<Vec<_>>().join(" UNION "));
         }
         let owners = [
             format!("<{}>", principal_iri(owner)),

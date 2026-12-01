@@ -3,7 +3,7 @@ use super::*;
 use crate::backend::SeedQuery;
 
 #[test]
-fn owner_open_family_starts_with_status_and_closed_retains_owner_first() {
+fn explicit_status_checks_are_correlated_after_indexed_owner() {
     for status in [
         "open",
         "in_progress",
@@ -11,6 +11,7 @@ fn owner_open_family_starts_with_status_and_closed_retains_owner_first() {
         "hooked",
         "deferred",
         "closed",
+        "custom",
     ] {
         let query = SeedQuery {
             assignee: Some("reader".into()),
@@ -20,7 +21,8 @@ fn owner_open_family_starts_with_status_and_closed_retains_owner_first() {
         let pattern = seed_query_pattern_var_with_status_defaults(&query, "?s", false).unwrap();
         let status_pos = pattern.find(&format!("<{}>", term::status())).unwrap();
         let owner_pos = pattern.find(&format!("<{}>", term::assigned_to())).unwrap();
-        assert_eq!(status_pos < owner_pos, status != "closed", "{pattern}");
+        assert!(owner_pos < status_pos, "{pattern}");
+        assert!(pattern.contains("FILTER EXISTS { { { ?s"), "{pattern}");
     }
 }
 

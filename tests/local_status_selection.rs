@@ -32,7 +32,38 @@ fn labeled_owner_closed_and_other_statuses_keep_exact_caller_results() {
     compare_status_selection("open", true, true);
 }
 
+#[test]
+fn hundreds_of_owner_status_matches_keep_exact_caller_results() {
+    for (status, other) in [
+        ("in_progress", false),
+        ("closed", false),
+        ("custom", false),
+        ("open", true),
+    ] {
+        compare_status_selection_case(status, true, other, 2048, 510, 1024, false);
+    }
+}
+
+#[test]
+#[ignore = "large synthetic selection timing qualification; run explicitly"]
+fn large_labeled_closed_owner_selection() {
+    compare_status_selection_case("closed", true, false, 100_000, 510, 1024, false);
+}
+
 fn compare_status_selection(wanted: &str, labeled: bool, other_statuses: bool) {
+    compare_status_selection_case(wanted, labeled, other_statuses, 1000, 20, 999, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_status_selection_case(
+    wanted: &str,
+    labeled: bool,
+    other_statuses: bool,
+    items: usize,
+    matching: usize,
+    owned: usize,
+    legacy_check: bool,
+) {
     let mut backend = QuipuBackend::read_only(Store::open_in_memory().unwrap(), "urn:board");
     let graph = backend.store_mut().graph_create("urn:board").unwrap();
     let ty = backend.store().intern(vocab::RDF_TYPE).unwrap();
@@ -46,7 +77,7 @@ fn compare_status_selection(wanted: &str, labeled: bool, other_statuses: bool) {
     let id = backend.store().intern(&term::identifier()).unwrap();
     let label = backend.store().intern(&term::label()).unwrap();
     let mut datums = Vec::new();
-    for n in 0..1000 {
+    for n in 0..items {
         let entity = backend
             .store()
             .intern(&vocab::item_iri(&format!("sd-{n}")))
@@ -56,9 +87,9 @@ fn compare_status_selection(wanted: &str, labeled: bool, other_statuses: bool) {
             (
                 status,
                 Value::Str(
-                    if n < 20 || n == 999 {
+                    if n < matching || n >= owned {
                         wanted
-                    } else if other_statuses && n < 30 {
+                    } else if other_statuses && n < matching + 10 {
                         "custom"
                     } else if wanted == "closed" {
                         "open"
@@ -70,7 +101,7 @@ fn compare_status_selection(wanted: &str, labeled: bool, other_statuses: bool) {
             ),
             (
                 owner,
-                if n == 999 {
+                if n >= owned {
                     Value::Str("foreign".into())
                 } else if n % 2 == 0 {
                     Value::Str("reader".into())
@@ -91,8 +122,8 @@ fn compare_status_selection(wanted: &str, labeled: bool, other_statuses: bool) {
         }
         if labeled {
             for (present, value) in [
-                (n == 999 || n % 3 != 2, "selected { ?s"),
-                (n == 999 || n % 4 < 2, "second"),
+                (n >= owned || n % 3 != 2, "selected { ?s"),
+                (n >= owned || n % 4 < 2, "second"),
             ] {
                 if present {
                     datums.push(Datum {
@@ -123,46 +154,47 @@ fn compare_status_selection(wanted: &str, labeled: bool, other_statuses: bool) {
         ..Default::default()
     };
     let old = std::time::Instant::now();
-    let pattern = vocab::seed_query_pattern(&query).unwrap();
-    let sparql = format!("SELECT DISTINCT ?s WHERE {{ GRAPH <urn:board> {{ {pattern} }} }}");
-    let legacy = quipu::sparql::query(backend.store(), &sparql).unwrap();
+    let legacy = if legacy_check {
+        let pattern = vocab::seed_query_pattern(&query).unwrap();
+        let sparql = format!("SELECT DISTINCT ?s WHERE {{ GRAPH <urn:board> {{ {pattern} }} }}");
+        Some(quipu::sparql::query(backend.store(), &sparql).unwrap())
+    } else {
+        None
+    };
     let before = old.elapsed();
     let new = std::time::Instant::now();
     let selected = backend.snapshot_where(&query).unwrap();
     let after = new.elapsed();
-    let eligible = if other_statuses { 30 } else { 20 };
-    let expected_count = if labeled {
-        (0..eligible).filter(|n| n % 3 != 2 && n % 4 < 2).count()
-    } else {
-        eligible
-    };
-    assert_eq!(legacy.rows().len(), expected_count);
-    // A backend may return a superset; the caller applies every exact filter.
-    // It must remain bounded to this owner/status family, not the board.
-    assert!(selected.seeds.len() <= eligible);
-    assert_eq!(
-        selected.seeds.values().filter(|s| query.matches(s)).count(),
-        expected_count
-    );
-    let expected = legacy
-        .rows()
-        .iter()
-        .map(|row| {
-            let Value::Ref(entity) = row["s"] else {
-                panic!("subject IRI")
-            };
-            backend.store().resolve(entity).unwrap()
-        })
+    let eligible = matching + if other_statuses { 10 } else { 0 };
+    assert!(eligible <= owned && owned < items);
+    let expected = (0..eligible)
+        .filter(|n| !labeled || n % 3 != 2 && n % 4 < 2)
+        .map(|n| vocab::item_iri(&format!("sd-{n}")))
         .collect::<std::collections::BTreeSet<_>>();
+    if let Some(legacy) = legacy {
+        let legacy_ids = legacy
+            .rows()
+            .iter()
+            .map(|row| {
+                let Value::Ref(entity) = row["s"] else {
+                    panic!("subject IRI")
+                };
+                backend.store().resolve(entity).unwrap()
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(expected, legacy_ids);
+    }
+    // The status superset remains bounded to the selected owner/status family.
+    assert!(selected.seeds.len() <= eligible);
     let actual = selected
         .seeds
         .iter()
         .filter(|(_, seed)| query.matches(seed))
         .map(|(id, _)| vocab::item_iri(id))
-        .collect();
+        .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(expected, actual);
     eprintln!(
-        "synthetic_status_selection status={wanted} labeled={labeled} other_statuses={other_statuses} items=1000 legacy_selection_us={} optimized_snapshot_us={}",
+        "synthetic_status_selection status={wanted} labeled={labeled} other_statuses={other_statuses} items={items} matching={matching} owned={owned} legacy_checked={legacy_check} legacy_selection_us={} optimized_snapshot_us={}",
         before.as_micros(),
         after.as_micros()
     );

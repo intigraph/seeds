@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.17] - 2026-12-01
+
+### Fixed
+
+- Bind owner before explicit status selection (#393) ([fd1ad9a](https://github.com/scbrown/seeds/commit/fd1ad9a713c05407119470ba4a51fab13c84482c))
+
 ## [0.31.16] - 2026-11-30
 
 ### Fixed

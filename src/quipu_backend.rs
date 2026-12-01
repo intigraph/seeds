@@ -61,7 +61,7 @@ impl QuipuBackend {
     /// Wrap a store opened for writing: registers the project graph and the
     /// seeds shapes (once; a store that already holds these exact shapes is
     /// left alone).
-    pub fn writable(store: Store, graph_iri: &str) -> Result<Self> {
+    pub fn writable(mut store: Store, graph_iri: &str) -> Result<Self> {
         store.graph_create(graph_iri)?;
         let current = store
             .list_shapes()?
@@ -162,6 +162,11 @@ impl QuipuBackend {
                 lexical: b.iter().map(|x| format!("{x:02X}")).collect(),
                 datatype: "http://www.w3.org/2001/XMLSchema#hexBinary".into(),
             }),
+            Value::Triple(_) => {
+                return Err(SdError::refused(
+                    "quoted triple objects are not supported by the seed model",
+                ));
+            }
         })
     }
 

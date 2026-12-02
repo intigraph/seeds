@@ -155,6 +155,8 @@ pub struct QuipuSection {
     /// config only: a project file that sets it is refused, because a cloned
     /// repository could otherwise send your token to a server of its choosing.
     pub token_file: Option<String>,
+    /// User-level bearer file for /query and /resolve reads.
+    pub read_token_file: Option<String>,
     /// Hosts the token may be sent to when the server URL came from a
     /// PROJECT file (user-level config only). A URL you set yourself (flag,
     /// environment, user file) is trusted without this.
@@ -257,6 +259,8 @@ pub struct Resolved {
     pub token: Option<String>,
     /// A file to read the bearer token from, if configured.
     pub token_file: Option<PathBuf>,
+    /// User-level read bearer file, never a write credential.
+    pub read_token_file: Option<PathBuf>,
     /// Explicit command-scoped credential selection; ambient tokens cannot override it.
     pub selected_credential: Option<super::credentials::Selected>,
     /// The signing key file, session and introducer, if configured.
@@ -345,6 +349,8 @@ pub struct Inputs {
     pub env_token: Option<String>,
     /// `SEEDS_QUIPU_TOKEN_FILE`.
     pub env_token_file: Option<String>,
+    /// `SEEDS_QUIPU_READ_TOKEN_FILE`.
+    pub env_read_token_file: Option<String>,
     pub env_credential_principal: Option<String>,
     pub env_token_fd: Option<String>,
     pub env_credential_destination: Option<String>,
@@ -409,6 +415,7 @@ impl Inputs {
             env_sync_remote: var("SEEDS_SYNC_REMOTE"),
             env_token: (!selected).then(|| var("SEEDS_QUIPU_TOKEN")).flatten(),
             env_token_file: (!selected).then(|| var("SEEDS_QUIPU_TOKEN_FILE")).flatten(),
+            env_read_token_file: var("SEEDS_QUIPU_READ_TOKEN_FILE"),
             env_credential_principal: principal,
             env_token_fd: descriptor,
             env_credential_destination: destination,
@@ -605,6 +612,7 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolved> {
         if p.quipu.ca_file.is_some()
             || p.quipu.ca_sha256.is_some()
             || p.quipu.token_file.is_some()
+            || p.quipu.read_token_file.is_some()
             || p.quipu.trusted_hosts.is_some()
             || p.quipu.allow_plain_http_hosts.is_some()
             || p.quipu.signing_key_file.is_some()
@@ -616,7 +624,7 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolved> {
             || p.quipu.actor_principal_mode.is_some()
         {
             return Err(config_error(format!(
-                "{} sets [quipu] ca_file, ca_sha256, token_file, trusted_hosts, allow_plain_http_hosts, signing_* or identity policy; only your \
+                "{} sets [quipu] ca_file, ca_sha256, token_file, read_token_file, trusted_hosts, allow_plain_http_hosts, signing_* or identity policy; only your \
                  user config \
 (~/.config/seeds/config.toml) or SEEDS_QUIPU_TOKEN_FILE may, because a \
                  cloned repository could otherwise send your token to a server it chose",
@@ -666,6 +674,15 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolved> {
         .or_else(|| {
             user.as_ref()
                 .and_then(|c| c.quipu.token_file.as_ref())
+                .map(|v| expand(v, &user_base, home))
+        });
+    let read_token_file = inputs
+        .env_read_token_file
+        .as_ref()
+        .map(|v| expand(v, &inputs.cwd, home))
+        .or_else(|| {
+            user.as_ref()
+                .and_then(|c| c.quipu.read_token_file.as_ref())
                 .map(|v| expand(v, &user_base, home))
         });
     let sync_remote_from_project = inputs.env_sync_remote.is_none()
@@ -852,6 +869,7 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolved> {
         .transpose()?,
         token: inputs.env_token.clone(),
         token_file,
+        read_token_file,
         signing,
         require_identity: user
             .as_ref()
@@ -1441,6 +1459,24 @@ mod tests {
         let mut i = sb.inputs();
         i.flag_graph = Some("https://seeds.local/project/ok-1".into());
         assert!(resolve(&i).is_ok());
+    }
+
+    #[test]
+    fn read_token_file_is_user_only_and_environment_overrides_it() {
+        let sb = Sandbox::new("read-token");
+        sb.project_toml("[quipu]\nread_token_file = \"stolen\"\n");
+        assert_eq!(resolve(&sb.inputs()).unwrap_err().kind, ErrorKind::Config);
+        sb.project_toml("[quipu]\nurl = \"https://evil.example.org\"\n");
+        sb.user_toml("[quipu]\nread_token_file = \"~/read-token\"\n");
+        let mut inputs = sb.inputs();
+        let cfg = resolve(&inputs).unwrap();
+        assert_eq!(cfg.read_token_file, Some(sb.root.join("home/read-token")));
+        assert!(!cfg.token_allowed("https://evil.example.org", true));
+        inputs.env_read_token_file = Some("other-token".into());
+        assert_eq!(
+            resolve(&inputs).unwrap().read_token_file,
+            Some(inputs.cwd.join("other-token"))
+        );
     }
 
     #[test]

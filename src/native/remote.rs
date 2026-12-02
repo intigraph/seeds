@@ -349,6 +349,7 @@ pub struct RemoteBackend {
     base: String,
     graph: String,
     token: Option<String>,
+    read_token: Option<String>,
     /// Signs writes on the paths quipu accepts signed (aegis-bys8d1); those
     /// then carry no bearer.
     signer: Option<super::attest::Signer>,
@@ -761,6 +762,17 @@ impl RemoteBackend {
         self.lane_caps = caps;
     }
 
+    /// Read credentials are independent of write authentication and obey the same transport policy.
+    pub fn with_read_token(
+        mut self,
+        token: Option<String>,
+        plain_http_ok: &[String],
+    ) -> Result<Self> {
+        require_token_transport(&self.base, token.is_some(), plain_http_ok)?;
+        self.read_token = token;
+        Ok(self)
+    }
+
     /// Connect to the quipu server at `base` (checked with `GET /health`).
     /// `plain_http_ok` is the user's `allow_plain_http_hosts`: hosts a token
     /// may reach over plain http.
@@ -795,6 +807,7 @@ impl RemoteBackend {
             base: base.trim_end_matches('/').to_string(),
             graph: graph.to_string(),
             token,
+            read_token: None,
             signer,
             audience: None,
             #[cfg(unix)]
@@ -1032,7 +1045,14 @@ impl RemoteBackend {
         }
         let url = format!("{}{path}", self.base);
         let request = self.agent.post(&url);
-        let request = if self.signer.is_some() {
+        let bearer_read =
+            !auth && matches!(path, "/query" | "/resolve") && self.read_token.is_some();
+        let request = if bearer_read {
+            quipu_read_request(request, path.trim_start_matches('/')).set(
+                "Authorization",
+                &format!("Bearer {}", self.read_token.as_deref().unwrap()),
+            )
+        } else if self.signer.is_some() {
             let signed = self
                 .signed_request("POST", path, content_type, body.as_bytes())
                 .map_err(|e| (false, e))?;
@@ -1083,7 +1103,7 @@ impl RemoteBackend {
         {
             retry_read(|| {
                 let mut attempt = req.clone();
-                if let Some(signer) = &self.signer {
+                if let Some(signer) = self.signer.as_ref().filter(|_| !bearer_read) {
                     let header = signer
                         .header_now(
                             "POST",
@@ -1100,7 +1120,7 @@ impl RemoteBackend {
                 attempt.send_string(body).map_err(Box::new)
             })
             .map_err(|error| *error)
-        } else if path == "/query" && !auth && self.signer.is_none() {
+        } else if path == "/query" && !auth && (self.signer.is_none() || bearer_read) {
             retry_read(|| req.clone().send_string(body).map_err(Box::new)).map_err(|error| *error)
         } else {
             req.send_string(body)
@@ -1114,6 +1134,14 @@ impl RemoteBackend {
                     SdError::failed(format!("quipu {path}: reading the response: {e}")),
                 )
             }),
+            Err(ureq::Error::Status(400, r)) if require_substring => {
+                let body = r.into_string().unwrap_or_default();
+                if body.contains("substring contract cannot join a composed read") {
+                    Err((false, SdError::refused("remote full-text search is unavailable for routed graphs: substring contract cannot join a composed read; refusing a snapshot fallback")))
+                } else {
+                    Err((false, status_error(path, 400, &body)))
+                }
+            }
             Err(ureq::Error::Transport(t)) => Err((true, transport(&self.base, &t))),
             // The server refused the body for its size before evaluating
             // it: definite, and the caller may split the write.
@@ -1140,7 +1168,7 @@ impl RemoteBackend {
             )),
             // Load shedding on a read, still 429 after its retries: definite
             // (nothing was evaluated) and in the timeout class.
-            Err(ureq::Error::Status(429, r)) if path == "/query" && !auth && self.signer.is_none() => {
+            Err(ureq::Error::Status(429, r)) if path == "/query" && !auth && (self.signer.is_none() || bearer_read) => {
                 Err((false, busy_error(path, r)))
             }
             // A write is never replayed blindly; a 429 stays a definite
@@ -4163,6 +4191,12 @@ mod tests {
         recording_server_with_contract(None)
     }
     fn recording_server_with_contract(contract: Option<&'static str>) -> (String, Recorded) {
+        recording_server_with_replies(contract, vec![])
+    }
+    fn recording_server_with_replies(
+        contract: Option<&'static str>,
+        replies: Vec<(&'static str, &'static str)>,
+    ) -> (String, Recorded) {
         use std::io::{BufRead, BufReader, Read, Write};
         let contract_header = contract
             .map(|v| format!("X-Quipu-Substring-Index: {v}\r\n"))
@@ -4172,6 +4206,7 @@ mod tests {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = std::sync::Arc::clone(&seen);
         std::thread::spawn(move || {
+            let mut replies = replies.into_iter();
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream);
                 let mut first = String::new();
@@ -4198,16 +4233,155 @@ mod tests {
                 log.lock()
                     .unwrap()
                     .push((first.trim_end().to_string(), headers));
-                let reply = r#"{"graphs":[]}"#;
+                let (status, reply) = if first.starts_with("POST ") {
+                    replies.next().unwrap_or(("200 OK", r#"{"graphs":[]}"#))
+                } else {
+                    ("200 OK", r#"{"graphs":[]}"#)
+                };
                 let mut stream = reader.into_inner();
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\n{contract_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    "HTTP/1.1 {status}\r\nRetry-After: 0\r\n{contract_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                     reply.len()
                 );
             }
         });
         (base, seen)
+    }
+
+    #[test]
+    fn read_bearer_is_separate_from_write_authentication() {
+        for signed in [false, true] {
+            for configured in [false, true] {
+                let (base, seen) = recording_server();
+                let signer = signed.then(|| {
+                    let mut signer =
+                        super::super::attest::Signer::from_seed([7; 32], "s", "i").unwrap();
+                    signer.audience = super::super::attest::Audience::LegacyV1;
+                    signer
+                });
+                let backend =
+                    RemoteBackend::connect(&base, "urn:g", Some("FAKE_WRITE".into()), signer, &[])
+                        .unwrap()
+                        .with_read_token(configured.then(|| "FAKE_READ".into()), &[])
+                        .unwrap();
+                for path in ["/query", "/resolve", "/update"] {
+                    backend
+                        .post(path, "application/json", "{}", path == "/update")
+                        .unwrap();
+                }
+                let requests = seen.lock().unwrap();
+                for (line, headers) in requests
+                    .iter()
+                    .filter(|(line, _)| line.starts_with("POST "))
+                {
+                    let write = line.starts_with("POST /update ");
+                    let get = |key: &str| {
+                        headers
+                            .iter()
+                            .find(|(name, _)| name == key)
+                            .map(|(_, v)| v.as_str())
+                    };
+                    assert_eq!(
+                        get("authorization"),
+                        if write && !signed {
+                            Some("Bearer FAKE_WRITE")
+                        } else if !write && configured {
+                            Some("Bearer FAKE_READ")
+                        } else {
+                            None
+                        },
+                        "{line}"
+                    );
+                    assert_eq!(
+                        get(super::super::attest::HEADER).is_some(),
+                        signed && (write || !configured),
+                        "{line}"
+                    );
+                    if !write {
+                        assert!(get("x-quipu-source").is_some(), "{headers:?}");
+                        assert!(get("x-quipu-operation").is_some(), "{headers:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_bearer_survives_query_retries_with_a_signer() {
+        for path in ["/query", "/resolve"]
+            .into_iter()
+            .filter(|path| *path == "/query" || super::super::config::background_reads())
+        {
+            let (base, seen) =
+                recording_server_with_replies(None, vec![("429 Too Many Requests", "busy")]);
+            let mut signer = super::super::attest::Signer::from_seed([7; 32], "s", "i").unwrap();
+            signer.audience = super::super::attest::Audience::LegacyV1;
+            let backend = RemoteBackend::connect(&base, "urn:g", None, Some(signer), &[])
+                .unwrap()
+                .with_read_token(Some("FAKE_READ".into()), &[])
+                .unwrap();
+            backend.post(path, "application/json", "{}", false).unwrap();
+            let requests = seen.lock().unwrap();
+            let queries: Vec<_> = requests
+                .iter()
+                .filter(|(line, _)| line.starts_with(&format!("POST {path} ")))
+                .collect();
+            assert_eq!(queries.len(), 2);
+            for (_, headers) in queries {
+                assert!(headers
+                    .iter()
+                    .any(|(k, v)| k == "authorization" && v == "Bearer FAKE_READ"));
+                assert!(!headers
+                    .iter()
+                    .any(|(k, _)| k == super::super::attest::HEADER));
+            }
+        }
+    }
+
+    #[test]
+    fn read_bearer_obeys_plain_http_transport_policy() {
+        let (base, _) = recording_server();
+        let mut backend = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
+        backend.base = "http://remote.example.org".into();
+        assert_eq!(
+            backend
+                .with_read_token(Some("FAKE_READ".into()), &[])
+                .err()
+                .unwrap()
+                .kind,
+            ErrorKind::Config
+        );
+    }
+
+    #[test]
+    fn routed_full_text_refusal_has_no_snapshot_fallback() {
+        let (base, seen) = recording_server_with_replies(
+            None,
+            vec![(
+                "400 Bad Request",
+                "substring contract cannot join a composed read",
+            )],
+        );
+        let backend = RemoteBackend::connect(&base, "urn:g", None, None, &[])
+            .unwrap()
+            .with_read_token(Some("FAKE_READ".into()), &[])
+            .unwrap();
+        let error = backend
+            .search_page(&crate::engine::SearchReq {
+                query: "needle".into(),
+                full: true,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(error.message.contains("routed graphs"), "{error:?}");
+        assert!(error.message.contains("refusing a snapshot fallback"));
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1]
+            .1
+            .iter()
+            .any(|(k, v)| k == "x-quipu-require-substring" && v == "v6"));
     }
 
     // aegis-712c: a signed health check made every sd run wait on Quipu's

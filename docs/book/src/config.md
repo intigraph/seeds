@@ -13,6 +13,7 @@ Two keys, and a store uses exactly one of them:
 store = ".seeds/seeds.db"            # a local quipu store file (the default)
 # url = "https://quipu.example.org"  # OR a shared quipu server
 # token_file = "~/.config/seeds/quipu-token"   # bearer for writes: USER config only
+# read_token_file = "~/.config/seeds/quipu-read-token" # optional read bearer: USER config only
 # trusted_hosts = ["quipu.example.org"]       # USER config only: see below
 # allow_plain_http_hosts = ["quipu.internal.example"]      # USER config only: see below
 # signing_key_file = "~/.config/seeds/keys/<session>.key"  # signed writes: USER config only
@@ -72,7 +73,17 @@ everything.
 `url` is a shared, team-wide quipu server, read and written live over HTTP
 ([mode 2](storage-modes.md#mode-2-a-quipu-server)). Writes send
 `Authorization: Bearer <token>` when a token is configured (`SEEDS_QUIPU_TOKEN`
-or `[quipu] token_file`); reads send none.
+or `[quipu] token_file`). Reads send no bearer by default. To read routed
+graphs with a named bearer, set `[quipu] read_token_file` in your user config
+or `SEEDS_QUIPU_READ_TOKEN_FILE` to a file containing the read token. Only
+`/query` and `/resolve` use it; they retain unsigned read provenance and omit
+the signed attestation even when a signing key is configured. Write credentials
+and signed writes are unchanged. `sd config` reports only whether the read
+credential is configured, never its value.
+
+Routed graphs currently reject the complete substring contract. Full-text
+search reports that limitation and refuses a snapshot fallback; configuring
+a read bearer does not remove that search constraint.
 
 ### Write provenance
 
@@ -102,9 +113,9 @@ down, because the two would then hold different ledgers.
 A cloned repository's `.seeds/config.toml` is not yours, so it is not trusted
 with your token:
 
-- `token_file`, `trusted_hosts` and `allow_plain_http_hosts` are honoured
+- `token_file`, `read_token_file`, `trusted_hosts` and `allow_plain_http_hosts` are honoured
   only in your **user** config (or `SEEDS_QUIPU_TOKEN_FILE` /
-  `SEEDS_QUIPU_TOKEN`); a project file that sets any of them is refused.
+  `SEEDS_QUIPU_TOKEN` / `SEEDS_QUIPU_READ_TOKEN_FILE`); a project file that sets any of them is refused.
 - A server URL that came from a **project** file gets your token only if its
   host is in your `trusted_hosts`. A URL you chose (flag, environment, user
   file) always does.

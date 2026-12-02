@@ -1,4 +1,6 @@
 #![cfg(feature = "native")]
+// Native integration fixture opens disposable files and drives the sd binary.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use quipu::{
     graph_catalog::{Budget, GraphSetCatalog, Route},
     store::graph_owner::mini_fork::{

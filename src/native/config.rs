@@ -415,7 +415,9 @@ impl Inputs {
             env_sync_remote: var("SEEDS_SYNC_REMOTE"),
             env_token: (!selected).then(|| var("SEEDS_QUIPU_TOKEN")).flatten(),
             env_token_file: (!selected).then(|| var("SEEDS_QUIPU_TOKEN_FILE")).flatten(),
-            env_read_token_file: var("SEEDS_QUIPU_READ_TOKEN_FILE"),
+            env_read_token_file: (!selected)
+                .then(|| var("SEEDS_QUIPU_READ_TOKEN_FILE"))
+                .flatten(),
             env_credential_principal: principal,
             env_token_fd: descriptor,
             env_credential_destination: destination,

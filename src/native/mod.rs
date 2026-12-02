@@ -1497,7 +1497,9 @@ fn token(cfg: &Resolved, url: &str, from_project: bool) -> Result<Option<String>
 }
 
 fn read_token(cfg: &Resolved, url: &str, from_project: bool) -> Result<Option<String>> {
-    if !cfg.token_allowed(url, from_project) {
+    // A selected descriptor credential is the connection's whole authority:
+    // never add an ambient read bearer beside it.
+    if cfg.selected_credential.is_some() || !cfg.token_allowed(url, from_project) {
         return Ok(None);
     }
     cfg.read_token_file
@@ -4536,6 +4538,14 @@ mod selected_credential_tests {
     fn read_token_is_redacted_and_untrusted_project_cannot_read_its_file() {
         let mut cfg = config();
         cfg.read_token_file = Some("missing-FAKE_READ-file".into());
+        // A selected descriptor credential suppresses the ambient read bearer
+        // before any file is read.
+        assert!(cfg.selected_credential.is_some());
+        assert_eq!(
+            read_token(&cfg, "https://example.org", false).unwrap(),
+            None
+        );
+        cfg.selected_credential = None;
         assert_eq!(
             read_token(&cfg, "https://evil.example.org", true).unwrap(),
             None

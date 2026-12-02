@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-02
+
+### Added
+
+- *(mini)* Explicit per-agent mini proposal mode on quipu-ai 0.19.10 (#399) ([87dd480](https://github.com/scbrown/seeds/commit/87dd48040d30b4eba194fb0c3a5ec37c9d5a7eb6))
+
 ## [0.32.0] - 2026-12-02
 
 ### Added

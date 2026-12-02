@@ -381,6 +381,14 @@ fn config_pairs(cfg: &Resolved) -> Vec<(&'static str, Json)> {
             }),
         ),
         ("quipu.token_file", path(&cfg.token_file)),
+        (
+            "quipu.read_token",
+            if cfg.read_token_file.is_some() {
+                "(set: read_token_file)".into()
+            } else {
+                "(unset)".into()
+            },
+        ),
         ("quipu.trusted_hosts", serde_json::json!(cfg.trusted_hosts)),
         (
             "quipu.allow_plain_http_hosts",
@@ -1488,6 +1496,30 @@ fn token(cfg: &Resolved, url: &str, from_project: bool) -> Result<Option<String>
     }
 }
 
+fn read_token(cfg: &Resolved, url: &str, from_project: bool) -> Result<Option<String>> {
+    // A selected descriptor credential is the connection's whole authority:
+    // never add an ambient read bearer beside it.
+    if cfg.selected_credential.is_some() || !cfg.token_allowed(url, from_project) {
+        return Ok(None);
+    }
+    cfg.read_token_file
+        .as_ref()
+        .map(|file| {
+            std::fs::read_to_string(file)
+                .map(|token| token.trim().to_owned())
+                .map_err(|e| {
+                    SdError::new(
+                        ErrorKind::Config,
+                        format!(
+                            "cannot read the quipu read token file {}: {e}",
+                            file.display()
+                        ),
+                    )
+                })
+        })
+        .transpose()
+}
+
 /// `sd key init` / `sd key show` (aegis-bys8d1).
 fn key_outcome(
     json: bool,
@@ -1737,6 +1769,10 @@ fn run_remote(cli: &Cli, cfg: &Resolved, ctx: &Ctx, url: &str) -> Result<Outcome
         &cfg.allow_plain_http_hosts,
         cfg.ca_file.as_deref(),
         cfg.ca_sha256.as_deref(),
+    )?
+    .with_read_token(
+        read_token(cfg, url, cfg.location_from_project)?,
+        &cfg.allow_plain_http_hosts,
     )?
     .with_max_write_bytes(cfg.max_write_bytes)
     .with_max_write_clauses(cfg.max_write_clauses);
@@ -2181,6 +2217,10 @@ fn run_sync(
         &cfg.allow_plain_http_hosts,
         cfg.ca_file.as_deref(),
         cfg.ca_sha256.as_deref(),
+    )?
+    .with_read_token(
+        read_token(cfg, &url, from_project)?,
+        &cfg.allow_plain_http_hosts,
     )?
     .with_max_write_bytes(cfg.max_write_bytes)
     .with_max_write_clauses(cfg.max_write_clauses);
@@ -4492,6 +4532,38 @@ mod selected_credential_tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn read_token_is_redacted_and_untrusted_project_cannot_read_its_file() {
+        let mut cfg = config();
+        cfg.read_token_file = Some("missing-FAKE_READ-file".into());
+        // A selected descriptor credential suppresses the ambient read bearer
+        // before any file is read.
+        assert!(cfg.selected_credential.is_some());
+        assert_eq!(
+            read_token(&cfg, "https://example.org", false).unwrap(),
+            None
+        );
+        cfg.selected_credential = None;
+        assert_eq!(
+            read_token(&cfg, "https://evil.example.org", true).unwrap(),
+            None
+        );
+        assert!(read_token(&cfg, "https://example.org", false).is_err());
+        let rendered = serde_json::to_string(&config_pairs(&cfg)).unwrap();
+        assert!(rendered.contains("(set: read_token_file)"));
+        assert!(!rendered.contains("FAKE_READ"));
+        cfg.read_token_file = None;
+        let pairs = config_pairs(&cfg);
+        assert_eq!(
+            pairs
+                .iter()
+                .find(|(k, _)| *k == "quipu.read_token")
+                .unwrap()
+                .1,
+            "(unset)"
+        );
     }
 
     #[test]

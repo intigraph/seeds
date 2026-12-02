@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- Support opt-in user-level read bearer files for routed Quipu queries and resolution, preserving write authentication and reporting routed full-text limitations.
+
 ## [0.31.18] - 2026-12-01
 
 ### Fixed

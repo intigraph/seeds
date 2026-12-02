@@ -184,15 +184,7 @@ pub fn open_for_write(path: &Path, graph: &str) -> Result<WriteHandle> {
         fs::create_dir_all(dir)
             .map_err(|e| SdError::failed(format!("cannot create {}: {e}", dir.display())))?;
     }
-    let lp = lock_path(path);
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lp)
-        .map_err(|e| SdError::failed(format!("cannot open lock {}: {e}", lp.display())))?;
-    lock.lock()
-        .map_err(|e| SdError::failed(format!("cannot lock {}: {e}", lp.display())))?;
+    let lock = lock_writer(path)?;
     let store = Store::open(&path.to_string_lossy())
         .map_err(|e| SdError::failed(format!("cannot open store {}: {e}", path.display())))?;
     Ok(WriteHandle {
@@ -530,4 +522,18 @@ pub fn preview_hydrated(
     let mut preview = QuipuBackend::in_memory(graph)?;
     sync::import(&mut preview, ctx, &ledger.snapshot, None, true)?;
     Ok(preview)
+}
+
+/// Hold the same per-file command lock for owned and mini writers.
+pub(super) fn lock_writer(path: &Path) -> Result<File> {
+    let lp = lock_path(path);
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lp)
+        .map_err(|e| SdError::failed(format!("cannot open lock {}: {e}", lp.display())))?;
+    lock.lock()
+        .map_err(|e| SdError::failed(format!("cannot lock {}: {e}", lp.display())))?;
+    Ok(lock)
 }

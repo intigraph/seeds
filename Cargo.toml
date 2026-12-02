@@ -39,12 +39,8 @@ native = ["dep:spargebra", "dep:libc", "dep:url", "dep:clap", "dep:clap_complete
 shacl = ["quipu/shacl", "dep:shacl-pin"]
 
 [dependencies]
-# The published registry crate, never a git pin: crates.io refuses a git-only
-# dependency, so a git pin cannot be released. Version 0.19.8 was published
-# from dda30641b268963b3f69e7340291a1d9f24e97e7 and carries the current signed
-# bootstrap destination and declaration metadata. Keep an exact reviewed pin:
-# strict consumers must understand those fields before accepting a fresh cut.
-quipu = { package = "quipu-ai", version = "=0.19.8", default-features = false }
+# Exact published pin with MiniQuipu::open_recorded and atomic mini writes.
+quipu = { package = "quipu-ai", version = "=0.19.10", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 # XSD canonical lexical forms for the typed times and the duration seeds

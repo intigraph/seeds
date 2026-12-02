@@ -64,7 +64,12 @@ pub struct Outcome {
 }
 
 /// Run a parsed command against the configuration in the environment.
+mod mini;
+
 pub fn run(cli: &Cli) -> Outcome {
+    if cli.mini.is_some() {
+        return mini::run(cli);
+    }
     if cli.result_json {
         return result::run(cli);
     }

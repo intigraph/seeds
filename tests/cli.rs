@@ -1338,6 +1338,67 @@ fn a_mapped_verb_honours_a_trailing_json_flag() {
     assert_eq!(j["error"]["code"], "ELSEWHERE");
 }
 
+#[cfg(unix)]
+#[test]
+fn routed_history_refuses_before_connection_in_text_and_json() {
+    let sb = Sandbox::new("routed-history");
+    let project = "urn:fixture:project";
+    let profile = sb.root.join("owner-profile.json");
+    std::fs::write(
+        &profile,
+        serde_json::to_vec(&serde_json::json!({
+            "base": "http://127.0.0.1:1",
+            "project": project,
+            "store_id": "fixture-owner",
+            "log_epoch": "fixture-epoch",
+            "principal": "fixture-principal",
+            "credential_id": "fixture-credential",
+            "denied_control_graph": "urn:fixture:denied",
+            "read_graphs": [project, "urn:fixture:project#seeds-ephemeral",
+                "urn:fixture:project#seeds-archive", "urn:fixture:project#operations-log",
+                "urn:fixture:project#operations-log-seeds-ephemeral",
+                "urn:fixture:project#operations-log-seeds-archive",
+                "urn:fixture:project#seeds-provenance"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // This explicit route selection must refuse even when its owner cannot
+    // answer. No response (failed or successful) determines routed mode.
+    for flags in [vec![], vec!["--json"], vec!["--retained-facts", "--json"]] {
+        let mut args = vec![
+            "--quipu",
+            "http://127.0.0.1:1",
+            "--graph",
+            "urn:fixture:project",
+            "history",
+            "one",
+        ];
+        args.extend(flags);
+        let out = sb
+            .cmd(&sb.work(), &args)
+            .env("SEEDS_GRAPH_SET_PROFILE", &profile)
+            .output()
+            .unwrap();
+        assert_eq!(code(&out), 2);
+        assert!(String::from_utf8_lossy(&out.stderr)
+            .contains("history is not available on routed projects yet (aegis-n0wc.5.9)"));
+        if args.contains(&"--json") {
+            let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                value["error"]["details"]["code"],
+                "history_unsupported_routed"
+            );
+            assert!(value.get("versions").is_none());
+        } else {
+            assert!(out.stdout.is_empty());
+        }
+        assert!(!sb.work().join(".seeds").exists());
+    }
+}
+
 #[test]
 fn history_names_its_meaning_in_text_and_json() {
     // wu's triage ruling: br's `history` manages backup files; sd's must say

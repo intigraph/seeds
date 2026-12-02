@@ -1271,6 +1271,16 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
     if let Command::AskSettle(args) = &cli.command {
         return ask_native::run(cli, cfg, args);
     }
+    // Route selection is configuration, not a conclusion drawn from an HTTP
+    // error. Refuse before connecting, retained-fact access or local fallback.
+    if matches!(cli.command, Command::History { .. })
+        && std::env::var_os("SEEDS_GRAPH_SET_PROFILE").is_some()
+    {
+        return Err(SdError::usage(
+            "history is not available on routed projects yet (aegis-n0wc.5.9)",
+        )
+        .with_details(serde_json::json!({"code": "history_unsupported_routed"})));
+    }
     transfer::validate_selection(&cli.command)?;
     retained_history_cli::validate(cli, cfg)?;
     // Admit before opening the backend: even connection/provenance reads

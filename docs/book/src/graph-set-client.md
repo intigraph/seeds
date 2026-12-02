@@ -51,6 +51,12 @@ fallback. Reads use `/graph-sets/query` with the complete seven-graph read set a
 validate the returned composition cut. Historical pins are unsupported; a
 behind-witness cut is not a historical replay facility.
 
+`sd history` refuses on a selected routed project with exit 2 and the message
+"history is not available on routed projects yet (aegis-n0wc.5.9)".
+JSON errors include `error.details.code = "history_unsupported_routed"`.
+This also applies to `--retained-facts`; no history request is sent.
+Legacy projects retain transaction history.
+
 The initial command set is create, update, close, comments add/list, show,
 list, ready, blocked, search and count. Other commands refuse. Bulk create,
 stdin payloads and file-indirected agent context are outside this pilot.

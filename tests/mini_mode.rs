@@ -144,6 +144,7 @@ impl Fixture {
 fn cli_proposals_preserve_home_and_share_one_transaction_with_provenance() {
     let f = Fixture::new(MemberRole::Writable);
     let before = std::fs::read(&f.home).unwrap();
+    let initial_head = f.backend(G).store().latest_tx_id().unwrap();
     let create = f.cli(&["create", "local proposal"]);
     assert!(
         create.status.success(),
@@ -163,6 +164,7 @@ fn cli_proposals_preserve_home_and_share_one_transaction_with_provenance() {
         .unwrap()
         .clone();
     let tx = b.store().latest_tx_id().unwrap();
+    assert_eq!(tx, initial_head + 1);
     for graph in [G.to_owned(), vocab::provenance_graph(G)] {
         let g = b.store().committed_graph_id(&graph).unwrap().unwrap();
         assert!(b
@@ -202,8 +204,27 @@ fn cli_proposals_preserve_home_and_share_one_transaction_with_provenance() {
         vec!["comments", "add", seed.id.as_str(), "local comment"],
         vec!["update", seed.id.as_str(), "--claim"],
     ] {
+        let before = f.backend(G).store().latest_tx_id().unwrap();
         let o = f.cli(&args);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let b = f.backend(G);
+        let tx = b.store().latest_tx_id().unwrap();
+        assert_eq!(tx, before + 1, "one local transaction per command");
+        for graph in [G.to_owned(), vocab::provenance_graph(G)] {
+            let g = b.store().committed_graph_id(&graph).unwrap().unwrap();
+            assert!(b
+                .store()
+                .facts_as_of_in_graph(
+                    &quipu::store::AsOf {
+                        tx: None,
+                        valid_at: None
+                    },
+                    g,
+                )
+                .unwrap()
+                .iter()
+                .any(|fact| fact.tx == tx));
+        }
     }
     let b = f.backend(G);
     let head = b.store().latest_tx_id().unwrap();
@@ -229,6 +250,7 @@ fn cli_proposals_preserve_home_and_share_one_transaction_with_provenance() {
         let o = f.cli(&args);
         assert!(!o.status.success());
         assert!(String::from_utf8_lossy(&o.stdout).contains("quipu mini merge"));
+        assert_eq!(f.backend(G).store().latest_tx_id().unwrap(), head);
     }
     assert_eq!(std::fs::read(&f.home).unwrap(), before);
 }

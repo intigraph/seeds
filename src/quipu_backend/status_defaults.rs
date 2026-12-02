@@ -46,10 +46,10 @@ mod tests {
     #[test]
     fn default_probe_preserves_selection_with_external_statuses() {
         let mut backend = QuipuBackend::read_only(Store::open_in_memory().unwrap(), "urn:board");
-        let graph = backend.store.graph_create("urn:board").unwrap();
-        let ty = backend.store.intern(vocab::RDF_TYPE).unwrap();
-        let class = backend.store.intern(&term::work_item()).unwrap();
-        let status = backend.store.intern(&term::status()).unwrap();
+        let graph = backend.store_mut().graph_create("urn:board").unwrap();
+        let ty = backend.store_mut().intern(vocab::RDF_TYPE).unwrap();
+        let class = backend.store_mut().intern(&term::work_item()).unwrap();
+        let status = backend.store_mut().intern(&term::status()).unwrap();
         for (n, value) in [
             Some(Value::Str("closed".into())),
             Some(Value::Str("open".into())),
@@ -64,7 +64,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let entity = backend.store.intern(&format!("urn:item:{n}")).unwrap();
+            let entity = backend
+                .store_mut()
+                .intern(&format!("urn:item:{n}"))
+                .unwrap();
             let mut facts = vec![(ty, Value::Ref(class))];
             if let Some(value) = value {
                 facts.push((status, value));
@@ -81,7 +84,7 @@ mod tests {
                 })
                 .collect();
             backend
-                .store
+                .store_mut()
                 .transact_to_graph(&datums, "2026-01-01T00:00:00Z", None, None, graph)
                 .unwrap();
             for other_statuses in [false, true] {
@@ -111,12 +114,12 @@ mod tests {
     fn status_presence_is_graph_local_current_and_plain_literal_only() {
         let mut backend = QuipuBackend::read_only(Store::open_in_memory().unwrap(), "urn:board");
         assert!(!backend.has_default_status_candidates("urn:absent").unwrap());
-        let g = backend.store.graph_create("urn:board").unwrap();
-        let other = backend.store.graph_create("urn:other").unwrap();
-        let entity = backend.store.intern("urn:seed").unwrap();
-        let ty = backend.store.intern(vocab::RDF_TYPE).unwrap();
-        let class = backend.store.intern(&term::work_item()).unwrap();
-        let status = backend.store.intern(&term::status()).unwrap();
+        let g = backend.store_mut().graph_create("urn:board").unwrap();
+        let other = backend.store_mut().graph_create("urn:other").unwrap();
+        let entity = backend.store_mut().intern("urn:seed").unwrap();
+        let ty = backend.store_mut().intern(vocab::RDF_TYPE).unwrap();
+        let class = backend.store_mut().intern(&term::work_item()).unwrap();
+        let status = backend.store_mut().intern(&term::status()).unwrap();
         let datum = |attribute, value, op| Datum {
             entity,
             attribute,
@@ -127,7 +130,7 @@ mod tests {
         };
         let apply = |backend: &mut QuipuBackend, graph, facts: Vec<Datum>| {
             backend
-                .store
+                .store_mut()
                 .transact_to_graph(&facts, "2026-01-01T00:00:00Z", None, None, graph)
                 .unwrap();
         };

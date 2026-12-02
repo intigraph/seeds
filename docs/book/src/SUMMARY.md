@@ -14,6 +14,7 @@
   - [Board fluents: integration contract](board-fluents.md)
   - [Configuration](config.md)
   - [Storage modes](storage-modes.md)
+  - [Explicit mini proposals](mini-mode.md)
   - [Opt-in graph-set client](graph-set-client.md)
   - [Operations log](operations-log.md)
   - [WebAssembly](wasm.md)

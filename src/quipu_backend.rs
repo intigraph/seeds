@@ -30,12 +30,51 @@ pub const SHAPES_NAME: &str = "seeds";
 
 /// A project stored as a named graph in a quipu store.
 pub struct QuipuBackend {
-    store: Store,
+    store: BackendStore,
     graph_iri: String,
     writable: bool,
     lane_caps: crate::model::LaneCapSettings,
     read_observer: Option<ReadObserver>,
 }
+
+// Mini handles expose only immutable Store access. Mutation is dispatched below.
+enum BackendStore {
+    Owned(Box<Store>),
+    #[cfg(feature = "native")]
+    Mini(Box<quipu::store::graph_owner::mini_fork::local::MiniQuipu>),
+}
+impl std::ops::Deref for BackendStore {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        match self {
+            Self::Owned(store) => store,
+            #[cfg(feature = "native")]
+            Self::Mini(mini) => mini.store(),
+        }
+    }
+}
+impl BackendStore {
+    fn owned_mut(&mut self) -> Result<&mut Store> {
+        match self {
+            Self::Owned(store) => Ok(store),
+            #[cfg(feature = "native")]
+            Self::Mini(_) => Err(SdError::refused(
+                "mini proposals require membership-checked writes",
+            )),
+        }
+    }
+    fn write_graph(&self, iri: &str) -> Result<i64> {
+        match self {
+            Self::Owned(store) => Ok(store.graph_create(iri)?),
+            #[cfg(feature = "native")]
+            Self::Mini(_) => self.committed_graph_id(iri)?.ok_or_else(|| {
+                SdError::refused(format!("mini graph is absent: {iri}; nothing was written"))
+            }),
+        }
+    }
+}
+
+type PreparedWrite = (i64, i64, Vec<(i64, Vec<Datum>)>);
 
 /// Bound `UNION` branches per local dependents read (ids x edge predicates).
 /// Kept small: the SPARQL parser recurses per branch, and 128 overflowed a
@@ -43,6 +82,28 @@ pub struct QuipuBackend {
 const DEPENDENT_BRANCHES_PER_READ: usize = 32;
 
 impl QuipuBackend {
+    #[cfg(feature = "native")]
+    pub(crate) fn mini(
+        mini: quipu::store::graph_owner::mini_fork::local::MiniQuipu,
+        graph: &str,
+    ) -> Self {
+        Self {
+            store: BackendStore::Mini(Box::new(mini)),
+            graph_iri: graph.into(),
+            writable: true,
+            lane_caps: Default::default(),
+            read_observer: None,
+        }
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn mini_entry(&self) -> &quipu::store::graph_owner::mini_fork::MiniForkEntry {
+        match &self.store {
+            BackendStore::Mini(mini) => mini.entry(),
+            BackendStore::Owned(_) => unreachable!("only called by MiniBackend"),
+        }
+    }
+
     /// Install optional clock-free read events (native diagnostics only).
     /// Reads, results and authority remain identical without an observer.
     pub fn set_read_observer(&mut self, observer: Option<ReadObserver>) {
@@ -72,7 +133,7 @@ impl QuipuBackend {
             store.load_shapes(SHAPES_NAME, vocab::SHAPES_TURTLE, "1970-01-01T00:00:00Z")?;
         }
         Ok(Self {
-            store,
+            store: BackendStore::Owned(Box::new(store)),
             graph_iri: graph_iri.to_string(),
             writable: true,
             lane_caps: Default::default(),
@@ -83,7 +144,7 @@ impl QuipuBackend {
     /// Wrap a store opened read-only. [`Backend::commit`] refuses.
     pub fn read_only(store: Store, graph_iri: &str) -> Self {
         Self {
-            store,
+            store: BackendStore::Owned(Box::new(store)),
             graph_iri: graph_iri.to_string(),
             writable: false,
             lane_caps: Default::default(),
@@ -117,7 +178,7 @@ impl QuipuBackend {
 
     /// The underlying store, mutably (for loading a pendant into it).
     pub fn store_mut(&mut self) -> &mut Store {
-        &mut self.store
+        self.store.owned_mut().expect("owned backend")
     }
 
     fn ctx(at: Option<u64>) -> Result<TemporalContext> {
@@ -486,7 +547,7 @@ impl Backend for QuipuBackend {
             valid_to: None,
             op: Op::Assert,
         }];
-        self.store.transact_graph_batches(
+        self.store.owned_mut()?.transact_graph_batches(
             &[(bg, binding), (pg, prov), (wg, datums)],
             &ctx.now,
             Some(&ctx.actor),
@@ -586,7 +647,7 @@ impl Backend for QuipuBackend {
             valid_to: None,
             op: Op::Assert,
         };
-        self.store.transact_graph_batches(
+        self.store.owned_mut()?.transact_graph_batches(
             &[(wg, vec![datum])],
             &ctx.now,
             Some(&ctx.actor),
@@ -997,7 +1058,62 @@ impl Backend for QuipuBackend {
                 "this store was opened read-only; a write needs a writable store",
             ));
         }
-        let g = self.store.graph_create(&self.graph_iri)?;
+        #[cfg(feature = "native")]
+        if let BackendStore::Mini(mini) = &self.store {
+            let shapes = mini
+                .store()
+                .get_combined_shapes_as_of(&quipu::store::AsOf {
+                    tx: None,
+                    valid_at: None,
+                })?
+                .unwrap_or_default();
+            if crate::pendant::sha256(shapes.as_bytes()) != mini.entry().shapes_hash {
+                return Err(SdError::refused(
+                    "mini shape pin changed; nothing was written",
+                ));
+            }
+        }
+        let (g, ge, batches) = self.prepare_write(batch, ctx)?;
+        if batches.is_empty() {
+            return Ok(u64::try_from(self.store.transaction_head()?).unwrap_or(0));
+        }
+        #[cfg(feature = "native")]
+        if matches!(self.store, BackendStore::Mini(_)) {
+            let named: Vec<_> = batches
+                .iter()
+                .map(|(g, d)| self.store.resolve(*g).map(|iri| (iri, d.clone())))
+                .collect::<std::result::Result<_, _>>()?;
+            let parts: Vec<_> = named.iter().map(|(g, d)| (g.as_str(), d.clone())).collect();
+            if let BackendStore::Mini(mini) = &mut self.store {
+                return Ok(u64::try_from(mini.transact_graphs(
+                    &parts,
+                    &ctx.now,
+                    Some(&ctx.actor),
+                )?)
+                .unwrap_or(0));
+            }
+        }
+        let write = |store: &mut Store| {
+            store.transact_graph_batches(&batches, &ctx.now, Some(&ctx.actor), Some(&batch.source))
+        };
+        if ge != g && batches.iter().any(|(graph, _)| *graph == ge) {
+            // An ephemeral dependency may reference a shared Action. Only this
+            // configured project may supply its type; property values and all
+            // other destination graphs retain their own validation scope.
+            self.store
+                .owned_mut()?
+                .with_write_reference_graphs(ge, &[ge, g], write)?;
+        } else {
+            write(self.store.owned_mut()?)?;
+        }
+        Ok(u64::try_from(self.store.transaction_head()?).unwrap_or(0))
+    }
+}
+
+impl QuipuBackend {
+    /// Build identical item and provenance datums for owned and mini stores.
+    fn prepare_write(&self, batch: &WriteBatch, ctx: &Ctx) -> Result<PreparedWrite> {
+        let g = self.store.write_graph(&self.graph_iri)?;
 
         // 0. Which graph each written entity lives in: the project graph, or
         // its ephemeral graph (never shared; created on first use). A seed
@@ -1038,7 +1154,7 @@ impl Backend for QuipuBackend {
             }
         }
         let ge = match (eph.is_empty(), existing_ge) {
-            (false, _) => self.store.graph_create(&eph_iri)?,
+            (false, _) => self.store.write_graph(&eph_iri)?,
             (true, Some(ge)) => ge,
             (true, None) => g,
         };
@@ -1178,13 +1294,13 @@ impl Backend for QuipuBackend {
         }
         by_graph.retain(|_, d| !d.is_empty());
         if by_graph.is_empty() {
-            return Ok(u64::try_from(self.store.transaction_head()?).unwrap_or(0));
+            return Ok((g, ge, Vec::new()));
         }
         // The same provenance record remote mode writes, in the same
         // transaction: who, why, when, which seeds, and any attribution claims.
         let pg = self
             .store
-            .graph_create(&crate::vocab::provenance_graph(&self.graph_iri))?;
+            .write_graph(&crate::vocab::provenance_graph(&self.graph_iri))?;
         let write_iri = format!(
             "urn:seeds:write:{}",
             &crate::pendant::sha256(
@@ -1213,18 +1329,6 @@ impl Backend for QuipuBackend {
             batches.push((g, d));
         }
         batches.extend(by_graph);
-        let write = |store: &mut Store| {
-            store.transact_graph_batches(&batches, &ctx.now, Some(&ctx.actor), Some(&batch.source))
-        };
-        if ge != g && batches.iter().any(|(graph, _)| *graph == ge) {
-            // An ephemeral dependency may reference a shared Action. Only this
-            // configured project may supply its type; property values and all
-            // other destination graphs retain their own validation scope.
-            self.store
-                .with_write_reference_graphs(ge, &[ge, g], write)?;
-        } else {
-            write(&mut self.store)?;
-        }
-        Ok(u64::try_from(self.store.transaction_head()?).unwrap_or(0))
+        Ok((g, ge, batches))
     }
 }

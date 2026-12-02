@@ -2144,9 +2144,9 @@ dependencies = [
 
 [[package]]
 name = "quipu-ai"
-version = "0.19.8"
+version = "0.19.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "801d8b594936c07cc9e74d64be125a95d082e6abc7df45271f4c1b0cfca9660b"
+checksum = "5c5948d25370b1dd6dd2dfcbf55822dc85aa176ff302b4d0ca2b4055c8d7c102"
 dependencies = [
  "base64 0.22.1",
  "bigdecimal",

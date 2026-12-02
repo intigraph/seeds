@@ -24,7 +24,7 @@
       "source": "src/native/cli.rs",
       "subject": "http://aegis.gastown.local/ontology/code/seeds/src%2Fnative%2Fcli.rs",
       "summary": "The sd CLI provides beads-compatible work-item verbs and JSON contracts, including overseer Asks with linked work, declared fallback and expiry. Native argument parsing selects storage without changing the wasm-clean core.",
-      "source_sha256": "934e36810f64b6ce5a74730020d68ad9cc0168ad139d5009e6ea0bf2efe87a66",
+      "source_sha256": "e9ef9a543b3369dbe64c51ead989eb3fb2b4c3db7706deab7a04753a694c35b4",
       "properties": {
         "interfaceKind": "CLI",
         "publicName": "sd"
@@ -60,7 +60,7 @@
       "source": "src/lib.rs",
       "subject": "http://aegis.gastown.local/ontology/code/seeds/src%2Flib.rs",
       "summary": "The Rust library exposes the work-item model and backend abstraction independently of native process, file, clock and network integration.",
-      "source_sha256": "95177de19e4727cfe1e32ada2a253c3e6fc9542565311801fc3fdfbd8010be5f",
+      "source_sha256": "320107fccf457fe21427ff27f5e252de862a14ab97aeb63349999754b8fa218f",
       "properties": {
         "interfaceKind": "library",
         "publicName": "seeds Rust core"

@@ -36,6 +36,8 @@ pub mod error;
 pub mod ids;
 pub mod intake;
 pub mod message;
+#[cfg(feature = "native")]
+pub mod mini_backend;
 pub mod model;
 pub mod output;
 pub mod pendant;

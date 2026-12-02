@@ -46,6 +46,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH", conflicts_with = "quipu")]
     pub store: Option<String>,
 
+    /// Explicit mini-Quipu file; all local results are proposals.
+    #[arg(long, global = true, value_name = "PATH", conflicts_with_all = ["store", "quipu"])]
+    pub mini: Option<std::path::PathBuf>,
+
     /// URL of a shared quipu server to use (overrides config)
     #[arg(long, global = true, value_name = "URL")]
     pub quipu: Option<String>,

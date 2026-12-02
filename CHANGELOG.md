@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-02
+
+### Added
+
+- *(remote)* Opt-in named read bearer for routed graph reads (#397) ([ab17b41](https://github.com/scbrown/seeds/commit/ab17b41a28cff68c3cfde6ed8328a59b52dce89d))
+
+### Fixed
+
+- *(info)* Skip empty changelog sections (#400) ([ed7b1c3](https://github.com/scbrown/seeds/commit/ed7b1c3739cdedae0b348c1da9a298411ef15599))
+- *(history)* Refuse history for selected routed projects (#401) ([dbb4618](https://github.com/scbrown/seeds/commit/dbb4618dd60441f50f6ff5d69799e6c21ece0418))
+
 ### Fixed
 
 - Refuse history on explicitly routed projects with exit 2 and the structured `history_unsupported_routed` diagnostic, before reading any partial history.

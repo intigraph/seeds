@@ -39,9 +39,9 @@ pub struct QuipuBackend {
 
 // Mini handles expose only immutable Store access. Mutation is dispatched below.
 enum BackendStore {
-    Owned(Store),
+    Owned(Box<Store>),
     #[cfg(feature = "native")]
-    Mini(quipu::store::graph_owner::mini_fork::local::MiniQuipu),
+    Mini(Box<quipu::store::graph_owner::mini_fork::local::MiniQuipu>),
 }
 impl std::ops::Deref for BackendStore {
     type Target = Store;
@@ -88,7 +88,7 @@ impl QuipuBackend {
         graph: &str,
     ) -> Self {
         Self {
-            store: BackendStore::Mini(mini),
+            store: BackendStore::Mini(Box::new(mini)),
             graph_iri: graph.into(),
             writable: true,
             lane_caps: Default::default(),
@@ -133,7 +133,7 @@ impl QuipuBackend {
             store.load_shapes(SHAPES_NAME, vocab::SHAPES_TURTLE, "1970-01-01T00:00:00Z")?;
         }
         Ok(Self {
-            store: BackendStore::Owned(store),
+            store: BackendStore::Owned(Box::new(store)),
             graph_iri: graph_iri.to_string(),
             writable: true,
             lane_caps: Default::default(),
@@ -144,7 +144,7 @@ impl QuipuBackend {
     /// Wrap a store opened read-only. [`Backend::commit`] refuses.
     pub fn read_only(store: Store, graph_iri: &str) -> Self {
         Self {
-            store: BackendStore::Owned(store),
+            store: BackendStore::Owned(Box::new(store)),
             graph_iri: graph_iri.to_string(),
             writable: false,
             lane_caps: Default::default(),

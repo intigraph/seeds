@@ -790,13 +790,14 @@ fn doctor_triage(
 /// This build's changelog, as released (the file release tooling writes).
 const CHANGELOG: &str = include_str!("../../CHANGELOG.md");
 
-/// The latest released section of [`CHANGELOG`]: its `## [x.y.z]` heading
-/// and body, up to the next release heading.
+/// The first nonempty section of [`CHANGELOG`]: its `## [x.y.z]` heading
+/// and body, up to the next release heading. Skip empty release placeholders.
 fn latest_changes(changelog: &str) -> Option<(String, String)> {
-    let mut sections = changelog.split("\n## [").skip(1);
-    let first = sections.next()?;
-    let (heading, body) = first.split_once('\n').unwrap_or((first, ""));
-    Some((format!("[{heading}"), body.trim().to_string()))
+    changelog.split("\n## [").skip(1).find_map(|section| {
+        let (heading, body) = section.split_once('\n').unwrap_or((section, ""));
+        let body = body.trim();
+        (!body.is_empty()).then(|| (format!("[{heading}"), body.to_string()))
+    })
 }
 
 /// `sd info --whats-new`.
@@ -4278,7 +4279,25 @@ mod remote_export_tests {
 
 #[cfg(test)]
 mod changelog_tests {
-    use super::to_utc;
+    use super::{latest_changes, to_utc};
+
+    #[test]
+    fn latest_changes_skips_empty_sections() {
+        let changelog = "# Changelog\n\n## [Unreleased]\n \t\n## [0.32.0] - 2026-12-02\n\n### Fixed\n\n- Release fix.\n\n## [0.31.18] - 2026-12-01\n\n- Older fix.\n";
+        assert_eq!(
+            latest_changes(changelog),
+            Some((
+                "[0.32.0] - 2026-12-02".into(),
+                "### Fixed\n\n- Release fix.".into()
+            ))
+        );
+        assert_eq!(latest_changes("# Changelog\n\n## [Unreleased]\n\n"), None);
+        assert_eq!(latest_changes("# Changelog\n"), None);
+        assert_eq!(
+            latest_changes("# Changelog\n\n## [Unreleased]\n\n- Pending fix.\n"),
+            Some(("[Unreleased]".into(), "- Pending fix.".into()))
+        );
+    }
 
     #[test]
     fn git_dates_convert_to_utc_both_sides_of_zero() {

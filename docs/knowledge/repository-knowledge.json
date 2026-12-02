@@ -24,7 +24,7 @@
       "source": "src/native/cli.rs",
       "subject": "http://aegis.gastown.local/ontology/code/seeds/src%2Fnative%2Fcli.rs",
       "summary": "The sd CLI provides beads-compatible work-item verbs and JSON contracts, including overseer Asks with linked work, declared fallback and expiry. Native argument parsing selects storage without changing the wasm-clean core.",
-      "source_sha256": "934e36810f64b6ce5a74730020d68ad9cc0168ad139d5009e6ea0bf2efe87a66",
+      "source_sha256": "e9ef9a543b3369dbe64c51ead989eb3fb2b4c3db7706deab7a04753a694c35b4",
       "properties": {
         "interfaceKind": "CLI",
         "publicName": "sd"

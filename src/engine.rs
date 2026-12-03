@@ -1330,8 +1330,10 @@ pub(crate) fn hidden_kind_count_in(
 /// `sd search`.
 #[derive(Debug, Clone, Default)]
 pub struct SearchReq {
-    /// Text to find (case-insensitive substring).
+    /// Terms and quoted literal phrases (case-insensitive substrings).
     pub query: String,
+    /// Match any term rather than every term.
+    pub any: bool,
     /// Include ids and comments. The default searches titles and descriptions.
     pub full: bool,
     /// Filters.
@@ -1350,6 +1352,37 @@ pub struct SearchReq {
     pub deferred: bool,
 }
 
+/// Split whitespace-separated terms, preserving double-quoted literal phrases.
+pub fn search_terms(query: &str) -> Result<Vec<String>> {
+    let mut terms = Vec::new();
+    let mut term = String::new();
+    let mut quoted = false;
+    for c in query.trim().to_lowercase().chars() {
+        if c == '"' {
+            if !term.is_empty() {
+                terms.push(std::mem::take(&mut term));
+            }
+            quoted = !quoted;
+        } else if c.is_whitespace() && !quoted {
+            if !term.is_empty() {
+                terms.push(std::mem::take(&mut term));
+            }
+        } else {
+            term.push(c);
+        }
+    }
+    if quoted {
+        return Err(SdError::usage("search has an unclosed double quote"));
+    }
+    if !term.is_empty() {
+        terms.push(term);
+    }
+    if terms.is_empty() {
+        return Err(SdError::usage("search needs a non-empty query"));
+    }
+    Ok(terms)
+}
+
 /// A page of search hits and how many closed hits were hidden.
 #[derive(Debug, Clone)]
 pub struct SearchPage {
@@ -1362,12 +1395,10 @@ pub struct SearchPage {
 }
 
 /// `sd search`: seeds whose id, title, description or any comment contains
-/// the query, case-insensitively (br's fields; notes are not searched, as in br).
+/// all query terms (or any with `any`), case-insensitively; quoted phrases
+/// stay literal. Notes are not searched.
 pub fn search(b: &dyn Backend, req: &SearchReq, at: Option<u64>) -> Result<SearchPage> {
-    let query = req.query.trim().to_lowercase();
-    if query.is_empty() {
-        return Err(SdError::usage("search needs a non-empty query"));
-    }
+    let terms = search_terms(&req.query)?;
     let f = req.filter.compile()?;
     if scoped(b, at) {
         if let Some(page) = b.search_page(req)? {
@@ -1376,10 +1407,18 @@ pub fn search(b: &dyn Backend, req: &SearchReq, at: Option<u64>) -> Result<Searc
     }
     let snap = b.snapshot(at)?;
     let hit = |s: &Seed| {
-        let has = |t: &str| t.to_lowercase().contains(&query);
-        has(&s.title)
-            || s.description.as_deref().is_some_and(has)
-            || (req.full && (has(&s.id) || snap.comments_on(&s.id).iter().any(|c| has(&c.text))))
+        let matches = |query: &String| {
+            let has = |t: &str| t.to_lowercase().contains(query);
+            has(&s.title)
+                || s.description.as_deref().is_some_and(has)
+                || (req.full
+                    && (has(&s.id) || snap.comments_on(&s.id).iter().any(|c| has(&c.text))))
+        };
+        if req.any {
+            terms.iter().any(matches)
+        } else {
+            terms.iter().all(matches)
+        }
     };
     let show_closed = req.all || f.status.is_some();
     let (mut seeds, mut hidden_closed) = (Vec::new(), 0);

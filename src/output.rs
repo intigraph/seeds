@@ -97,6 +97,11 @@ pub fn search_text(r: &SearchPage, query: &str, layout: Layout) -> String {
     } else {
         page_text_layout(&r.page, "matching", layout)
     };
+    if r.page.total == 0 {
+        if let Ok(terms) = crate::engine::search_terms(query) {
+            out.push_str(&format!("\nterms tried: {terms:?}"));
+        }
+    }
     if r.hidden_closed > 0 {
         out.push_str(&format!(
             "\n({} closed seed{} also match {query:?}; --all shows them)",

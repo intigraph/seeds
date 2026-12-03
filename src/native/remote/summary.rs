@@ -45,12 +45,11 @@ fn epoch_expression(variable: &str) -> String {
 
 impl RemoteBackend {
     pub(super) fn search_summary(&self, req: &engine::SearchReq) -> Result<engine::SearchPage> {
-        let needle = literal(&req.query.trim().to_lowercase());
         // Project only the metadata needed for filtering, counting and ordering.
         // A broad match must not turn into a point read for every matching seed.
         // Closed hits travel through the same decoder as visible hits, avoiding
         // a second, separately planned full-field aggregate.
-        let (compact, has_ephemeral) = self.search_metadata_snapshot(req, &needle)?;
+        let (compact, has_ephemeral) = self.search_metadata_snapshot(req)?;
         let mut page = engine::search_matches_page(req, &compact)?;
         let ids = page
             .page
@@ -185,11 +184,7 @@ impl RemoteBackend {
     /// Read matching metadata as wide, ordered rows, not one triple per field
     /// and one UNION branch per subject. Bodies and comments never enter this
     /// projection unless an explicit metadata filter needs a body field.
-    fn search_metadata_snapshot(
-        &self,
-        req: &engine::SearchReq,
-        needle: &str,
-    ) -> Result<(Snapshot, bool)> {
+    fn search_metadata_snapshot(&self, req: &engine::SearchReq) -> Result<(Snapshot, bool)> {
         let predicates = Self::metadata_predicates(&req.filter, req.sort.as_deref(), false);
         let mut main = Facts::new();
         let mut eph = Facts::new();
@@ -198,16 +193,24 @@ impl RemoteBackend {
         // parent lives in the other. Select identities across both graphs
         // before reading either version of their metadata.
         let graphs = self.both_graphs();
-        let matching = graphs
+        let matching = engine::search_terms(&req.query)?
             .iter()
-            .map(|graph| {
-                let branches = self
-                    .search_branches(needle, req.full, graph)
+            .map(|term| {
+                let needle = literal(term);
+                let matching = graphs
+                    .iter()
+                    .map(|graph| {
+                        let branches = self
+                            .search_branches(&needle, req.full, graph)
+                            .join(" UNION ");
+                        format!("{{ GRAPH <{graph}> {{ {branches} }} }}")
+                    })
+                    .collect::<Vec<_>>()
                     .join(" UNION ");
-                format!("{{ GRAPH <{graph}> {{ {branches} }} }}")
+                format!("{{ SELECT DISTINCT ?s WHERE {{ {matching} }} }}")
             })
             .collect::<Vec<_>>()
-            .join(" UNION ");
+            .join(if req.any { " UNION " } else { " " });
         let mut columns = Vec::new();
         let mut fields = Vec::new();
         for (origin, graph) in graphs

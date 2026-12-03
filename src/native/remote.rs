@@ -2700,11 +2700,12 @@ impl Backend for RemoteBackend {
         req: &crate::engine::SearchReq,
     ) -> Result<Option<crate::engine::SearchPage>> {
         {
-            let needle = req.query.trim().to_lowercase();
-            if needle.contains('\0') || needle.chars().count() < 3 {
-                return Err(SdError::refused(
+            for needle in crate::engine::search_terms(&req.query)? {
+                if needle.contains('\0') || needle.chars().count() < 3 {
+                    return Err(SdError::refused(
                     "remote title+description/full search requires at least three lowercase Unicode characters and no NUL; refusing an unindexed scan",
                 ));
+                }
             }
         }
         // RemoteBackend is not Sync (it already has per-call Cell state).

@@ -4409,3 +4409,47 @@ fn hidden_kind_footer_matches_other_filters_and_stays_out_of_machine_output() {
         .ok(&["list", "--limit", "1"])
         .contains("3 asks/ops hidden"));
 }
+
+#[test]
+fn search_terms_any_order_phrases_and_any() {
+    let sb = Sandbox::new("search-terms");
+    sb.ok(&["init", "--prefix", "terms"]);
+    let seed = sb.json(&[
+        "create",
+        "Ephemeral agent name pool: Jurassic dinosaur names lists",
+        "--description",
+        "shared roster",
+    ]);
+    let id = seed["id"].as_str().unwrap();
+    for query in [
+        "ephemeral name jurassic",
+        "name pool dinosaur",
+        "lists name agent",
+        "JURASSIC EPHEMERAL",
+        "roster dinosaur",
+        "\"dinosaur names\"",
+        "\"dinosaur names\" ephemeral",
+    ] {
+        assert_eq!(ids(&sb.json(&["search", query])), vec![id], "{query}");
+    }
+    assert_eq!(sb.json(&["search", "\"names dinosaur\""])["total"], 0);
+    assert_eq!(sb.json(&["search", "jurassic missing"])["total"], 0);
+    assert_eq!(
+        ids(&sb.json(&["search", "jurassic missing", "--any"])),
+        vec![id]
+    );
+    let zero = sb.ok(&["search", "absent missing"]);
+    assert!(
+        zero.contains("terms tried: [\"absent\", \"missing\"]"),
+        "{zero}"
+    );
+    assert!(zero.contains("searched: title+description"), "{zero}");
+    let zero = sb.ok(&["search", "absent missing", "--full"]);
+    assert!(zero.contains("terms tried:"), "{zero}");
+    assert!(
+        zero.contains("IDs, titles, descriptions and comments"),
+        "{zero}"
+    );
+    assert!(!sb.run(&["search", "\"unfinished"]).status.success());
+    assert!(!sb.run(&["search", "\"\""]).status.success());
+}

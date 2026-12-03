@@ -165,7 +165,7 @@ impl Fixture {
     // SQLite header change counters are deliberately outside this digest.
     fn content_hash(&self) -> String {
         let output = Command::new("python3")
-            .args(["-c", "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); print('\\n'.join(sorted(c.iterdump())))"])
+            .args(["-c", "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro&immutable=1',uri=True); print('\\n'.join(sorted(c.iterdump())))"])
             .arg(self.home())
             .output()
             .unwrap();

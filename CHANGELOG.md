@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-03
+
+### Added
+
+- *(search)* Match all terms in any order; quoted phrases and --any (#408) ([17bba54](https://github.com/scbrown/seeds/commit/17bba54afec50ea205cfc3eb0ea562d6ddcd2157))
+
 ## [0.34.0] - 2026-12-03
 
 ### Added

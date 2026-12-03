@@ -13,6 +13,7 @@ Every document in this repository, and where it lives.
 | `shapes/seeds.shapes.ttl` | the SHACL shapes every write is validated against ([The storage model](storage.md)) |
 | `clippy.toml` | the rule that keeps the core wasm-clean ([WebAssembly](wasm.md)) |
 | `docs/book/src/graph-set-client.md` | default-off routed-owner reads, durable attempt custody and recovery |
+| `docs/book/src/per-agent-mini-mode.md` | per-agent descriptors, admission, receipts and disposable acceptance |
 | `docs/book/src/mini-mode.md` | explicit local proposal backend and merge boundary |
 | `docs/book/src/push-reads.md` | operator-pinned push consumer and private local reads |
 | Release comparison adapter and API controls | [Reproducible release API comparison](semver-baseline.md) |

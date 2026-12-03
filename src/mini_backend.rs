@@ -25,6 +25,38 @@ impl MiniBackend {
     pub fn entry(&self) -> &MiniForkEntry {
         self.inner.mini_entry()
     }
+    /// Validate the released v1 descriptor against recorded local identity and pins.
+    /// The owner alias is a display label, never authenticated by this check.
+    pub fn check_descriptor(e: &MiniForkEntry, descriptor: &serde_json::Value) -> Result<String> {
+        use serde_json::json;
+        let expected = json!({
+            "schema": "quipu-mini-descriptor/v1",
+            "fork_name": e.name,
+            "home": {"store_id":e.base.store_id,"log_epoch":e.base.log_epoch},
+            "mini": {"store_id":e.store_id,"log_epoch":e.log_epoch},
+            "base": {"local_tx":e.base.local_tx,"catalog_revision":e.base.catalog_revision,
+                "owner_generation":e.base.owner_generation,"policy_revision":e.base.policy_revision,
+                "digest":e.base_digest,"shapes_hash":e.shapes_hash},
+            "writable": e.writable.iter().map(|iri| json!({"iri":iri,"pinned_tx":e.base.local_tx})).collect::<Vec<_>>(),
+            "references": e.references.iter().map(|r| json!({"iri":r.iri,"owner_store_id":r.owner_store_id,"pinned_tx":e.base.local_tx})).collect::<Vec<_>>()
+        });
+        for (key, value) in expected.as_object().expect("descriptor object") {
+            if descriptor.get(key) != Some(value) {
+                return Err(crate::error::SdError::refused(format!(
+                    "mini descriptor {key} does not match the opened mini; nothing was written"
+                )));
+            }
+        }
+        descriptor
+            .get("owner")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                crate::error::SdError::refused(
+                    "mini descriptor owner must be an opaque string label",
+                )
+            })
+    }
     /// The mini's read surface.
     pub fn store(&self) -> &quipu::Store {
         self.inner.store()

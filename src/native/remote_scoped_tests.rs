@@ -1533,3 +1533,126 @@ fn a_brief_intake_read_matches_the_full_read_apart_from_bodies() {
         brief.seeds.len()
     );
 }
+
+#[test]
+fn hidden_kind_counts_match_model_without_listing_hidden_bodies() {
+    let Some(server) = quipu_server() else {
+        return;
+    };
+    let mut remote = RemoteBackend::connect(
+        &server.base,
+        "https://example.invalid/hidden-kinds",
+        None,
+        None,
+        &[],
+    )
+    .unwrap();
+    let c = ctx();
+    let mut created = Vec::new();
+    for (kind, label, status, defer) in [
+        ("ask", "selected", "open", None),
+        ("ops", "selected", "open", None),
+        ("ask", "other", "open", None),
+        ("ask", "selected", "closed", None),
+        ("ops", "selected", "deferred", Some("2026-01-01")),
+        ("ops", "selected", "deferred", Some("2027-01-01T00:00:00Z")),
+        ("ask", "selected", "open", None),
+        ("task", "selected", "open", None),
+    ] {
+        let (s, _) = engine::create(
+            &mut remote,
+            &c,
+            &CreateReq {
+                title: "Count fixture".into(),
+                issue_type: Some(kind.into()),
+                labels: vec![label.into()],
+                default: (kind == "ask").then(|| "Continue".into()),
+                expires_at: (kind == "ask").then(|| "2027-01-01T00:00:00Z".into()),
+                status: (status != "closed").then(|| status.into()),
+                defer: defer.map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if status == "closed" {
+            engine::close(
+                &mut remote,
+                &c,
+                std::slice::from_ref(&s.id),
+                Some("Fixture closed"),
+                false,
+            )
+            .unwrap();
+        }
+        created.push(s.id);
+    }
+    engine::dep_add(&mut remote, &c, &created[6], &created[7], "blocks").unwrap();
+    crate::blockers::engine::gate(
+        &mut remote,
+        &c,
+        &created[0],
+        "reviewer",
+        "Decision needed",
+        Some("2026-11-01T00:00:00Z"),
+    )
+    .unwrap();
+    let mut requests = Vec::new();
+    for labels in [vec![], vec!["selected".into()], vec!["absent".into()]] {
+        let filter = Filter {
+            labels,
+            ..Default::default()
+        };
+        for all in [false, true] {
+            for deferred in [false, true] {
+                requests.push(engine::HiddenKindReq::List(ListReq {
+                    filter: filter.clone(),
+                    all,
+                    deferred,
+                    ..Default::default()
+                }));
+            }
+        }
+        for include_deferred in [false, true] {
+            requests.push(engine::HiddenKindReq::Ready(
+                ReadyReq {
+                    filter: filter.clone(),
+                    include_deferred,
+                    ..Default::default()
+                },
+                c.now.clone(),
+            ));
+        }
+    }
+    for request in requests {
+        let actual = engine::hidden_kind_count(&remote, &request, None).unwrap();
+        let expected = engine::hidden_kind_count(&Whole(&mut remote), &request, None).unwrap();
+        assert_eq!(actual, expected, "{request:?}");
+    }
+    assert_eq!(
+        engine::hidden_kind_count(
+            &remote,
+            &engine::HiddenKindReq::List(ListReq::default()),
+            None
+        )
+        .unwrap(),
+        4
+    );
+    assert_eq!(
+        engine::hidden_kind_count(
+            &remote,
+            &engine::HiddenKindReq::Ready(ReadyReq::default(), c.now),
+            None
+        )
+        .unwrap(),
+        3
+    );
+    let lapsed = engine::HiddenKindReq::Ready(ReadyReq::default(), "2027-01-02T00:00:00Z".into());
+    assert_eq!(
+        engine::hidden_kind_count(&remote, &lapsed, None).unwrap(),
+        5
+    );
+    assert_eq!(
+        engine::hidden_kind_count(&Whole(&mut remote), &lapsed, None).unwrap(),
+        5
+    );
+}

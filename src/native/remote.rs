@@ -2677,6 +2677,10 @@ impl Backend for RemoteBackend {
     fn dependent_counts(&self, ids: &[String]) -> Result<Option<BTreeMap<String, usize>>> {
         self.incoming_counts(ids).map(Some)
     }
+    fn hidden_kind_count(&self, req: &crate::engine::HiddenKindReq) -> Result<Option<usize>> {
+        self.hidden_kind_summary(req).map(Some)
+    }
+
     fn aggregate_count(
         &self,
         req: &crate::engine::CountReq,

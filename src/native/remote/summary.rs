@@ -640,6 +640,10 @@ impl RemoteBackend {
     }
 
     fn filter_parts(&self, f: &Filter) -> Result<(String, String)> {
+        self.filter_parts_kinds(f, false)
+    }
+
+    fn filter_parts_kinds(&self, f: &Filter, hidden_kinds: bool) -> Result<(String, String)> {
         let (drive, driven_assignee, driven_priority) = Self::filter_drive(f)?;
         let mut fields = self.status_fields();
         if let Some(status) = &f.status {
@@ -648,14 +652,17 @@ impl RemoteBackend {
                 literal(&crate::model::parse_status(status)?)
             );
         }
-        if let Some(kind) = &f.issue_type {
+        if hidden_kinds {
+            fields += &string_field(&term::issue_type(), "kind", "task");
+            fields += " FILTER(?kind IN (\"ask\", \"ops\"))";
+        } else if let Some(kind) = &f.issue_type {
             fields += &string_field(&term::issue_type(), "kind", "task");
             fields += &format!(
                 " FILTER(?kind = {})",
                 literal(&crate::model::parse_type(kind)?)
             );
         }
-        if f.issue_type.is_none() {
+        if f.issue_type.is_none() && !hidden_kinds {
             for kind in ["ops", "ask"] {
                 fields += &format!(
                     " FILTER NOT EXISTS {{ ?s <{}> {} }}",
@@ -779,6 +786,122 @@ impl RemoteBackend {
             )
         ))?;
         Ok(n > 0)
+    }
+
+    pub(super) fn hidden_kind_summary(&self, req: &engine::HiddenKindReq) -> Result<usize> {
+        let mut filter = req.filter().clone();
+        let recursive = matches!(req, engine::HiddenKindReq::Ready(r, _) if r.recursive);
+        let parent = if recursive {
+            filter.parent.take()
+        } else {
+            None
+        };
+        if matches!(req, engine::HiddenKindReq::Ready(..)) {
+            filter.status = None;
+        }
+        let (drive, mut fields) = self.filter_parts_kinds(&filter, true)?;
+        if let Some(lane) = &filter.lane {
+            fields += &format!(" ?s <{}> ?hidden_lane .", term::lane());
+            fields += &format!(" FILTER(?hidden_lane = {})", literal(lane));
+        }
+        let mut exceptional = 0;
+        match req {
+            engine::HiddenKindReq::List(r) => {
+                if filter.status.is_none() {
+                    fields += " FILTER(?status != \"tombstone\")";
+                    if !r.all {
+                        fields += " FILTER(?status != \"closed\")";
+                        if !r.deferred {
+                            fields += " FILTER(?status != \"deferred\")";
+                        }
+                    }
+                }
+                if r.defer_until_present {
+                    fields += &format!(" ?s <{}> ?hidden_defer .", term::defer_until());
+                }
+            }
+            engine::HiddenKindReq::Ready(r, now) => {
+                if !asks_for_icebox(&filter) {
+                    fields += &icebox_excluded();
+                }
+                if let Some(parent) = parent {
+                    fields += &format!(
+                        " ?s <{}>+ <{}> . FILTER(?id != {})",
+                        term::child_of(),
+                        vocab::item_iri(&parent),
+                        literal(&parent)
+                    );
+                }
+                // Only typed external/gate declarations need model evaluation.
+                // Ordinary hidden rows are counted inside Quipu, never listed.
+                let metadata = format!(
+                    "{{ ?s <{}> ?hidden_meta }} UNION {{ ?s <{}> ?hidden_edge }}",
+                    crate::blockers::ledger_predicate(),
+                    crate::blockers::edge_predicate()
+                );
+                let pattern = self.effective_normalized_driven(
+                    &drive,
+                    &(fields.clone() + &format!(" {{ {metadata} }}")),
+                );
+                let (rows, truncated) = self.select_marked(
+                    &format!("SELECT DISTINCT ?s WHERE {{ {pattern} }} LIMIT {ROW_CAP}"),
+                    None,
+                )?;
+                if truncated || rows.len() >= ROW_CAP {
+                    return Err(SdError::failed(
+                        "hidden readiness metadata exceeded its bounded row ceiling",
+                    ));
+                }
+                let subjects = rows
+                    .into_iter()
+                    .filter_map(|mut row| match row.remove("s") {
+                        Some(Obj::Iri(s)) => Some(s),
+                        _ => None,
+                    })
+                    .collect();
+                let mut snap = self.snapshot_of(&subjects)?;
+                let exception_ids = snap.seeds.keys().cloned().collect();
+                engine::with_blocker_targets(self, &mut snap, &["open", "deferred", "blocked"])?;
+                // The recursive scope was already checked by the discovery query.
+                let mut model_req = r.clone();
+                model_req.filter.ids = exception_ids;
+                if recursive {
+                    model_req.recursive = false;
+                    model_req.filter.parent = None;
+                }
+                exceptional = engine::hidden_kind_count_in(
+                    self,
+                    &engine::HiddenKindReq::Ready(model_req, now.clone()),
+                    &snap,
+                    None,
+                )?;
+                fields += &format!(" FILTER NOT EXISTS {{ {metadata} }}");
+                fields += &format!(
+                    " FILTER(?status = \"open\" || (?status = \"deferred\" && {}))",
+                    if r.include_deferred {
+                        "true".into()
+                    } else {
+                        format!(
+                            "EXISTS {{ ?s <{}> ?hidden_date FILTER(STR(?hidden_date) <= {}) }}",
+                            term::defer_until(),
+                            literal(now)
+                        )
+                    }
+                );
+                if !r.include_deferred {
+                    fields += &format!(" FILTER NOT EXISTS {{ ?s <{}> ?hidden_future FILTER(STR(?hidden_future) > {}) }}",term::defer_until(),literal(now));
+                }
+                // Open ephemeral rows are never ready; include-deferred is the
+                // sole readiness path which admits ephemeral deferred rows.
+                fields += &format!(" FILTER(!EXISTS {{ GRAPH <{}> {{ ?s a <{}> }} }} || (?status = \"deferred\" && {}))", vocab::ephemeral_graph(&self.graph), term::work_item(), r.include_deferred);
+                fields += &format!(" FILTER NOT EXISTS {{ ?s <{}> ?hidden_blocker . ?hidden_blocker <{}> ?hidden_bs FILTER(?hidden_bs != \"closed\" && ?hidden_bs != \"tombstone\") }}", term::blocked_on(), term::status());
+            }
+        }
+        let n = self.aggregate_number(&format!(
+            "SELECT (COUNT(DISTINCT ?id) AS ?n) WHERE {{ {} }}",
+            self.effective_normalized_driven(&drive, &fields)
+        ))?;
+        Ok(n + exceptional)
     }
 
     pub(super) fn count_summary(&self, req: &CountReq) -> Result<Count> {

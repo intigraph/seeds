@@ -60,3 +60,7 @@ Operations records (`ops`) are hidden from backlog lists, including `--all`
 and explicit statuses. Use `sd list --type ops` for the Operations log; add
 `--all` there to include resolved records. Direct `show`, updates and dependency
 links keep their normal behavior. Operations records are never ready work.
+
+Without `-t/--type`, human output ends with `N asks/ops hidden (-t ask to show)`
+when asks or ops match the other filters. The count is before pagination.
+The footer is absent at zero and from JSON output.

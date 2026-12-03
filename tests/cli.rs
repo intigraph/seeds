@@ -4356,3 +4356,56 @@ fn retained_history_cli_preserves_wire_and_known_comment_selection() {
         assert!(!s.work().join(".seeds").exists());
     }
 }
+
+#[test]
+fn hidden_kind_footer_matches_other_filters_and_stays_out_of_machine_output() {
+    let sb = Sandbox::new("hidden-kind-footer");
+    sb.ok(&["init", "--prefix", "hf"]);
+    for verb in ["list", "ready"] {
+        assert!(!sb.ok(&[verb]).contains("asks/ops hidden"));
+    }
+    sb.ok(&[
+        "create",
+        "Decision",
+        "-t",
+        "ask",
+        "--default",
+        "Continue",
+        "--expires-at",
+        "2027-01-01T00:00:00Z",
+        "--labels",
+        "selected",
+    ]);
+    sb.ok(&["create", "Operation", "-t", "ops", "--labels", "selected"]);
+    sb.ok(&[
+        "create",
+        "Other decision",
+        "-t",
+        "ask",
+        "--default",
+        "Continue",
+        "--expires-at",
+        "2027-01-01T00:00:00Z",
+        "--labels",
+        "other",
+    ]);
+    sb.ok(&["create", "Visible work", "--labels", "selected"]);
+    for verb in ["list", "ready"] {
+        let plain = sb.ok(&[verb, "--label", "selected"]);
+        assert!(
+            plain.ends_with("2 asks/ops hidden (-t ask to show)\n"),
+            "{plain}"
+        );
+        assert!(!sb
+            .ok(&[verb, "--label", "absent"])
+            .contains("asks/ops hidden"));
+        assert!(!sb.ok(&[verb, "-t", "ask"]).contains("asks/ops hidden"));
+        assert!(!sb.ok(&[verb, "--json"]).contains("asks/ops hidden"));
+    }
+    assert!(!sb
+        .ok(&["list", "--format", "csv"])
+        .contains("asks/ops hidden"));
+    assert!(sb
+        .ok(&["list", "--limit", "1"])
+        .contains("3 asks/ops hidden"));
+}

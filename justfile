@@ -89,3 +89,7 @@ prime action="test":
         test) cargo test --locked --lib native::prime::probe::tests && cargo test --locked --test prime --test prime_sync ;;
         *) echo 'Use: just prime check|fmt|lint|test' >&2; exit 2 ;;
     esac
+
+# Real two-agent mini lifecycle using the checksum-pinned Linux release
+mini-test:
+    bash tests/run-mini-two-agents.sh

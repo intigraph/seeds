@@ -1,0 +1,554 @@
+//! Disposable process-level adapter acceptance; no configured service access.
+#![cfg(all(unix, feature = "native"))]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+use quipu::{
+    store::Datum,
+    types::{Op, Value as TermValue},
+    Store,
+};
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+
+const TIME: &str = "2026-01-01T00:00:00Z";
+
+struct Fixture {
+    root: tempfile::TempDir,
+    graph: String,
+}
+impl Fixture {
+    fn new(graph: &str) -> Self {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let home = root.path().join("home.db");
+        let mut store = Store::open(home.to_str().unwrap()).unwrap();
+        store.graph_create(graph).unwrap();
+        let seed = Datum {
+            entity: store.intern("urn:seed").unwrap(),
+            attribute: store.intern("urn:value").unwrap(),
+            value: TermValue::Str("base".into()),
+            valid_from: TIME.into(),
+            valid_to: None,
+            op: Op::Assert,
+        };
+        let g = store.committed_graph_id(graph).unwrap().unwrap();
+        store
+            .transact_to_graph(&[seed], TIME, None, None, g)
+            .unwrap();
+        {
+            use seeds::{
+                backend::Ctx,
+                engine::{self, CreateReq},
+                quipu_backend::QuipuBackend,
+            };
+            let mut backend = QuipuBackend::writable(store, graph).unwrap();
+            let ctx = Ctx {
+                now: TIME.into(),
+                actor: "fixture".into(),
+                prefix: "mini".into(),
+                claims: Default::default(),
+            };
+            let titles: Vec<String> =
+                serde_json::from_str(include_str!("fixtures/mini/items.json")).unwrap();
+            for title in titles {
+                engine::create(
+                    &mut backend,
+                    &ctx,
+                    &CreateReq {
+                        title,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            for g in [
+                seeds::vocab::ephemeral_graph(graph),
+                seeds::vocab::provenance_graph(graph),
+                "urn:fixture:reference".into(),
+            ] {
+                backend.store().graph_create(&g).unwrap();
+            }
+        }
+        Store::adopt(home.to_str().unwrap()).unwrap();
+        // Adoption rotates the epoch. Publish the catalog only afterward.
+        let store = Store::open_cold_read_only(&home).unwrap();
+        let pin = json!({"graph":quipu::schema::ROOT_GRAPH_IRI,"file_id":"home",
+            "store_id":store.store_id().unwrap(),"log_epoch":store.log_epoch().unwrap(),
+            "generation":1,"policy":"local-v1"});
+        drop(store);
+        let minis = root.path().join("minis");
+        fs::create_dir(&minis).unwrap();
+        fs::set_permissions(&minis, fs::Permissions::from_mode(0o700)).unwrap();
+        let catalog = root.path().join("catalog.json");
+        private_json(
+            &catalog,
+            &json!({"version":1,"revision":1,"legacy_store_id":pin["store_id"],
+            "max_graphs":8,"sets":[],"legacy":{"participant":pin,"graphs":[quipu::schema::ROOT_GRAPH_IRI,graph,seeds::vocab::ephemeral_graph(graph),seeds::vocab::provenance_graph(graph),"urn:fixture:reference"]},
+            "budget":{"max_owners":1,"queued_per_owner":1,"readers_per_owner":1,"max_queued":1,"max_connections":8}}),
+        );
+        private_json(
+            &root.path().join("owners.json"),
+            &json!({"version":1,"owners":{"local":{
+            "kind":"legacy","catalog_file":catalog,"root":root.path(),"graph":quipu::schema::ROOT_GRAPH_IRI,
+            "mini_directory":minis,"installed_policy":"local-v1","catalog_revision":1,"owner_generation":1,
+            "policy":{},"actor":"fixture-owner","enrolled":null}}}),
+        );
+        Self {
+            root,
+            graph: graph.into(),
+        }
+    }
+    fn call_named(&self, args: &[&str], name: &str) -> (i32, Value) {
+        let result = Command::new(binary())
+            .arg("mini")
+            .args(args)
+            .args(["--owner", "local", "--name", name])
+            .env("QUIPU_MINI_OWNERS", self.root.path().join("owners.json"))
+            .current_dir(self.root.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(
+            stdout.lines().count(),
+            1,
+            "stdout={stdout:?}, stderr={:?}",
+            result.stderr
+        );
+        let value: Value = serde_json::from_str(&stdout).unwrap();
+        assert!(!stdout.contains(self.root.path().to_str().unwrap()));
+        (result.status.code().unwrap(), value)
+    }
+}
+fn private_json(path: &Path, value: &Value) {
+    fs::write(path, value.to_string()).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn binary() -> std::path::PathBuf {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("SEEDS_TEST_QUIPU_MINI").expect("run bash tests/run-mini-two-agents.sh"),
+    );
+    assert_eq!(
+        format!(
+            "{:x}",
+            Sha256::digest(fs::read(&path).expect("pinned quipu binary"))
+        ),
+        "57adc2e1dde597cc221e093c9c00e9f4aa91c2326b50a39462cb983764b17992"
+    );
+    path
+}
+#[test]
+#[ignore = "requires checksum-pinned released binary; run tests/run-mini-two-agents.sh"]
+fn released_registration_prerequisite() {
+    let f = Fixture::new("urn:fixture:project");
+    let (code, value) = f.call_named(
+        &["register", "--writable", &f.graph, "--timestamp", TIME],
+        "agent-a",
+    );
+    assert_eq!(code, 0, "{value}");
+}
+
+impl Fixture {
+    fn home(&self) -> std::path::PathBuf {
+        self.root.path().join("home.db")
+    }
+    fn mini(&self, name: &str) -> std::path::PathBuf {
+        self.root.path().join(format!("minis/{name}.db"))
+    }
+    fn hash(&self) -> String {
+        format!("{:x}", Sha256::digest(fs::read(self.home()).unwrap()))
+    }
+    // Canonical logical content across every table, including quads, receipts and history.
+    // SQLite's empty write transactions may change header counters without changing data.
+    fn logical_state(&self) -> (i64, String) {
+        let tx = Store::open_cold_read_only(&self.home())
+            .unwrap()
+            .latest_tx_id()
+            .unwrap();
+        let output = Command::new("python3").arg("-c").arg(r#"
+import hashlib,json,sqlite3,sys
+c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro', uri=True)
+tables=sorted(r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'"))
+content=[]
+for table in tables:
+    quoted='"'+table.replace('"','""')+'"'
+    rows=sorted(json.dumps(row, sort_keys=True, default=lambda v: {'bytes':v.hex()}) for row in c.execute('SELECT * FROM '+quoted))
+    content.append((table,rows))
+print(hashlib.sha256(json.dumps(content, separators=(',',':')).encode()).hexdigest())
+"#).arg(self.home()).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (tx, String::from_utf8(output.stdout).unwrap())
+    }
+    fn register(&self, name: &str) -> Value {
+        let (exit, value) = self.call_named(
+            &[
+                "register",
+                "--writable",
+                &self.graph,
+                "--writable",
+                &seeds::vocab::ephemeral_graph(&self.graph),
+                "--writable",
+                &seeds::vocab::provenance_graph(&self.graph),
+                "--reference",
+                "urn:fixture:reference",
+                "--timestamp",
+                TIME,
+            ],
+            name,
+        );
+        assert_eq!(exit, 0, "{value}");
+        private_json(&self.root.path().join(format!("{name}.json")), &value);
+        value
+    }
+    fn sd(&self, name: &str, args: &[&str]) -> (i32, Value) {
+        let output = Command::new(env!("CARGO_BIN_EXE_sd"))
+            .args(["--mini"])
+            .arg(self.mini(name))
+            .arg("--mini-descriptor")
+            .arg(self.root.path().join(format!("{name}.json")))
+            .args(["--graph", &self.graph, "--actor", name, "--json"])
+            .args(args)
+            .current_dir(self.root.path())
+            .env("HOME", self.root.path())
+            .env("XDG_CONFIG_HOME", self.root.path())
+            .env_remove("SEEDS_QUIPU_URL")
+            .env_remove("SEEDS_QUIPU_STORE")
+            .env_remove("SEEDS_GRAPH")
+            .output()
+            .unwrap();
+        let value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| json!({"stderr":String::from_utf8_lossy(&output.stderr)}));
+        (output.status.code().unwrap(), value)
+    }
+    fn edit(&self, name: &str, title: &str, flag: &str, value: &str) {
+        let id = self.seed(title).id;
+        let (exit, v) = self.sd(name, &["update", &id, flag, value]);
+        assert_eq!(exit, 0, "{v}");
+        assert_eq!(v["descriptor_owner_verified"], false);
+    }
+    fn seed(&self, title: &str) -> seeds::model::Seed {
+        use seeds::backend::Backend;
+        let b = seeds::quipu_backend::QuipuBackend::read_only(
+            Store::open_cold_read_only(&self.home()).unwrap(),
+            &self.graph,
+        );
+        b.snapshot(None)
+            .unwrap()
+            .seeds
+            .into_values()
+            .find(|s| s.title == title)
+            .unwrap()
+    }
+    fn merge(&self, name: &str) -> Value {
+        let (exit, v) = self.call_named(&["merge", "--timestamp", TIME], name);
+        assert_eq!(exit, 0, "{v}");
+        assert_eq!(v["outcome"], "OK", "{v}");
+        v
+    }
+}
+fn graphs() -> [&'static str; 2] {
+    [
+        "urn:fixture:project",
+        "https://example.invalid/renamed/project",
+    ]
+}
+#[test]
+#[ignore = "pinned release"]
+fn disjoint_edits_and_no_home_effects_before_admission() {
+    for graph in graphs() {
+        let f = Fixture::new(graph);
+        f.register("a");
+        f.register("b");
+        let home = f.hash();
+        f.edit("a", "X", "--description", "A proposal");
+        f.edit("b", "Y", "--description", "B proposal");
+        assert_eq!(
+            f.hash(),
+            home,
+            "all home tables, scheduler, claims and notifications remain unchanged"
+        );
+        for name in ["a", "b"] {
+            let merged = f.merge(name);
+            let receipt = &merged["receipt"];
+            assert!(receipt["receive_tx"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tx| tx.as_i64().unwrap() > 0));
+            assert!(receipt["decide_tx"].is_array());
+            assert!(receipt["carried"]["transactions"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|tx| tx["actor"] == name));
+            let store = Store::open_cold_read_only(&f.home()).unwrap();
+            for tx in receipt["receive_tx"].as_array().unwrap() {
+                let tx = tx.as_i64().unwrap();
+                if tx > 0 {
+                    assert_eq!(
+                        store.get_transaction(tx).unwrap().unwrap().actor.as_deref(),
+                        Some("fixture-owner")
+                    );
+                }
+            }
+        }
+        assert_eq!(f.seed("X").description.as_deref(), Some("A proposal"));
+        assert_eq!(f.seed("Y").description.as_deref(), Some("B proposal"));
+    }
+}
+#[test]
+#[ignore = "pinned release"]
+fn competing_claim_refuses_atomically_and_refork_resolves() {
+    for graph in graphs() {
+        let f = Fixture::new(graph);
+        f.register("a");
+        f.register("b");
+        // dateModified is single-valued; use distinct wall-clock seconds.
+        f.edit("a", "Z", "--assignee", "a");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        f.edit("b", "Z", "--assignee", "b");
+        f.merge("a");
+        let before = f.logical_state();
+        let (exit, conflict) = f.call_named(&["merge", "--timestamp", TIME], "b");
+        assert_ne!(exit, 0, "{conflict}");
+        assert_eq!(conflict["outcome"], "HELD", "{conflict}");
+        assert_eq!(
+            f.logical_state(),
+            before,
+            "HELD changed home transactions or content"
+        );
+        // Supported resolution path: fresh fork from current home and explicit redo.
+        f.register("resolved-b");
+        f.edit("resolved-b", "Z", "--assignee", "b");
+        let receipt = f.merge("resolved-b");
+        assert!(receipt["receipt"].is_object(), "{receipt}");
+        assert_eq!(f.seed("Z").assignee.as_deref(), Some("b"));
+    }
+}
+#[test]
+#[ignore = "pinned release"]
+fn lost_reply_and_retirement_preserve_home_history() {
+    for graph in graphs() {
+        let f = Fixture::new(graph);
+        f.register("a");
+        f.register("b");
+        for name in ["a", "b"] {
+            f.edit(
+                name,
+                if name == "a" { "X" } else { "Y" },
+                "--description",
+                name,
+            );
+            let (exit, status) = f.call_named(&["status"], name);
+            assert_eq!(exit, 0, "{status}");
+            let head = &status["mini_head"];
+            let incoming = format!(
+                "{}@{}#{}",
+                head["store_id"].as_str().unwrap(),
+                head["log_epoch"].as_str().unwrap(),
+                head["tx"]
+            );
+            let original = f.merge(name); // response discarded by the client; lookup uses only frozen incoming
+            let home = f.hash();
+            let (exit, recovered) = f.call_named(&["receipt", "--incoming", &incoming], name);
+            assert_eq!(exit, 0, "{recovered}");
+            assert_eq!(original["receipt"], recovered["receipt"]);
+            let (exit, repeat) = f.call_named(&["merge", "--timestamp", TIME], name);
+            assert_eq!(exit, 0, "{repeat}");
+            assert_eq!(repeat["outcome"], "ALREADY_APPLIED");
+            assert_eq!(f.hash(), home);
+            let (exit, retired) = f.call_named(
+                &["retire", "--reason", "final-merge", "--timestamp", TIME],
+                name,
+            );
+            assert_eq!(exit, 0, "{retired}");
+            assert_eq!(retired["state"]["registry"], "retired");
+            let home = f.hash();
+            assert_ne!(f.sd(name, &["create", "fenced"]).0, 0);
+            fs::remove_file(f.mini(name)).unwrap();
+            let (exit, receipt) = f.call_named(&["receipt", "--incoming", &incoming], name);
+            assert_eq!(exit, 0, "{receipt}");
+            assert_eq!(receipt["receipt"], original["receipt"]);
+            assert_eq!(f.hash(), home);
+        }
+    }
+}
+#[test]
+#[ignore = "pinned release"]
+fn later_head_uses_witnessed_merged_base() {
+    for graph in graphs() {
+        let f = Fixture::new(graph);
+        f.register("a");
+        f.edit("a", "X", "--description", "first");
+        let first = f.merge("a");
+        f.edit("a", "Y", "--description", "second");
+        let second = f.merge("a");
+        assert_ne!(first["merge_id"], second["merge_id"]);
+        let store = Store::open_cold_read_only(&f.home()).unwrap();
+        let tx = second["receipt"]["receive_tx"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|tx| tx.as_i64().filter(|tx| *tx > 0))
+            .unwrap();
+        assert!(store
+            .get_transaction(tx)
+            .unwrap()
+            .unwrap()
+            .source
+            .unwrap()
+            .contains(&format!(";after={}", first["merge_id"].as_str().unwrap())));
+        assert_eq!(f.seed("X").description.as_deref(), Some("first"));
+        assert_eq!(f.seed("Y").description.as_deref(), Some("second"));
+    }
+}
+#[test]
+#[ignore = "pinned release"]
+fn descriptor_mismatches_refuse_without_writes() {
+    for graph in graphs() {
+        let f = Fixture::new(graph);
+        let original = f.register("a");
+        for field in [
+            "schema",
+            "fork_name",
+            "home",
+            "mini",
+            "base",
+            "writable",
+            "references",
+        ] {
+            let mut wrong = original.clone();
+            wrong[field] = json!("wrong");
+            private_json(&f.root.path().join("a.json"), &wrong);
+            let home = f.hash();
+            let mini = fs::read(f.mini("a")).unwrap();
+            let (exit, v) = f.sd("a", &["create", "refused"]);
+            assert_eq!(exit, 5, "{field}: {v}");
+            assert_eq!(f.hash(), home);
+            assert_eq!(fs::read(f.mini("a")).unwrap(), mini);
+        }
+        let mut label = original;
+        label["owner"] = json!("another-label");
+        private_json(&f.root.path().join("a.json"), &label);
+        assert_eq!(f.sd("a", &["count"]).0, 0);
+    }
+}
+
+#[test]
+#[ignore = "awaiting upstream Quipu stored-declaration integrity fix and a new release pin"]
+fn edited_carried_declaration_must_refuse_admission() {
+    for graph in graphs() {
+        let f = Fixture::new(graph);
+        f.register("a");
+        f.edit("a", "X", "--description", "proposal");
+        let output = Command::new("python3").arg("-c").arg(r#"
+import sqlite3,sys
+c=sqlite3.connect(sys.argv[1])
+c.execute('CREATE TABLE IF NOT EXISTS transaction_declarations (tx INTEGER PRIMARY KEY, declarations TEXT NOT NULL)')
+c.execute("INSERT OR REPLACE INTO transaction_declarations(tx,declarations) SELECT id, ? FROM transactions WHERE actor='a'", ('{"agent":"forged-writer","session":"edited-declaration"}',))
+c.commit()
+"#).arg(f.mini("a")).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let before = f.hash();
+        let (exit, value) = f.call_named(&["merge", "--timestamp", TIME], "a");
+        eprintln!("forged probe home before={before} after={}", f.hash());
+        assert_ne!(exit, 0, "edited declaration admitted: {value}");
+        assert_eq!(f.hash(), before);
+    }
+}
+
+#[test]
+#[ignore = "pinned release"]
+fn nonmember_and_reference_writes_refuse_without_home_effects() {
+    for graph in graphs() {
+        let f = Fixture::new(graph);
+        f.register("a");
+        for target in ["urn:fixture:reference", "urn:fixture:nonmember"] {
+            let home = f.hash();
+            let mini = fs::read(f.mini("a")).unwrap();
+            assert_ne!(f.sd("a", &["--graph", target, "create", "refused"]).0, 0);
+            assert_eq!(f.hash(), home);
+            assert_eq!(fs::read(f.mini("a")).unwrap(), mini);
+        }
+    }
+}
+#[test]
+#[ignore = "pinned release"]
+fn stale_owner_refuses_atomically() {
+    for graph in graphs() {
+        let f = Fixture::new(graph);
+        f.register("a");
+        f.edit("a", "X", "--description", "proposal");
+        let path = f.root.path().join("owners.json");
+        let mut owners: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        owners["owners"]["local"]["catalog_revision"] = json!(2);
+        private_json(&path, &owners);
+        let before = f.hash();
+        let (exit, value) = f.call_named(&["merge", "--timestamp", TIME], "a");
+        assert_ne!(exit, 0, "{value}");
+        assert_eq!(f.hash(), before);
+    }
+}
+
+#[test]
+#[ignore = "awaiting upstream Quipu carried-shape integrity fix and a new release pin"]
+fn carried_shape_drift_must_refuse_admission() {
+    for graph in graphs() {
+        let f = Fixture::new(graph);
+        f.register("a");
+        f.edit("a", "X", "--description", "proposal");
+        let mut store = Store::open(f.mini("a").to_str().unwrap()).unwrap();
+        store
+                    .load_shapes(
+                        "new-pin",
+                        "<urn:fixture:shape> a <http://www.w3.org/ns/shacl#NodeShape> ; <http://www.w3.org/ns/shacl#targetClass> <urn:fixture:Type> .",
+                        TIME,
+                    )
+                    .unwrap();
+        drop(store);
+        let before = f.logical_state();
+        let (exit, value) = f.call_named(&["merge", "--timestamp", TIME], "a");
+        assert_ne!(exit, 0, "{value}");
+        assert_eq!(f.logical_state(), before);
+    }
+}
+
+#[test]
+#[ignore = "pinned release"]
+fn pending_remainder_fences_a_new_incoming_head() {
+    for graph in graphs() {
+        let f = Fixture::new(graph);
+        f.register("a");
+        f.register("b");
+        f.edit("a", "Z", "--assignee", "a");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        f.edit("b", "Z", "--assignee", "b");
+        f.edit("b", "Y", "--description", "clean slot");
+        f.merge("a");
+        let (exit, partial) = f.call_named(
+            &["merge", "--mode", "partial-slot", "--timestamp", TIME],
+            "b",
+        );
+        assert_eq!(exit, 0, "{partial}");
+        assert!(
+            partial["receipt"]["held"].as_u64().unwrap() > 0,
+            "{partial}"
+        );
+        f.edit("b", "X", "--description", "new incoming");
+        let before = f.hash();
+        let (exit, held) = f.call_named(&["merge", "--timestamp", TIME], "b");
+        assert_ne!(exit, 0, "{held}");
+        assert_eq!(f.hash(), before);
+    }
+}

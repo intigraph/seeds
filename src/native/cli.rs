@@ -50,6 +50,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH", conflicts_with_all = ["store", "quipu"])]
     pub mini: Option<std::path::PathBuf>,
 
+    /// Validate a v1 registration descriptor against --mini; owner is an unverified label.
+    #[arg(long, global = true, value_name = "FILE", requires = "mini")]
+    pub mini_descriptor: Option<std::path::PathBuf>,
+
     /// URL of a shared quipu server to use (overrides config)
     #[arg(long, global = true, value_name = "URL")]
     pub quipu: Option<String>,

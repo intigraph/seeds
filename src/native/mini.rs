@@ -15,8 +15,22 @@ pub(super) fn run(cli: &Cli) -> Outcome {
                 None
             };
             let mini = MiniQuipu::open_recorded(cli.mini.as_deref().expect("mini selected"))?;
+            let owner = if let Some(path) = &cli.mini_descriptor {
+                let descriptor: Json =
+                    serde_json::from_slice(&std::fs::read(path).map_err(|e| {
+                        SdError::refused(format!("cannot read mini descriptor: {e}"))
+                    })?)
+                    .map_err(|e| SdError::refused(format!("invalid mini descriptor JSON: {e}")))?;
+                Some(MiniBackend::check_descriptor(mini.entry(), &descriptor)?)
+            } else {
+                None
+            };
             let entry = mini.entry();
             identity = json!({"store_id":entry.store_id,"log_epoch":entry.log_epoch,"base_cut":entry.base});
+            if let Some(owner) = owner {
+                identity["descriptor_owner"] = json!(owner);
+                identity["descriptor_owner_verified"] = json!(false);
+            }
             match &cli.command {
                 Command::Sync(_) => {
                     return Err(SdError::refused(

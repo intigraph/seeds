@@ -41,6 +41,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Two-agent proposals against the pinned Quipu release
+        run: bash tests/run-mini-two-agents.sh
       - name: Historical reads stay scoped under unrelated board growth
         run: |
           cargo build --locked --bin sd

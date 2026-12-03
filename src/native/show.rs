@@ -11,34 +11,41 @@ pub(super) fn run(
 ) -> Result<Outcome> {
     let mut views = engine::show(b, &a.ids, at)?;
     let totals: Vec<_> = views.iter().map(|v| v.comments.len()).collect();
-    // Preserve complete JSON for existing machine consumers unless the caller
-    // explicitly requests a bound. Text alone has a five-comment default.
     let limit = if a.all_comments {
         None
     } else {
-        a.comments_limit.or(if as_json { None } else { Some(5) })
+        Some(a.comments_limit.unwrap_or(5))
     };
+    let mut omitted_chars = vec![0; views.len()];
     if let Some(limit) = limit {
-        for view in &mut views {
+        for (view, chars) in views.iter_mut().zip(&mut omitted_chars) {
             let hidden = view.comments.len().saturating_sub(limit);
-            view.comments.drain(..hidden);
+            *chars = view
+                .comments
+                .drain(..hidden)
+                .map(|c| c.text.chars().count())
+                .sum();
         }
     }
     let mut value = output::show_json(&views);
     let mut texts = Vec::new();
-    for ((view, total), row) in views
+    for (((view, total), chars), row) in views
         .iter()
         .zip(totals)
+        .zip(omitted_chars)
         .zip(value.as_array_mut().into_iter().flatten())
     {
         let folded = total - view.comments.len();
         row["comments_total"] = json!(total);
         row["comments_folded"] = json!(folded);
+        // Full-history mode preserves the legacy JSON key set and text exactly.
+        if !a.all_comments {
+            row["comments_omitted"] = json!({"count": folded, "chars": chars});
+        }
         let mut text = output::view_text(view);
         if folded > 0 {
             text.push_str(&format!(
-                "\n  {folded} older comments folded; sd show {} --all-comments for full history",
-                view.seed.id
+                "\n  {folded} earlier comments ({chars} chars) omitted; use --all-comments"
             ));
         }
         if total > 20 {
@@ -52,4 +59,62 @@ pub(super) fn run(
         texts.push(text);
     }
     Ok(ok(as_json, value, texts.join("\n\n"), vec![]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{backend::Ctx, engine::CreateReq, quipu_backend::QuipuBackend};
+
+    #[test]
+    fn large_seed_is_bounded_and_all_comments_keeps_legacy_bytes() {
+        let mut b = QuipuBackend::in_memory("https://example.org/project/test").unwrap();
+        let ctx = Ctx {
+            now: "2026-01-01T00:00:00Z".into(),
+            actor: "tester".into(),
+            prefix: "test".into(),
+            claims: Default::default(),
+        };
+        let req = CreateReq {
+            title: "Investigation".into(),
+            description: Some("Current scope".into()),
+            ..Default::default()
+        };
+        let id = engine::create(&mut b, &ctx, &req).unwrap().0.id;
+        for _ in 0..43 {
+            engine::comment_add(&mut b, &ctx, &id, &"é".repeat(1000), None).unwrap();
+        }
+        let mut args = ShowArgs {
+            ids: vec![id],
+            comments_limit: None,
+            all_comments: false,
+        };
+        let bounded = run(&args, &b, None, true).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&bounded.stdout).unwrap();
+        assert_eq!(value[0]["comments"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            value[0]["comments_omitted"],
+            json!({"count": 38, "chars": 38000})
+        );
+        assert!(bounded.stdout.len() < 13000);
+        assert!(run(&args, &b, None, false)
+            .unwrap()
+            .stdout
+            .contains("38 earlier comments (38000 chars) omitted; use --all-comments"));
+
+        // The pre-window formatter emits full views plus blocker observations.
+        let views = engine::show(&b, &args.ids, None).unwrap();
+        let mut legacy_json = output::show_json(&views);
+        legacy_json[0]["external_blockers"] = crate::blockers::display(&b, &views[0].seed, None);
+        let legacy_text = format!("{}\n  Consolidate current state with sd rescope; historical comments remain available.", output::view_text(&views[0]));
+        args.all_comments = true;
+        assert_eq!(
+            run(&args, &b, None, true).unwrap().stdout.as_bytes(),
+            legacy_json.to_string().as_bytes()
+        );
+        assert_eq!(
+            run(&args, &b, None, false).unwrap().stdout.as_bytes(),
+            legacy_text.as_bytes()
+        );
+    }
 }

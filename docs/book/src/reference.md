@@ -136,16 +136,18 @@ the command never selects a default destination when either is empty. Legacy
 history does not include versions written after the routing cutover.
 
 `sd show ID` displays the description and notes as current state, followed by
-five recent comments. JSON retains the complete comment history by default,
-including every existing seed, dependency and comment field. Each show row adds
-`comments_total` and `comments_folded`. Only an explicit `--comments-limit N`
-bounds JSON; a nonzero folded count means that array is incomplete.
+five recent comments in both text and JSON. Each show row includes
+`comments_total`, `comments_folded` and `comments_omitted: {count, chars}`.
+Character counts measure Unicode scalar values in comment text, not UTF-8 bytes.
+Text reports `N earlier comments (M chars) omitted; use --all-comments`.
 
 Use `sd show ID --comments-limit N` for a different bound (zero hides all), or
-`sd show ID --all-comments` for the complete history. `sd comments list ID`
-remains complete. These read options also respect `--at`; they change no stored
-comment, author, index or timestamp. Existing machine consumers of default
-`show --json` continue to receive complete history.
+`sd show ID --all-comments` for the complete history. The latter preserves the
+legacy full-history output, including its JSON key set (without
+`comments_omitted`). Full-history machine consumers must request that flag.
+`sd comments list ID` remains complete. These options respect `--at` and
+change no stored comment, author, index or timestamp. Exports remain complete.
+See [Keep seeds small](getting-started.md#keep-seeds-small) for split guidance.
 
 After more than twenty comments, consolidate the current scope with
 `sd rescope ID --spec-file current.md --quote 'original request' --summary 'current scope'`.

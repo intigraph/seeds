@@ -366,6 +366,14 @@ fn config_pairs(cfg: &Resolved) -> Vec<(&'static str, Json)> {
             .map_or(Json::Null, |p| Json::String(p.display().to_string()))
     };
     vec![
+        (
+            "comments.warn_count",
+            serde_json::json!(cfg.comment_warn_count),
+        ),
+        (
+            "comments.warn_chars",
+            serde_json::json!(cfg.comment_warn_chars),
+        ),
         ("quipu.store", serde_json::json!(store)),
         ("quipu.read_stream_config", path(&cfg.read_stream_config)),
         ("quipu.url", serde_json::json!(url)),
@@ -3999,6 +4007,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                 file,
                 message,
                 author,
+                quiet_fence,
             } => {
                 let given = [!text.is_empty(), file.is_some(), message.is_some()]
                     .iter()
@@ -4019,13 +4028,27 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                         "a comment needs non-empty text; use: sd comments add <ID> --message <TEXT> (or --file <PATH>)",
                     ));
                 }
+                let warnings = if *quiet_fence {
+                    vec![]
+                } else {
+                    match engine::comment_list(b, id, None) {
+                        Ok(comments) => {
+                            let count = comments.len();
+                            let chars: usize = comments.iter().map(|c| c.text.chars().count()).sum();
+                            if count >= cfg.comment_warn_count || chars >= cfg.comment_warn_chars {
+                                vec![format!("warning: {id} already has {count} comments ({chars} chars); split and link: sd create --parent {id} <title> for a child, or sd dep add <sibling-id> {id} --type related for a sibling. Keep one summary on the parent; put run reports and long logs on the linked seed or an evidence record. Use --quiet-fence after splitting.")]
+                            } else { vec![] }
+                        }
+                        Err(e) => vec![format!("comment fence unavailable: {}", e.message)],
+                    }
+                };
                 let (c, tx) = engine::comment_add(b, ctx, id, &body, author.as_deref())?;
                 let text = format!("added comment {} to {}{}", c.index, c.seed, tx_note(tx));
                 Ok(ok(
                     json,
                     output::with_tx(c.to_json(), Some(tx)),
                     text,
-                    vec![],
+                    warnings,
                 ))
             }
             CommentsCommand::List { id } => {

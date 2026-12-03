@@ -733,7 +733,7 @@ pub struct ShowArgs {
     /// Seed id(s)
     #[arg(required = true)]
     pub ids: Vec<String>,
-    /// Recent comments to display (text defaults to 5; JSON defaults to all).
+    /// Recent comments to display (text and JSON default to 5).
     /// An explicit zero hides all comments, including in JSON.
     #[arg(long, conflicts_with = "all_comments")]
     #[serde(default)]
@@ -1533,6 +1533,9 @@ pub enum CommentsCommand {
         /// Author (default: the actor)
         #[arg(long)]
         author: Option<String>,
+        /// Suppress the split-and-link warning after splitting the work
+        #[arg(long)]
+        quiet_fence: bool,
     },
     /// List a seed's comments
     List {

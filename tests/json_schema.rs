@@ -207,6 +207,7 @@ fn every_verb_prints_its_documented_keys() {
                 "comments",
                 "comments_total",
                 "comments_folded",
+                "comments_omitted",
                 "dependencies",
                 "dependents",
                 "external_blockers",
@@ -403,6 +404,9 @@ fn real_output_conforms_to_the_published_schemas() {
     };
     let check = |v: &Value, t: &str| conforms(v, &schema(t), t).unwrap();
     for row in st.json(&["show", &a, &b]).as_array().unwrap() {
+        check(row, "issue-details");
+    }
+    for row in st.json(&["show", &a, "--all-comments"]).as_array().unwrap() {
         check(row, "issue-details");
     }
     for row in st.json(&["list"])["issues"].as_array().unwrap() {

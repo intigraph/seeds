@@ -170,7 +170,7 @@ impl Fixture {
             .unwrap();
         let output = Command::new("python3").arg("-c").arg(r#"
 import hashlib,json,sqlite3,sys
-c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro', uri=True)
+c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro&immutable=1', uri=True)
 tables=sorted(r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'"))
 content=[]
 for table in tables:

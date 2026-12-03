@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-03
+
+### Added
+
+- *(mini)* Validate descriptors and run a two-agent merge lifecycle against the pinned Quipu release (#405) ([92406fe](https://github.com/scbrown/seeds/commit/92406fe6281552d0b9ee48bda31f371dd6914081))
+- *(cli)* Show how many asks/ops the default list and ready hide (#406) ([a22ba60](https://github.com/scbrown/seeds/commit/a22ba60dc5622839d6e6d610a419ac043f3223b4))
+
+### Fixed
+
+- *(history)* Name the legacy read command in the routed refusal (#403) ([3eda2c7](https://github.com/scbrown/seeds/commit/3eda2c7b3c30c182480c3580821a05c47547abc9))
+
 ## [0.33.0] - 2026-12-02
 
 ### Added

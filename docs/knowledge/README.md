@@ -49,3 +49,5 @@ refuses rather than publishing without it. Do not enable this repository's
 trusted publication until the trusted host pins an engine that includes it.
 Provider-byte embedding recipes and real release assets also require
 independent native-engine and publication acceptance.
+
+Source witness generation and review warnings: [book](../book/src/repository-witnesses.md).

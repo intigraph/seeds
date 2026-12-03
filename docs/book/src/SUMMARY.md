@@ -61,6 +61,7 @@
   - [key](verbs/key.md)
   - [completions](verbs/completions.md)
 - [Formulas: shuttle](formulas.md)
+- [Repository knowledge witnesses](repository-witnesses.md)
 - [Reference](reference.md)
 - [What is built, and what is not](status.md)
 - [The stack](stack.md)

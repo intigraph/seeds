@@ -4,12 +4,16 @@
 # arming: ci; release contract invokes this script.
 """
 
+import contextlib
+import hashlib
+import io
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -145,11 +149,43 @@ class Knowledge(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "absent or ambiguous"):
                 self.render(lambda _: value)
 
-    def test_changed_source_refuses(self):
-        path = self.root / self.registry["records"][0]["source"]
+    def test_changed_source_regenerates_and_flags_summary(self):
+        record = self.registry["records"][0]
+        path = self.root / record["source"]
         path.write_text(path.read_text() + "\nchanged\n")
-        with self.assertRaisesRegex(ValueError, "witness changed"):
-            self.render()
+        before = (self.root / "docs/knowledge/repository-knowledge.json").read_bytes()
+        with contextlib.redirect_stderr(io.StringIO()) as warnings:
+            text = self.render()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertIn('sourceHash> "' + digest + '"', text)
+        self.assertIn("summary may be stale: " + record["source"], warnings.getvalue())
+        self.assertIn(record["summary"], text)
+        self.assertEqual(before, (self.root / "docs/knowledge/repository-knowledge.json").read_bytes())
+
+    def test_readme_edit_without_refresh_passes_ci_generator(self):
+        record = self.registry["records"][0]
+        record["source"] = "README.md"
+        record["subject"] = module.A + "doc/seeds/README.md"
+        path = self.root / "README.md"
+        path.write_text("original\n")
+        record["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.save()
+        path.write_text("README edit without a witness refresh\n")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/build-repository-knowledge.py"), str(self.root)],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(result.stdout)["README.md"], hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertIn("summary may be stale: README.md", result.stderr)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIn(hashlib.sha256(path.read_bytes()).hexdigest(), self.render())
+
+    def test_unsafe_and_missing_sources_still_refuse(self):
+        for path in ("../outside", "/outside", "missing"):
+            self.registry["records"][0]["source"] = path
+            self.save()
+            with self.subTest(path=path), self.assertRaises((ValueError, FileNotFoundError)):
+                self.render()
 
     def test_guessed_identity_refuses(self):
         self.registry["records"][0]["subject"] = "https://example.org/guessed"

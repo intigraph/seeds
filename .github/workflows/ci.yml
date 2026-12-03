@@ -248,3 +248,9 @@ jobs:
           python3 scripts/test-repository-share-query.py
           python3 scripts/test-repository-knowledge.py
           python3 scripts/test-repository-share-publication.py
+      - name: Regenerate source witnesses from this checkout
+        run: python3 scripts/build-repository-knowledge.py > repository-witnesses.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repository-witnesses
+          path: repository-witnesses.json

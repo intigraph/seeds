@@ -40,3 +40,7 @@ Only `blocks` dependencies gate readiness; `related`, `parent-child` and
 Remote enumeration refuses a ready set that reaches the server's bounded row
 ceiling rather than treating it as a complete result. Narrow the filters if
 that ceiling is reached; a refusal is an unreadable set, not an empty one.
+
+Without `-t/--type`, human output ends with `N asks/ops hidden (-t ask to show)`
+when asks or ops match the other filters. The count is before pagination.
+The footer is absent at zero and from JSON output.

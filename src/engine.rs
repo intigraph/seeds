@@ -1246,6 +1246,87 @@ fn page_at_counted(
     }
 }
 
+/// A human listing's default kind exclusion, counted before pagination.
+#[derive(Debug, Clone)]
+pub enum HiddenKindReq {
+    /// Match the other list filters.
+    List(ListReq),
+    /// Match readiness at the supplied caller time.
+    Ready(ReadyReq, String),
+}
+
+impl HiddenKindReq {
+    /// Filters shared with the visible listing.
+    pub fn filter(&self) -> &Filter {
+        match self {
+            Self::List(req) => &req.filter,
+            Self::Ready(req, _) => &req.filter,
+        }
+    }
+}
+
+/// Count hidden asks/ops without materializing a second listing on indexed backends.
+pub fn hidden_kind_count(b: &dyn Backend, req: &HiddenKindReq, at: Option<u64>) -> Result<usize> {
+    if req.filter().issue_type.is_some() {
+        return Ok(0);
+    }
+    if scoped(b, at) {
+        if let Some(n) = b.hidden_kind_count(req)? {
+            return Ok(n);
+        }
+    }
+    hidden_kind_count_in(b, req, &b.snapshot(at)?, at)
+}
+
+/// Model oracle, also used for exceptional readiness metadata on indexed stores.
+pub(crate) fn hidden_kind_count_in(
+    b: &dyn Backend,
+    req: &HiddenKindReq,
+    snap: &Snapshot,
+    at: Option<u64>,
+) -> Result<usize> {
+    let mut filter = req.filter().clone();
+    if matches!(req, HiddenKindReq::Ready(..)) {
+        filter.status = None;
+    }
+    let scope = match req {
+        HiddenKindReq::Ready(r, _) if r.recursive => filter.parent.take(),
+        _ => None,
+    };
+    let under = scope.as_ref().map(|p| descendants(snap, p));
+    let f = filter.compile()?;
+    Ok(snap
+        .seeds
+        .values()
+        .filter(|s| {
+            if s.is_board_work() || !f.matches(s) {
+                return false;
+            }
+            match req {
+                HiddenKindReq::List(r) => {
+                    (f.status.is_some()
+                        || (!s.is_tombstone()
+                            && (r.all || s.status != "closed")
+                            && (r.all || r.deferred || s.status != "deferred")))
+                        && (!r.defer_until_present || s.defer_until.is_some())
+                }
+                HiddenKindReq::Ready(r, now) => {
+                    let eligible = (!s.ephemeral && (s.status == "open" || lapsed_block(s, now)))
+                        || (s.status == "deferred"
+                            && (r.include_deferred || (!s.ephemeral && lapsed_deferral(s, now))));
+                    eligible
+                        && snap.open_blockers(s).is_empty()
+                        && (r.include_deferred || !is_deferred(s, now))
+                        && (s.lane.as_deref() != Some(model::ICEBOX)
+                            || f.lane.as_deref() == Some(model::ICEBOX))
+                        && under.as_ref().is_none_or(|u| u.contains(&s.id))
+                        && crate::blockers::currently_done(b, s, at)
+                }
+            }
+        })
+        .count())
+}
+
 /// `sd search`.
 #[derive(Debug, Clone, Default)]
 pub struct SearchReq {
@@ -1524,7 +1605,11 @@ pub fn blocked_condition_counts_scoped(b: &dyn Backend, now: &str) -> Result<(us
 
 /// Read the seeds that seeds of `statuses` in `snap` depend on and are not
 /// yet in it, so `open_blockers` judges them exactly as a whole snapshot.
-fn with_blocker_targets(b: &dyn Backend, snap: &mut Snapshot, statuses: &[&str]) -> Result<()> {
+pub(crate) fn with_blocker_targets(
+    b: &dyn Backend,
+    snap: &mut Snapshot,
+    statuses: &[&str],
+) -> Result<()> {
     let targets: Vec<String> = snap
         .seeds
         .values()

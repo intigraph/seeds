@@ -3098,10 +3098,18 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                 ));
             }
             let layout = layout_of(cli, a.long, a.pretty, a.tree)?;
-            let text = match csv_of(cli, &p.issues, &a.fields)? {
+            let mut text = match csv_of(cli, &p.issues, &a.fields)? {
                 Some(csv) => csv,
                 None => output::page_text_layout(&p, "matching", layout),
             };
+            if !json && cli.format.as_deref() != Some("csv") && req.filter.issue_type.is_none() {
+                // The footer is advisory: a failed count warns and never fails the listing.
+                match engine::hidden_kind_count(b, &engine::HiddenKindReq::List(req.clone()), at) {
+                    Ok(n) if n > 0 => text.push_str(&format!("\n{n} asks/ops hidden (-t ask to show)")),
+                    Ok(_) => {}
+                    Err(e) => warnings.push(format!("hidden asks/ops count unavailable: {e}")),
+                }
+            }
             let outcome = ok(json, output::list_json(&p), text, warnings);
             span.finish();
             Ok(outcome)
@@ -3137,12 +3145,16 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                     p.total
                 ));
             }
-            Ok(ok(
-                json,
-                output::seeds_json(&p.issues),
-                output::page_text(&p, "ready"),
-                warnings,
-            ))
+            let mut text = output::page_text(&p, "ready");
+            if !json && req.filter.issue_type.is_none() {
+                // The footer is advisory: a failed count warns and never fails the listing.
+                match engine::hidden_kind_count(b, &engine::HiddenKindReq::Ready(req.clone(), ctx.now.clone()), at) {
+                    Ok(n) if n > 0 => text.push_str(&format!("\n{n} asks/ops hidden (-t ask to show)")),
+                    Ok(_) => {}
+                    Err(e) => warnings.push(format!("hidden asks/ops count unavailable: {e}")),
+                }
+            }
+            Ok(ok(json, output::seeds_json(&p.issues), text, warnings))
         }
         Command::Search(a) => {
             let req = engine::SearchReq {

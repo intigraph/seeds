@@ -476,6 +476,11 @@ pub trait Backend {
         Ok((snap.seeds.len(), snap.comments.len(), snap.tx))
     }
 
+    /// Optional indexed count of rows hidden by the default kind filter.
+    fn hidden_kind_count(&self, _req: &crate::engine::HiddenKindReq) -> Result<Option<usize>> {
+        Ok(None)
+    }
+
     /// An indexed aggregate, when available. `None` retains the local model.
     fn aggregate_count(
         &self,

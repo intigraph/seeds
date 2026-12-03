@@ -101,7 +101,7 @@
       "source": "docs/book/src/reference.md",
       "subject": "http://aegis.gastown.local/ontology/doc/seeds/docs%2Fbook%2Fsrc%2Freference.md",
       "summary": "Read the sd global options, verbs, JSON and exit-code contracts before changing a caller-facing behavior.",
-      "source_sha256": "57750fa75d7cea27ec8daf8a553b31e179ea7b9457974da3fd95870d1e209088",
+      "source_sha256": "232ef1eb20f32d5d16631359cac1fa601d2a03f98d829e888e439c51ae8f56fe",
       "properties": {
         "startHereOrder": 2
       }

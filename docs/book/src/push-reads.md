@@ -192,15 +192,17 @@ measures monotonic elapsed time. No remote request exists on this serving path;
 query evaluation includes the embedded engine's result materialization, not a
 separate network or server-evaluation measurement.
 
-For a current local selection including `open`, the backend first reads only
-the type and status indexes in each project graph. If every work item has a
-plain status literal, it omits the correlated missing-status default branch.
+For a current local selection including `open`, the backend first evaluates
+the missing-plain-status predicate in each project graph, using the same
+SPARQL graph and literal semantics as selection. Only an empty result permits
+omitting that default branch. A direct type/status fact scan is not used as
+a substitute for this semantic absence check.
 The local transaction cut is checked before the probe and after selection. If
 it changes, the backend repeats selection once with the conservative default
 branch. Attached stores, whose files have independent transaction cuts, keep
 the conservative plan. This is not a cached assumption about externally written
 data. Missing or non-plain statuses retain the conservative default branch.
-Remote and historical reads keep their existing plans. The index probe is
+Remote and historical reads keep their existing plans. The predicate probe is
 included in selection time and call counts. Neither
 this plan nor a fast inner result changes the reader's outer freshness limit.
 

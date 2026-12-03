@@ -2,46 +2,96 @@
 use super::*;
 
 impl QuipuBackend {
-    /// Whether a WorkItem lacks a plain status literal, which reads as `open`.
-    /// No cache: a newly applied external write changes the next selection.
-    /// The caller validates the local transaction cut after selection; attached
-    /// stores cannot use this probe to establish absence across files.
+    /// Whether the selection's missing-plain-status arm has any subjects.
+    /// Use the evaluator itself: a raw fact scan is not an absence proof for
+    /// the graph and literal semantics of a SPARQL selection. No cache: external
+    /// writes change the next check. The caller validates the transaction cut.
     pub(super) fn has_default_status_candidates(&self, graph: &str) -> Result<bool> {
-        let _phase = self.phase(ReadPhase::SelectionQuery);
-        let Some(g) = self.store.lookup(graph)? else {
-            return Ok(false);
-        };
-        let Some(ty) = self.store.lookup(vocab::RDF_TYPE)? else {
-            return Ok(false);
-        };
-        let Some(class) = self.store.lookup(&term::work_item())? else {
-            return Ok(false);
-        };
-        let status = self.store.lookup(&term::status())?;
-        let mut attributes = vec![ty];
-        if let Some(status) = status {
-            attributes.push(status);
-        }
-        let mut items = BTreeSet::new();
-        let mut explicit = BTreeSet::new();
-        for fact in self
-            .store
-            .current_facts_for_attributes_in_graph(&attributes, g)?
-        {
-            if fact.attribute == ty && fact.value == Value::Ref(class) {
-                items.insert(fact.entity);
-            }
-            if Some(fact.attribute) == status && matches!(fact.value, Value::Str(_)) {
-                explicit.insert(fact.entity);
-            }
-        }
-        Ok(items.iter().any(|item| !explicit.contains(item)))
+        let pattern = format!(
+            "?s a <{}> FILTER NOT EXISTS {{ ?s <{}> ?status FILTER(isLiteral(?status) && sameTerm(?status, STR(?status))) }}",
+            term::work_item(), term::status(),
+        );
+        Ok(!self.subjects_matching(graph, &pattern)?.is_empty())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_status_shapes_preserve_selection() {
+        for values in [
+            vec![Value::Str("open".into())],
+            vec![Value::Typed {
+                lexical: "open".into(),
+                datatype: "http://www.w3.org/2001/XMLSchema#string".into(),
+            }],
+            vec![Value::Lang {
+                lexical: "open".into(),
+                lang: "en".into(),
+            }],
+            vec![Value::Int(2)],
+            vec![],
+            vec![Value::Str("open".into()), Value::Str("closed".into())],
+        ] {
+            let mut backend =
+                QuipuBackend::read_only(Store::open_in_memory().unwrap(), "urn:board");
+            let g = backend.store_mut().graph_create("urn:board").unwrap();
+            let e = backend.store_mut().intern("urn:item:sample").unwrap();
+            let ty = backend.store_mut().intern(vocab::RDF_TYPE).unwrap();
+            let class = backend.store_mut().intern(&term::work_item()).unwrap();
+            let status = backend.store_mut().intern(&term::status()).unwrap();
+            let label = backend.store_mut().intern(&term::label()).unwrap();
+            let id = backend.store_mut().intern(&term::identifier()).unwrap();
+            let mut facts = vec![
+                (id, Value::Str("sample".into())),
+                (ty, Value::Ref(class)),
+                (label, Value::Str("blocked:human".into())),
+            ];
+            facts.extend(values.iter().cloned().map(|v| (status, v)));
+            let datums: Vec<_> = facts
+                .into_iter()
+                .map(|(attribute, value)| Datum {
+                    entity: e,
+                    attribute,
+                    value,
+                    valid_from: "2026-01-01T00:00:00Z".into(),
+                    valid_to: None,
+                    op: Op::Assert,
+                })
+                .collect();
+            backend
+                .store_mut()
+                .transact_to_graph(&datums, "2026-01-01T00:00:00Z", None, None, g)
+                .unwrap();
+            let q = crate::backend::SeedQuery {
+                statuses: Some(["open".into()].into()),
+                labels: ["blocked:human".into()].into(),
+                ..Default::default()
+            };
+            let original = vocab::seed_query_pattern(&q).unwrap();
+            let narrowed = vocab::seed_query_pattern_var_with_status_defaults(
+                &q,
+                "?s",
+                backend.has_default_status_candidates("urn:board").unwrap(),
+            )
+            .unwrap();
+            assert!(
+                backend
+                    .snapshot_where(&q)
+                    .unwrap()
+                    .seeds
+                    .contains_key("sample"),
+                "{values:?}"
+            );
+            assert_eq!(
+                backend.subjects_matching("urn:board", &original).unwrap(),
+                backend.subjects_matching("urn:board", &narrowed).unwrap(),
+                "{values:?}"
+            );
+        }
+    }
 
     #[test]
     fn default_probe_preserves_selection_with_external_statuses() {
@@ -55,6 +105,10 @@ mod tests {
             Some(Value::Str("open".into())),
             Some(Value::Str("external".into())),
             None,
+            Some(Value::Typed {
+                lexical: "open".into(),
+                datatype: "http://www.w3.org/2001/XMLSchema#string".into(),
+            }),
             Some(Value::Int(2)),
             Some(Value::Lang {
                 lexical: "closed".into(),

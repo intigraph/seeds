@@ -83,6 +83,9 @@ pub struct FileConfig {
     /// Consolidated specification replacement limits.
     #[serde(default)]
     pub specs: SpecsSection,
+    /// `[comments]`: advisory split-and-link thresholds.
+    #[serde(default)]
+    pub comments: CommentsSection,
     /// `[msg]`: crew mail settings (message expiry).
     #[serde(default)]
     pub msg: MsgSection,
@@ -107,6 +110,14 @@ pub struct MsgSection {
 #[serde(deny_unknown_fields)]
 pub struct SpecsSection {
     pub byte_cap: Option<usize>,
+}
+
+/// `[comments]`: warn before adding to a seed already at either threshold.
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CommentsSection {
+    pub warn_count: Option<usize>,
+    pub warn_chars: Option<usize>,
 }
 
 /// `[due_dates]`: calendar days by priority P0 through P4.
@@ -225,6 +236,8 @@ pub struct Resolved {
     /// user `[quipu] read_park_ms`, default 5000, at most 10000; aegis-az3d.2).
     pub read_park_ms: u64,
     pub spec_byte_cap: usize,
+    pub comment_warn_count: usize,
+    pub comment_warn_chars: usize,
     /// `[lanes]` caps: the project file's, then the user file's, per key.
     pub lane_caps: crate::model::LaneCapSettings,
     pub due_priority_days: Option<[u32; 5]>,
@@ -804,6 +817,16 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolved> {
     if !(1..=65536).contains(&spec_byte_cap) {
         return Err(config_error("[specs] byte_cap must be 1..65536".into()));
     }
+    let comment_warn_count = project
+        .as_ref()
+        .and_then(|c| c.comments.warn_count)
+        .or_else(|| user.as_ref().and_then(|c| c.comments.warn_count))
+        .unwrap_or(20);
+    let comment_warn_chars = project
+        .as_ref()
+        .and_then(|c| c.comments.warn_chars)
+        .or_else(|| user.as_ref().and_then(|c| c.comments.warn_chars))
+        .unwrap_or(20_000);
     let mut lane_caps = user.as_ref().map(|c| c.lanes.clone()).unwrap_or_default();
     lane_caps.extend(
         project
@@ -845,6 +868,8 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolved> {
             .map(|p| expand(p, &user_base, home)),
         read_park_ms,
         spec_byte_cap,
+        comment_warn_count,
+        comment_warn_chars,
         lane_caps,
         due_priority_days,
         msg_ttl_secs,
@@ -1585,6 +1610,21 @@ mod tests {
         s.user_toml("[quipu]\nread_park_ms = 60000\n");
         let err = resolve(&s.inputs()).unwrap_err().to_string();
         assert!(err.contains("read_park_ms"), "{err}");
+    }
+
+    #[test]
+    fn comment_fence_defaults_and_each_project_key_overrides_user() {
+        let s = Sandbox::new("comment-fence");
+        let r = resolve(&s.inputs()).unwrap();
+        assert_eq!((r.comment_warn_count, r.comment_warn_chars), (20, 20_000));
+        s.user_toml("[comments]\nwarn_count = 30\nwarn_chars = 40000\n");
+        let r = resolve(&s.inputs()).unwrap();
+        assert_eq!((r.comment_warn_count, r.comment_warn_chars), (30, 40_000));
+        s.project_toml("[comments]\nwarn_count = 0\n");
+        let r = resolve(&s.inputs()).unwrap();
+        assert_eq!((r.comment_warn_count, r.comment_warn_chars), (0, 40_000));
+        s.project_toml("[comments]\nwarn_count = -1\n");
+        assert!(resolve(&s.inputs()).is_err());
     }
 
     #[test]

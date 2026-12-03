@@ -3,6 +3,7 @@
 [Introduction](introduction.md)
 
 - [Getting started](getting-started.md)
+  - [Keep seeds small](getting-started.md#keep-seeds-small)
 - [Moving from beads](from-beads.md)
 - [Agent orientation](agent-primer.md)
 - [Why facts, not snapshots](why-facts.md)

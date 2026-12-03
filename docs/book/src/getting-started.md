@@ -66,3 +66,28 @@ else, or to change the id prefix, see [Configuration](config.md).
 - **An older version prints.** Another copy is earlier on your `PATH`:
   `which -a sd`. If `sd --version` does not print `sd <version>`, it is
   a different `sd`.
+
+## Keep seeds small
+
+Keep the parent seed focused on current scope and a short summary of progress.
+Put run reports and long logs on a linked child or an evidence record, with one
+summary comment and a link on the parent. Split work with:
+
+```bash
+sd create --parent sd-a3f "Follow-up investigation"
+# Or link an existing sibling:
+sd dep add sd-b7c sd-a3f --type related
+```
+
+`sd comments add` warns on stderr when the seed already has at least 20 comments
+or 20,000 comment characters. It still writes the comment and preserves the exit
+code. The warning includes the split commands and observed counts.
+`--quiet-fence` suppresses it for automation that has already split the work.
+Configure the thresholds with `[comments] warn_count` and `warn_chars` in the
+[seeds config](config.md#comment-growth-guidance).
+
+`sd show` returns the last five comments by default, including in JSON, and
+reports how many earlier comments and characters it omitted. Use
+`sd show ID --all-comments` or `sd comments list ID` when you need all evidence.
+A five-comment window bounds the number of comments, not the size of an
+individual comment; keep each summary concise too.

@@ -125,6 +125,16 @@ remaining filters and claim checks retain their existing semantics.
 
 ### Current state and comment history
 
+On a routed project (`SEEDS_GRAPH_SET_PROFILE`), `sd history ID` exits 2 with
+`history_unsupported_routed`. Pre-cutover versions remain in the legacy store.
+The refusal includes a shell command with the item ID filled in, also available
+as `error.details.legacy_command` in JSON. Set `SEEDS_LEGACY_QUIPU_URL` and
+`SEEDS_LEGACY_GRAPH` to the operator-configured legacy server and graph, then run
+that command. It uses the existing read-only `sd --quipu URL --graph IRI history ID`
+path with routing disabled for that invocation. Both variables are required;
+the command never selects a default destination when either is empty. Legacy
+history does not include versions written after the routing cutover.
+
 `sd show ID` displays the description and notes as current state, followed by
 five recent comments. JSON retains the complete comment history by default,
 including every existing seed, dependency and comment field. Each show row adds

@@ -181,6 +181,68 @@ def run_fixture(mode, size):
             "SEEDS_STORE",
         ]:
             env.pop(k, None)
+        if mode == "routed-legacy":
+            # A separate routed endpoint must receive no requests: the refusal
+            # precedes connection, and its command selects only the legacy one.
+            routed_requests = []
+
+            class RoutedHandler(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_GET(self):
+                    routed_requests.append(self.path)
+                    self.send_error(500)
+
+                do_POST = do_GET
+
+            routed = ThreadingHTTPServer(("127.0.0.1", 0), RoutedHandler)
+            threading.Thread(target=routed.serve_forever, daemon=True).start()
+            binary = pathlib.Path(os.environ.get("HISTORY_SD", "target/debug/sd")).resolve()
+            env.update(
+                PATH=str(binary.parent) + os.pathsep + os.environ["PATH"],
+                SEEDS_QUIPU_URL=f"http://127.0.0.1:{routed.server_port}",
+                SEEDS_GRAPH="urn:fixture:routed",
+                SEEDS_GRAPH_SET_PROFILE=str(pathlib.Path(td) / "unread-profile.json"),
+                SEEDS_LEGACY_QUIPU_URL=f"http://127.0.0.1:{server.server_port}",
+                SEEDS_LEGACY_GRAPH=G,
+            )
+            refusal = subprocess.run(
+                [str(binary), "history", "aegis-probe", "--json"],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            assert refusal.returncode == 2, refusal
+            error = json.loads(refusal.stdout)["error"]
+            assert error["details"]["code"] == "history_unsupported_routed", error
+            command = error["details"]["legacy_command"]
+            assert command in error["message"], error
+            assert command.endswith("history -- aegis-probe"), command
+            assert not queries and not routed_requests
+            # Execute the exact advertised command, including shell expansion.
+            plain = subprocess.run(
+                command, shell=True, env=env, capture_output=True, text=True, timeout=30,
+            )
+            assert plain.returncode == 0, (plain.stdout, plain.stderr)
+            assert all(f"version {i}" in plain.stdout for i in [1, 2, 3]), plain.stdout
+            # Also inspect the same history in its structured form.
+            proc = subprocess.run(
+                command.replace(" history -- ", " --json history -- "),
+                shell=True, env=env, capture_output=True, text=True, timeout=30,
+            )
+            assert proc.returncode == 0, (proc.stdout, proc.stderr)
+            versions = json.loads(proc.stdout)["versions"]
+            assert [v["title"] for v in versions] == ["version 1", "version 2", "version 3"], versions
+            # Missing coordinates fail before any network call or fallback.
+            before = len(queries)
+            for missing in ["SEEDS_LEGACY_QUIPU_URL", "SEEDS_LEGACY_GRAPH"]:
+                unset = {k: v for k, v in env.items() if k != missing}
+                failed = subprocess.run(command, shell=True, env=unset, capture_output=True, timeout=30)
+                assert failed.returncode != 0
+                assert len(queries) == before
+            assert not routed_requests
+            routed.shutdown()
+            server.shutdown()
+            return None
         command = ["show", "aegis-probe", "--at", "31", "--json"] if mode == "future" else ["history", "aegis-probe", "--json"]
         proc = subprocess.run(
             [
@@ -215,6 +277,8 @@ def run_fixture(mode, size):
         "stderr": proc.stderr,
     }
 
+
+run_fixture("routed-legacy", 1)
 
 results = [
     run_fixture(mode, size)

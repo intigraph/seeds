@@ -1384,7 +1384,10 @@ fn routed_history_refuses_before_connection_in_text_and_json() {
             .unwrap();
         assert_eq!(code(&out), 2);
         assert!(String::from_utf8_lossy(&out.stderr)
-            .contains("history is not available on routed projects yet (aegis-n0wc.5.9)"));
+            .contains("history is not available on routed projects yet"));
+        assert!(String::from_utf8_lossy(&out.stderr)
+            .contains("env -u SEEDS_GRAPH_SET_PROFILE sd --quipu"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("history -- one"));
         if args.contains(&"--json") {
             let value: Value = serde_json::from_slice(&out.stdout).unwrap();
             assert_eq!(
@@ -1392,6 +1395,10 @@ fn routed_history_refuses_before_connection_in_text_and_json() {
                 "history_unsupported_routed"
             );
             assert!(value.get("versions").is_none());
+            assert!(value["error"]["details"]["legacy_command"]
+                .as_str()
+                .unwrap()
+                .ends_with("history -- one"));
         } else {
             assert!(out.stdout.is_empty());
         }

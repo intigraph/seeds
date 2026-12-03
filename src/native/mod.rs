@@ -1278,13 +1278,23 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
     }
     // Route selection is configuration, not a conclusion drawn from an HTTP
     // error. Refuse before connecting, retained-fact access or local fallback.
-    if matches!(cli.command, Command::History { .. })
-        && std::env::var_os("SEEDS_GRAPH_SET_PROFILE").is_some()
-    {
-        return Err(SdError::usage(
-            "history is not available on routed projects yet (aegis-n0wc.5.9)",
-        )
-        .with_details(serde_json::json!({"code": "history_unsupported_routed"})));
+    if let Command::History { id, .. } = &cli.command {
+        if std::env::var_os("SEEDS_GRAPH_SET_PROFILE").is_some() {
+            // An explicit legacy read, never a fallback after a routed failure.
+            // Require both coordinates so an unset variable cannot select a
+            // default store or the routed project's graph by accident.
+            let command = format!(
+                "env -u SEEDS_GRAPH_SET_PROFILE sd --quipu \"${{SEEDS_LEGACY_QUIPU_URL:?set the legacy Quipu URL}}\" --graph \"${{SEEDS_LEGACY_GRAPH:?set the legacy graph IRI}}\" history -- {}",
+                attest::sh_quote(id),
+            );
+            return Err(SdError::usage(format!(
+                "history is not available on routed projects yet; read pre-cutover history from the legacy store with: {command}"
+            ))
+            .with_details(serde_json::json!({
+                "code": "history_unsupported_routed",
+                "legacy_command": command,
+            })));
+        }
     }
     transfer::validate_selection(&cli.command)?;
     retained_history_cli::validate(cli, cfg)?;

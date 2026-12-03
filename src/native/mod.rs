@@ -3159,6 +3159,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
         Command::Search(a) => {
             let req = engine::SearchReq {
                 query: a.query.clone(),
+                any: a.any,
                 full: a.full,
                 filter: Filter {
                     status: a.status.clone(),

@@ -1043,6 +1043,29 @@ fn search_shadowing_and_identifier_counts_match_effective_snapshot() {
     };
     compare(&mut remote, "needle", false, true, 2, 0);
     compare(&mut remote, "old needle description", false, true, 1, 0);
+    if std::env::var_os("SEEDS_TEST_QUIPU_INDEX_PREPARER").is_some() {
+        for (query, any) in [
+            ("description old needle", false),
+            ("description missing", true),
+            ("\"old needle\" description", false),
+            ("\"description needle\"", false),
+        ] {
+            let req = engine::SearchReq {
+                query: query.into(),
+                any,
+                all: true,
+                ..Default::default()
+            };
+            let actual = engine::search(&remote, &req, None).unwrap();
+            let expected = engine::search(&Whole(&mut remote), &req, None).unwrap();
+            assert_eq!(
+                output::search_json(&actual),
+                output::search_json(&expected),
+                "query={query}, any={any}"
+            );
+        }
+    }
+
     update(&remote, format!("INSERT DATA {{ GRAPH <{eph}> {{ <{}> a <{a}> ; <{id}> \"shadow\" ; <{name}> \"replacement unrelated\" ; <{desc}> \"replacement unrelated\" ; <{status}> \"open\" . }} }}",item("shadow")));
     compare(&mut remote, "needle", false, true, 1, 0);
     compare(&mut remote, "old needle description", false, true, 0, 0);

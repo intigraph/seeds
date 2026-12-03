@@ -831,8 +831,11 @@ pub struct ListArgs {
 /// `sd search`.
 #[derive(Debug, Args)]
 pub struct SearchArgs {
-    /// Text to find (case-insensitive)
+    /// Terms in any order; double quotes preserve literal phrases
     pub query: String,
+    /// Match any term instead of all terms
+    #[arg(long)]
+    pub any: bool,
     /// Search ids and comments too (single-flight admin read)
     #[arg(long)]
     pub full: bool,

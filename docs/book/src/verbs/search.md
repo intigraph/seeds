@@ -8,8 +8,13 @@ sd search "chokes on" -t bug --all --json
 sd search "comment phrase" --full --all
 ```
 
+- Unquoted terms must **all match**, in any order across the searched fields.
+  Matching is case-insensitive and accepts substrings (including word prefixes).
+  Use `--any` to match one or more terms instead. Double quotes within the query
+  preserve an exact phrase: `sd search '"dinosaur names" ephemeral'`.
+  Empty queries and unmatched double quotes are usage errors.
 - By default, matches **titles and descriptions**, case-insensitively. Every result names
-  this scope; an empty result says **0 title+description matches**. Identifiers and comments
+  this scope; an empty result says **0 title+description matches** and lists the terms tried. Identifiers and comments
   remain outside this default scope.
 - `--full` also searches **ids and comments** (notes are not
   searched). This administrative operation can read much more data. One full
@@ -45,5 +50,5 @@ unless `--deferred`).
 > them by default.
 
 Remote default and `--full` searches require a complete compatible substring index
-and at least three lowercased Unicode characters (no NUL). Missing readiness
+and at least three lowercased Unicode characters per term or phrase (no NUL). Missing readiness
 refuses before text selection; it never silently changes the requested scope.

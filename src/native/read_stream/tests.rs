@@ -164,6 +164,8 @@ impl Fixture {
             now: context().now,
             max_ms: 5000,
             park_ms: None,
+            debug_phases: false,
+            diagnostic: None,
         }
     }
 }
@@ -389,6 +391,8 @@ fn projection_query_preserves_rows_and_refuses_uncovered_scope() {
         now: context().now,
         max_ms: 5000,
         park_ms: None,
+        debug_phases: false,
+        diagnostic: None,
     };
     let result = render(&mut f.board, &f.config, &f.cfg, request, 11).unwrap();
     let value: Value = serde_json::from_str(&result.result.stdout).unwrap();
@@ -1409,4 +1413,96 @@ fn list_backend_phase_receipt_preserves_outer_freshness_refusal() {
     assert!(line.contains("phase_accounting_valid=true"), "{line}");
     assert!(!line.contains(GRAPH));
     assert!(!line.contains(&f.id));
+}
+
+#[test]
+fn debug_phases_preserves_outputs_and_reports_refusals_over_private_ipc() {
+    for (args, expired) in [
+        (vec!["sd", "--json", "list"], false),
+        (vec!["sd", "--json", "ready"], false),
+        (vec!["sd", "--json", "blocked"], false),
+        (vec!["sd", "--json", "list"], true),
+    ] {
+        let mut f = Fixture::new();
+        f.prove(1, 0);
+        let cfg = f.cfg.clone();
+        let path = f.config_path.clone();
+        let expected = if expired {
+            None
+        } else {
+            let request = f.request(&args);
+            Some(
+                render(&mut f.board, &f.config, &f.cfg, request, 1)
+                    .unwrap()
+                    .result
+                    .stdout,
+            )
+        };
+        let listener = UnixListener::bind(&f.config.socket).unwrap();
+        fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            timeout(&stream).unwrap();
+            let mut request: Request = receive(&mut stream, MAX_REQUEST).unwrap();
+            assert!(request.debug_phases);
+            assert!(request.diagnostic.is_none());
+            request.diagnostic = Some(debug_phases::Pending::new());
+            send(&mut stream, &(), MAX_REPLY).unwrap();
+            let mut clock = Clock::new();
+            if expired {
+                clock.origin = Instant::now() - Duration::from_millis(5001);
+                clock.last = (Duration::from_millis(5001), SystemTime::now());
+            }
+            let accepted = clock.sample().0;
+            answer(
+                &mut stream,
+                request,
+                &mut f.board,
+                &f.config,
+                &f.cfg,
+                &mut clock,
+                accepted,
+                0,
+                &mut refusals::Refusals::default(),
+            );
+        });
+        let cli = Cli::try_parse_from(args).unwrap();
+        let result = read_diagnostic(&cli, &cfg, &context(), &path, true);
+        if let Some(expected) = expected {
+            assert_eq!(result.unwrap().stdout, expected);
+        } else {
+            assert!(result.unwrap_err().message.contains("push read UNKNOWN"));
+        }
+        server.join().unwrap();
+        let line = debug_phases::last_line().unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["failed"], expired);
+        assert!(value["reach_reader_ms"].is_number());
+        assert!(value["reply_transport_ms"].is_number());
+        assert!(value["proof_check_ms"].as_f64().unwrap() > 0.0);
+        if !expired && cli.command.name() == "list" {
+            assert!(value["selection_ms"].as_f64().unwrap() > 0.0);
+            assert!(value["hydration_ms"].as_f64().unwrap() > 0.0);
+            assert!(value["snapshot_build_ms"].as_f64().unwrap() > 0.0);
+        }
+        assert!(!line.contains("before"));
+        assert!(!line.contains(GRAPH));
+    }
+}
+
+#[test]
+fn debug_phases_off_omits_wire_fields_and_does_not_emit_json() {
+    // Test harness threads may have hosted another diagnostic test first.
+    let _ = debug_phases::last_line();
+    let f = Fixture::new();
+    let request = f.request(&["sd", "list"]);
+    let value = serde_json::to_value(&request).unwrap();
+    assert!(value.get("debug_phases").is_none());
+    assert!(value.get("diagnostic").is_none());
+    let decoded: Request = serde_json::from_value(value).unwrap();
+    assert!(!decoded.debug_phases);
+    assert!(decoded.diagnostic.is_none());
+    let cli = Cli::try_parse_from(["sd", "list"]).unwrap();
+    assert!(read_diagnostic(&cli, &f.cfg, &context(), &f.config_path, false).is_err());
+    assert!(debug_phases::last_line().is_none());
 }

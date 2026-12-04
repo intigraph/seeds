@@ -254,3 +254,43 @@ These observations do not change the IPC envelope, retry a refusal, or relax
 the maximum 5000 ms freshness bound. They are sampled diagnostics, not a count
 of every request or a correlated source-transaction trace. A natural observation
 on an installed build is required before attributing a production delay.
+
+### Opt-in JSON phase timer
+
+To investigate a slow live push read, run the client with
+`SEEDS_DEBUG_PHASES=1 sd --json list` (also works for `ready`, `show`, `blocked`,
+and `read-stream-query`). The reader and client must both support this option;
+restart the resident reader after upgrading. Older readers refuse the diagnostic
+request. There is no polling fallback. No setting on the reader is required.
+Unset the variable, or use any value other than `1`, to disable the timer.
+
+Each opted-in invocation writes exactly one additional JSON line to **client
+stderr**, even on refusal. Ordinary stdout, exit status, freshness checks and
+existing coarse diagnostics retain their contracts. Filter stderr by
+`type == "sd_push_read_phases"`; `version` is `1`, `failed` is a boolean,
+and the following fields are fractional milliseconds measured by monotonic clocks:
+
+| Field | Interval |
+| --- | --- |
+| `reach_reader_ms` | Entry to the push-read function through receipt of the reader's acceptance marker: config loading, argument encoding, connect, socket backlog and request decoding. |
+| `queue_wait_ms` | Accepted request to rendering, excluding the measured apply batches below. Includes parked proof wait, scheduling and other requests ahead of it. |
+| `catch_up_apply_ms` | Stream drain/apply batches while this request is parked; includes shared-applier verification. Replay before acceptance is included in `reach_reader_ms`. |
+| `snapshot_build_ms` | Building snapshots from decoded facts at the embedded backend's instrumented seams. |
+| `selection_ms` | Embedded selection query evaluation and selection decoding. |
+| `hydration_ms` | Reading/decoding selected facts, or whole-graph query/decoding on historical paths. |
+| `render_ms` | Reader render interval minus measured backend and initial proof phases: CLI parsing, engine work, formatting and remaining uninstrumented work. |
+| `proof_check_ms` | Initial reader progress/proof check, final reader budget check and client binding/freshness validation. |
+| `reply_transport_ms` | Reader's ready-to-send marker to the decoded reply: encoding, writes, transport, client decoding and scheduling. |
+| `total_ms` | Whole push-read function, including errors and local notices. |
+
+Unavailable phases are `null` (for example, a failed connection); measured seams
+that did no work are zero. Raw `read-stream-query` evaluation currently falls
+under `render_ms`, since it bypasses the embedded board selection/hydration
+seams. The phases describe elapsed time including descheduling, not CPU usage.
+Small marker/diagnostic overhead and bookkeeping mean their sum need not equal
+`total_ms`. Timers never alter proof budgets or grant authority.
+
+The disabled path creates no diagnostic timers, captures, JSON allocations,
+markers or extra wire fields. Existing backend observations and coarse logs
+continue as before. Diagnostic lines contain only fixed field names, numbers and
+booleans; no query text, item values, source bindings or credentials are logged.

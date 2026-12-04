@@ -27,6 +27,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+pub(super) mod debug_phases;
 mod query_scope;
 mod refusals;
 mod spans;
@@ -293,6 +294,10 @@ struct Request {
     /// older reader never sees the field (aegis-az3d.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     park_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    debug_phases: bool,
+    #[serde(skip)]
+    diagnostic: Option<debug_phases::Pending>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -350,6 +355,23 @@ fn timeout(stream: &UnixStream) -> Result<()> {
 }
 
 pub fn read(cli: &Cli, cfg: &Resolved, ctx: &Ctx, path: &Path) -> Result<Outcome> {
+    read_diagnostic(
+        cli,
+        cfg,
+        ctx,
+        path,
+        std::env::var_os("SEEDS_DEBUG_PHASES").as_deref() == Some(std::ffi::OsStr::new("1")),
+    )
+}
+
+fn read_diagnostic(
+    cli: &Cli,
+    cfg: &Resolved,
+    ctx: &Ctx,
+    path: &Path,
+    enabled: bool,
+) -> Result<Outcome> {
+    let mut diagnostic = debug_phases::Client::new(enabled);
     let c = Config::load(path, cfg)?;
     let args = match &cli.command {
         Command::List(a) => serde_json::to_value(a),
@@ -392,16 +414,30 @@ pub fn read(cli: &Cli, cfg: &Resolved, ctx: &Ctx, path: &Path) -> Result<Outcome
             actor: ctx.actor.clone(),
             now: ctx.now.clone(),
             max_ms: c.max_freshness_ms,
+            debug_phases: enabled,
+            diagnostic: None,
             park_ms: (cfg.read_park_ms != super::config::DEFAULT_READ_PARK_MS)
                 .then_some(cfg.read_park_ms),
         },
         MAX_REQUEST,
     )?;
-    let reply: std::result::Result<Reply, String> = receive(&mut stream, MAX_REPLY)?;
+    let reply: std::result::Result<Reply, String> = if enabled {
+        let _: () = receive(&mut stream, MAX_REPLY)?;
+        diagnostic.reached();
+        let _: () = receive(&mut stream, MAX_REPLY)?;
+        let transport = Instant::now();
+        let packet: debug_phases::Packet = receive(&mut stream, MAX_REPLY)?;
+        diagnostic.reply(packet.phases, transport.elapsed());
+        packet.result
+    } else {
+        receive(&mut stream, MAX_REPLY)?
+    };
     span.replied();
-    let mut reply = reply.map_err(|reason| relayed_refusal(&reason))?;
-    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if reply.version != 1
+    let proof_started = enabled.then(Instant::now);
+    let result = (|| {
+        let mut reply = reply.map_err(|reason| relayed_refusal(&reason))?;
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if reply.version != 1
         || reply.primary_url != c.primary_url
         || reply.graph != c.graph
         || reply.principal != c.principal
@@ -411,27 +447,35 @@ pub fn read(cli: &Cli, cfg: &Resolved, ctx: &Ctx, path: &Path) -> Result<Outcome
         || reply.policy_digest != c.policy_digest
         // Two processes' millisecond truncations may each lose up to 1 ms.
         || reply.held_ms > elapsed.saturating_add(2)
-    {
-        return Err(unknown("IPC binding or end-to-end freshness mismatch"));
-    }
-    let end_to_end = end_to_end_ms(reply.bound_ms, reply.held_ms, elapsed);
-    if end_to_end > c.max_freshness_ms {
-        return Err(unknown(&format!(
-            "end-to-end freshness {end_to_end} ms exceeds {} ms (reader bound {} ms, \
+        {
+            return Err(unknown("IPC binding or end-to-end freshness mismatch"));
+        }
+        let end_to_end = end_to_end_ms(reply.bound_ms, reply.held_ms, elapsed);
+        if end_to_end > c.max_freshness_ms {
+            return Err(unknown(&format!(
+                "end-to-end freshness {end_to_end} ms exceeds {} ms (reader bound {} ms, \
              waited {} ms, source tx {}, local tx {})",
-            c.max_freshness_ms, reply.bound_ms, reply.held_ms, reply.source_tx, reply.local_tx
-        )));
+                c.max_freshness_ms, reply.bound_ms, reply.held_ms, reply.source_tx, reply.local_tx
+            )));
+        }
+        let notice = format!(
+            "sd: push read source tx {}, local tx {}, freshness bound <= {} ms",
+            reply.source_tx, reply.local_tx, end_to_end
+        );
+        if !reply.result.stderr.is_empty() {
+            reply.result.stderr.push('\n');
+        }
+        reply.result.stderr.push_str(&notice);
+        Ok(reply.result)
+    })();
+    if let Some(started) = proof_started {
+        diagnostic.proof(started.elapsed());
     }
-    let notice = format!(
-        "sd: push read source tx {}, local tx {}, freshness bound <= {} ms",
-        reply.source_tx, reply.local_tx, end_to_end
-    );
-    if !reply.result.stderr.is_empty() {
-        reply.result.stderr.push('\n');
+    if result.is_ok() {
+        diagnostic.succeeded();
+        span.succeeded();
     }
-    reply.result.stderr.push_str(&notice);
-    span.succeeded();
-    Ok(reply.result)
+    result
 }
 
 /// The answer's staleness when the client has it: the reader's bound at its
@@ -901,6 +945,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
     let mut clock = Clock::new();
     let mut live = Liveness::new();
     let mut parked: ParkQueue<(UnixStream, Request)> = ParkQueue::default();
+    let mut diagnostic_parked = 0usize;
     let mut parked_total: u64 = 0;
     let mut stats_at: u64 = 0;
     let mut refusals = refusals::Refusals::default();
@@ -920,6 +965,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                 Err(_) => live.reconnect_failed(now, jitter_permille()),
             }
         }
+        let apply_started = (diagnostic_parked > 0).then(Instant::now);
         let mut dropped = false;
         let mut applied = false;
         if let Some(stream) = incoming.as_ref() {
@@ -939,6 +985,14 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                         break;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+        }
+        if let Some(started) = apply_started {
+            let elapsed = started.elapsed();
+            for ((_, request), _, _) in &mut parked.reads {
+                if let Some(pending) = request.diagnostic.as_mut() {
+                    pending.apply += elapsed;
                 }
             }
         }
@@ -981,6 +1035,9 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                 else {
                     break;
                 };
+                if request.diagnostic.is_some() {
+                    diagnostic_parked -= 1;
+                }
                 released += 1;
                 let waited = now.saturating_sub(since);
                 answer(
@@ -1040,7 +1097,13 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                             MAX_REPLY,
                         );
                     }
-                    Ok(request) => {
+                    Ok(mut request) => {
+                        if request.debug_phases {
+                            request.diagnostic = Some(debug_phases::Pending::new());
+                            if send(&mut stream, &(), MAX_REPLY).is_err() {
+                                continue;
+                            }
+                        }
                         // A read without headroom waits for a fresh proof: one
                         // already in flight, or one on-demand challenge
                         // (rate-limited inside Liveness).
@@ -1069,6 +1132,9 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                             }
                         }
                         if wait {
+                            if request.diagnostic.is_some() {
+                                diagnostic_parked += 1;
+                            }
                             parked_total += 1;
                             let park = park_ms(&request, cfg);
                             parked.park((stream, request), accepted, accepted.saturating_add(park));
@@ -1230,7 +1296,7 @@ fn park_ms(request: &Request, cfg: &Resolved) -> u64 {
 #[allow(clippy::too_many_arguments)]
 fn answer(
     stream: &mut UnixStream,
-    request: Request,
+    mut request: Request,
     board: &mut StreamBoard,
     c: &Config,
     cfg: &Resolved,
@@ -1243,10 +1309,24 @@ fn answer(
     if changed {
         board.clock_discontinuity();
     }
+    let pending = request.diagnostic.take();
+    let debug_capture = pending.as_ref().map(|_| debug_phases::Capture::new());
+    let queue = pending
+        .as_ref()
+        .map(|p| p.started.elapsed().saturating_sub(p.apply));
+    let render_started = pending.as_ref().map(|_| Instant::now());
     let category = spans::category(&request.command);
     let budget = request.max_ms;
     let list_capture = (request.command == "list").then(super::list_spans::ReaderCapture::new);
+    if pending.is_some() {
+        board.debug_phases(true);
+    }
     let result = render(board, c, cfg, request, now);
+    if pending.is_some() {
+        board.debug_phases(false);
+    }
+    let render_elapsed = render_started.map(|start| start.elapsed());
+    let proof_started = pending.as_ref().map(|_| Instant::now());
     let rendered = result.is_ok();
     let (after, changed) = clock.sample();
     if changed {
@@ -1299,7 +1379,19 @@ fn answer(
     let result = result.map_err(|reason| refusals.report(after, &reason));
     let failed = result.is_err();
     let sending = Instant::now();
-    let sent = send(stream, &result, MAX_REPLY);
+    let sent = if let Some(pending) = pending {
+        let phases = debug_capture.unwrap().finish(
+            queue.unwrap(),
+            pending.apply,
+            render_elapsed.unwrap(),
+            proof_started.unwrap().elapsed(),
+        );
+        // Marker separates reader work from encoding and reply transport.
+        send(stream, &(), MAX_REPLY)
+            .and_then(|()| send(stream, &debug_phases::Packet { result, phases }, MAX_REPLY))
+    } else {
+        send(stream, &result, MAX_REPLY)
+    };
     refusals.spans.report(
         after,
         category,

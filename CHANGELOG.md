@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.35.1] - 2026-12-04
+
+### Added
+
+- *(reads)* Add opt-in JSON push-read phase timer (#412) ([a400787](https://github.com/scbrown/seeds/commit/a400787e49ca855668abd23d10d10d4d720d5d6a))
+
 ## [0.35.0] - 2026-12-03
 
 ### Added

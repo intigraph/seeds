@@ -2,6 +2,62 @@
 use super::*;
 
 impl QuipuBackend {
+    /// Status-only current selections need no SPARQL join. Read the type and
+    /// status indexes together, including missing/non-plain status defaults.
+    /// Return a superset when external writers supplied multiple statuses;
+    /// the engine still applies its exact filter after hydration.
+    pub(super) fn status_subjects(
+        &self,
+        graph: &str,
+        q: &crate::backend::SeedQuery,
+    ) -> Result<BTreeSet<String>> {
+        let _phase = self.phase(ReadPhase::SelectionQuery);
+        let Some(g) = self.store.lookup(graph)? else {
+            return Ok(BTreeSet::new());
+        };
+        let Some(ty) = self.store.lookup(vocab::RDF_TYPE)? else {
+            return Ok(BTreeSet::new());
+        };
+        let Some(class) = self.store.lookup(&term::work_item())? else {
+            return Ok(BTreeSet::new());
+        };
+        let status = self.store.lookup(&term::status())?;
+        let mut attributes = vec![ty];
+        attributes.extend(status);
+        let mut items = BTreeSet::new();
+        let mut explicit = BTreeSet::new();
+        let mut matches = BTreeSet::new();
+        let accepts = |value: &str| {
+            q.statuses.as_ref().is_none_or(|wanted| {
+                wanted.contains(value)
+                    || (q.other_statuses && !crate::model::STATUSES.contains(&value))
+            })
+        };
+        for fact in self
+            .store
+            .current_facts_for_attributes_in_graph(&attributes, g)?
+        {
+            if fact.attribute == ty && fact.value == Value::Ref(class) {
+                items.insert(fact.entity);
+            }
+            if Some(fact.attribute) == status {
+                if let Value::Str(value) = &fact.value {
+                    explicit.insert(fact.entity);
+                    if accepts(value) {
+                        matches.insert(fact.entity);
+                    }
+                }
+            }
+        }
+        let mut subjects = BTreeSet::new();
+        for entity in items {
+            if matches.contains(&entity) || (!explicit.contains(&entity) && accepts("open")) {
+                subjects.insert(self.store.resolve(entity)?);
+            }
+        }
+        Ok(subjects)
+    }
+
     /// Whether a WorkItem lacks a plain status literal, which reads as `open`.
     /// No cache: a newly applied external write changes the next selection.
     /// The caller validates the local transaction cut after selection; attached
@@ -96,6 +152,10 @@ mod tests {
                 let expected = backend
                     .subjects_matching("urn:board", &vocab::seed_query_pattern(&query).unwrap())
                     .unwrap();
+                assert_eq!(
+                    expected,
+                    backend.status_subjects("urn:board", &query).unwrap()
+                );
                 let pattern = vocab::seed_query_pattern_var_with_status_defaults(
                     &query,
                     "?s",

@@ -825,6 +825,13 @@ impl Backend for QuipuBackend {
     }
 
     fn snapshot_where(&self, q: &crate::backend::SeedQuery) -> Result<Snapshot> {
+        let mut other_filters = q.clone();
+        other_filters.statuses = None;
+        if self.store.attachments().is_empty() && other_filters.is_unconstrained() {
+            let mut subjects = self.status_subjects(&self.graph_iri, q)?;
+            subjects.extend(self.status_subjects(&vocab::ephemeral_graph(&self.graph_iri), q)?);
+            return self.snapshot_of(&subjects);
+        }
         // Labels turn the owner/status plan into repeated scoped joins. For
         // an otherwise simple owner/status selection, select that same status
         // superset and let the caller apply exact labels (the Backend contract).

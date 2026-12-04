@@ -219,6 +219,19 @@ Other filters and attached stores keep their existing plans; missing-status
 probes, transaction-cut retries and the outer proof limit remain unchanged.
 Synthetic timing is not an installed freshness acceptance result.
 
+Current local selections constrained only by status read the type and status
+attribute indexes together instead of evaluating a SPARQL join. Missing and
+non-plain statuses retain their default `open` behavior; external custom statuses
+and multiple values still pass through the engine's exact filter after hydration.
+Attached stores and selections with other filters retain their existing plans.
+This reduces rendering cost inside the existing proof budget without extending
+the validity of a challenge or changing freshness checks. The signed replica
+qualification can be run with `cargo test -p seeds-ai --lib
+large_signed_replica_read_latency -- --ignored --nocapture`; it reports list and
+ready timings and the challenge count on warm reads, checks direct-read JSON
+parity, and refuses an expired proof. It uses disposable synthetic data and the
+shared signed applier, without a live HTTP service.
+
 `backend_remainder_ms` exposes backend time outside those boundaries, including
 unobserved backend implementations; zero phase times alone do not mean no work.
 `selection_shape_mask` records only filter presence, with bits 0 through 9 for

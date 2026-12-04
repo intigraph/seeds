@@ -4,12 +4,16 @@
 # arming: ci; release contract invokes this script.
 """
 
+import contextlib
+import hashlib
+import io
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -145,11 +149,38 @@ class Knowledge(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "absent or ambiguous"):
                 self.render(lambda _: value)
 
-    def test_changed_source_refuses(self):
-        path = self.root / self.registry["records"][0]["source"]
-        path.write_text(path.read_text() + "\nchanged\n")
-        with self.assertRaisesRegex(ValueError, "witness changed"):
-            self.render()
+    def test_readme_edit_regenerates_witness_without_changing_review(self):
+        path = self.root / "README.md"
+        shutil.copyfile(ROOT / "README.md", path)
+        record = self.registry["records"][0]
+        record.update(source="README.md", subject=module.A + "doc/seeds/README.md",
+                      source_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        self.save()
+        path.write_text(path.read_text() + "\nDocumentation update.\n")
+        registry = (self.root / "docs/knowledge/repository-knowledge.json").read_bytes()
+        warning = io.StringIO()
+        with contextlib.redirect_stderr(warning):
+            text = self.render()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        records = [r for r in self.registry["records"] if r["source"] == "README.md"]
+        self.assertTrue(records)
+        for record in records:
+            self.assertIn(f'<{record["subject"]}> <{module.A}sourceHash> "{digest}" .', text)
+            self.assertIn(json.dumps(record["summary"]), text)
+        output = self.root / "source-witnesses.json"
+        subprocess.run([sys.executable, str(ROOT / "scripts/build-repository-knowledge.py"),
+                        "--source", str(self.root), "--output", str(output)], check=True)
+        self.assertEqual(json.loads(output.read_text())["README.md"], digest)
+        self.assertIn("summary may need review", warning.getvalue())
+        self.assertEqual(registry, (self.root / "docs/knowledge/repository-knowledge.json").read_bytes())
+
+    def test_unsafe_source_paths_refuse(self):
+        for path in ("../README.md", "/README.md"):
+            with self.subTest(path=path):
+                self.registry["records"][0]["source"] = path
+                self.save()
+                with self.assertRaisesRegex(ValueError, "unsafe source"):
+                    self.render()
 
     def test_guessed_identity_refuses(self):
         self.registry["records"][0]["subject"] = "https://example.org/guessed"

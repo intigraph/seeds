@@ -24,6 +24,8 @@ pub struct StreamBoard {
     applier: Applier,
     manifest: Manifest,
     bootstrapped: bool,
+    #[cfg(unix)]
+    debug_phases: bool,
 }
 
 impl StreamBoard {
@@ -94,6 +96,8 @@ impl StreamBoard {
             applier,
             manifest,
             bootstrapped: false,
+            #[cfg(unix)]
+            debug_phases: false,
         })
     }
 
@@ -259,6 +263,16 @@ impl StreamBoard {
         ))
     }
 
+    #[cfg(unix)]
+    pub(super) fn debug_phases(&mut self, enabled: bool) {
+        self.debug_phases = enabled;
+        self.backend.set_read_observer(Some(if enabled {
+            super::read_stream::debug_phases::observe
+        } else {
+            super::list_spans::observe_backend
+        }));
+    }
+
     /// Render an existing CLI read against this applier's committed local cut.
     /// The backend itself is read-only; no transport exposes a writer.
     #[cfg(unix)]
@@ -268,7 +282,11 @@ impl StreamBoard {
         max_ms: u64,
         render: impl FnOnce(&mut QuipuBackend, u64) -> Result<T>,
     ) -> Result<(T, AppliedProgress, u64)> {
-        let (progress, bound) = self.progress(now_ms, max_ms)?;
+        let (progress, bound) = if self.debug_phases {
+            super::read_stream::debug_phases::proof(|| self.progress(now_ms, max_ms))?
+        } else {
+            self.progress(now_ms, max_ms)?
+        };
         let value = render(&mut self.backend, progress.local_tx)?;
         Ok((value, progress, bound))
     }

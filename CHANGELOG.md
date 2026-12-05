@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.35.5] - 2026-12-05
+
+### Added
+
+- *(reader)* Attribute freshness bounds to client phases (#423) ([bfdc170](https://github.com/scbrown/seeds/commit/bfdc17068a175a762684a53237129e2bb6ddb045))
+
+### Fixed
+
+- *(remote)* Close legacy projection capability probes (#421) ([7a3cf2a](https://github.com/scbrown/seeds/commit/7a3cf2a3c2c7f93162e178879792dfc704f16802))
+
 ## [0.35.4] - 2026-12-05
 
 ### Fixed

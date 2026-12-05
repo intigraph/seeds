@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.35.6] - 2026-12-05
+
+### Perf
+
+- *(reads)* Use attribute indexes for local status selections (#411) ([66fba22](https://github.com/scbrown/seeds/commit/66fba2241fbc6a91dd4d391896c533e379174314))
+
 ## [0.35.5] - 2026-12-05
 
 ### Added

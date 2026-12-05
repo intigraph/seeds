@@ -394,50 +394,55 @@ fn read_diagnostic(
     if !meta.file_type().is_socket() || meta.uid() != uid() || meta.mode() & 0o077 != 0 {
         return Err(unknown("socket is not private to its admitted UID"));
     }
-    let started = Instant::now();
-    let mut span = spans::Client::new(cli.command.name(), started);
-    let mut stream = io(UnixStream::connect(&c.socket))?;
-    span.connected();
-    timeout(&stream)?;
-    io(stream.set_read_timeout(Some(reply_timeout(cfg.read_park_ms))))?;
-    send(
-        &mut stream,
-        &Request {
-            version: 1,
-            primary_url: c.primary_url.clone(),
-            graph: c.graph.clone(),
-            principal: c.principal.clone(),
-            command: cli.command.name().into(),
-            args,
-            json: cli.json,
-            format: cli.format.clone(),
-            actor: ctx.actor.clone(),
-            now: ctx.now.clone(),
-            max_ms: c.max_freshness_ms,
-            debug_phases: enabled,
-            diagnostic: None,
-            park_ms: (cfg.read_park_ms != super::config::DEFAULT_READ_PARK_MS)
-                .then_some(cfg.read_park_ms),
-        },
-        MAX_REQUEST,
-    )?;
-    let reply: std::result::Result<Reply, String> = if enabled {
-        let _: () = receive(&mut stream, MAX_REPLY)?;
-        diagnostic.reached();
-        let _: () = receive(&mut stream, MAX_REPLY)?;
-        let transport = Instant::now();
-        let packet: debug_phases::Packet = receive(&mut stream, MAX_REPLY)?;
-        diagnostic.reply(packet.phases, transport.elapsed());
-        packet.result
-    } else {
-        receive(&mut stream, MAX_REPLY)?
-    };
-    span.replied();
-    let proof_started = enabled.then(Instant::now);
-    let result = (|| {
-        let mut reply = reply.map_err(|reason| relayed_refusal(&reason))?;
-        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if reply.version != 1
+    // Only a valid, bound reply above the client freshness cap is retried.
+    // Reuse decoded arguments (including stdin queries), never poll the primary.
+    let mut warnings = Vec::new();
+    for attempt in 0..2 {
+        let started = Instant::now();
+        let mut span = spans::Client::new(cli.command.name(), started);
+        let mut stream = io(UnixStream::connect(&c.socket))?;
+        span.connected();
+        timeout(&stream)?;
+        io(stream.set_read_timeout(Some(reply_timeout(cfg.read_park_ms))))?;
+        send(
+            &mut stream,
+            &Request {
+                version: 1,
+                primary_url: c.primary_url.clone(),
+                graph: c.graph.clone(),
+                principal: c.principal.clone(),
+                command: cli.command.name().into(),
+                args: args.clone(),
+                json: cli.json,
+                format: cli.format.clone(),
+                actor: ctx.actor.clone(),
+                now: ctx.now.clone(),
+                max_ms: c.max_freshness_ms,
+                debug_phases: enabled,
+                diagnostic: None,
+                park_ms: (cfg.read_park_ms != super::config::DEFAULT_READ_PARK_MS)
+                    .then_some(cfg.read_park_ms),
+            },
+            MAX_REQUEST,
+        )?;
+        let reply: std::result::Result<Reply, String> = if enabled {
+            let _: () = receive(&mut stream, MAX_REPLY)?;
+            diagnostic.reached();
+            let _: () = receive(&mut stream, MAX_REPLY)?;
+            let transport = Instant::now();
+            let packet: debug_phases::Packet = receive(&mut stream, MAX_REPLY)?;
+            diagnostic.reply(packet.phases, transport.elapsed());
+            packet.result
+        } else {
+            receive(&mut stream, MAX_REPLY)?
+        };
+        span.replied();
+        let proof_started = enabled.then(Instant::now);
+        let mut over_cap = false;
+        let result = (|| {
+            let mut reply = reply.map_err(|reason| relayed_refusal(&reason))?;
+            let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if reply.version != 1
         || reply.primary_url != c.primary_url
         || reply.graph != c.graph
         || reply.principal != c.principal
@@ -447,35 +452,48 @@ fn read_diagnostic(
         || reply.policy_digest != c.policy_digest
         // Two processes' millisecond truncations may each lose up to 1 ms.
         || reply.held_ms > elapsed.saturating_add(2)
-        {
-            return Err(unknown("IPC binding or end-to-end freshness mismatch"));
+            {
+                return Err(unknown("IPC binding or end-to-end freshness mismatch"));
+            }
+            let end_to_end = end_to_end_ms(reply.bound_ms, reply.held_ms, elapsed);
+            if end_to_end > c.max_freshness_ms {
+                over_cap = true;
+                warnings.push(format!(
+                "sd: WARNING: end-to-end freshness {end_to_end} ms exceeds {} ms (reader bound {} ms, \
+             waited {} ms, source tx {}, local tx {}); {}",
+                c.max_freshness_ms, reply.bound_ms, reply.held_ms, reply.source_tx, reply.local_tx,
+                if attempt == 0 { "retrying once through the admitted reader" }
+                else { "bounded retry exhausted; returning measured read" }
+            ));
+            }
+            let notice = format!(
+                "sd: push read source tx {}, local tx {}, freshness bound <= {} ms",
+                reply.source_tx, reply.local_tx, end_to_end
+            );
+            if !reply.result.stderr.is_empty() {
+                reply.result.stderr.push('\n');
+            }
+            reply.result.stderr.push_str(&notice);
+            Ok(reply.result)
+        })();
+        if let Some(started) = proof_started {
+            diagnostic.proof(started.elapsed());
         }
-        let end_to_end = end_to_end_ms(reply.bound_ms, reply.held_ms, elapsed);
-        if end_to_end > c.max_freshness_ms {
-            return Err(unknown(&format!(
-                "end-to-end freshness {end_to_end} ms exceeds {} ms (reader bound {} ms, \
-             waited {} ms, source tx {}, local tx {})",
-                c.max_freshness_ms, reply.bound_ms, reply.held_ms, reply.source_tx, reply.local_tx
-            )));
+        if result.is_ok() {
+            span.succeeded();
         }
-        let notice = format!(
-            "sd: push read source tx {}, local tx {}, freshness bound <= {} ms",
-            reply.source_tx, reply.local_tx, end_to_end
-        );
-        if !reply.result.stderr.is_empty() {
-            reply.result.stderr.push('\n');
+        let mut result = result?;
+        if over_cap && attempt == 0 {
+            continue;
         }
-        reply.result.stderr.push_str(&notice);
-        Ok(reply.result)
-    })();
-    if let Some(started) = proof_started {
-        diagnostic.proof(started.elapsed());
-    }
-    if result.is_ok() {
         diagnostic.succeeded();
-        span.succeeded();
+        for warning in &warnings {
+            result.stderr.push('\n');
+            result.stderr.push_str(warning);
+        }
+        return Ok(result);
     }
-    result
+    unreachable!("the second admitted read returns or fails")
 }
 
 /// The answer's staleness when the client has it: the reader's bound at its

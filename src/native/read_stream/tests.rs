@@ -1308,31 +1308,119 @@ fn refused_answer_sends_stable_code_and_counts_reason() {
         .contains("refusals_total{reason=freshness_unknown}=1"));
 }
 
+/// Synthetic private IPC replies: exercise the real client validation, retry,
+/// output selection and warning path without sleeping or touching a service.
 #[test]
-fn instrumented_client_still_refuses_reply_above_five_second_cap() {
-    let mut f = Fixture::new();
-    f.prove(1, 3);
-    let request = f.request(&["sd", "blocked"]);
-    let mut reply = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
-    reply.bound_ms = 5001;
-    let listener = UnixListener::bind(&f.config.socket).unwrap();
-    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        timeout(&stream).unwrap();
-        let _: Request = receive(&mut stream, MAX_REQUEST).unwrap();
-        send(&mut stream, &Ok::<_, String>(reply), MAX_REPLY).unwrap();
-    });
-    let cli = Cli::try_parse_from(["sd", "--json", "blocked"]).unwrap();
-    let error = read(&cli, &f.cfg, &context(), &f.config_path)
-        .err()
-        .unwrap();
-    assert!(
-        error.message.contains("exceeds 5000 ms"),
-        "{}",
-        error.message
-    );
-    server.join().unwrap();
+fn client_warns_and_retries_over_cap_freshness_once() {
+    for (enabled, bounds) in [false, true].into_iter().flat_map(|enabled| {
+        [vec![1], vec![5_201, 1], vec![5_201, 5_401]]
+            .into_iter()
+            .map(move |bounds| (enabled, bounds))
+    }) {
+        let mut f = Fixture::new();
+        f.prove(1, 3);
+        let replies: Vec<_> = bounds
+            .iter()
+            .enumerate()
+            .map(|(attempt, bound)| {
+                let request = f.request(&["sd", "blocked"]);
+                let mut reply = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+                reply.bound_ms = *bound;
+                reply.result.stdout = format!("attempt {attempt}");
+                reply.result.stderr = "reader notice".into();
+                reply
+            })
+            .collect();
+        let listener = UnixListener::bind(&f.config.socket).unwrap();
+        fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let server = thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                timeout(&stream).unwrap();
+                let request: Request = receive(&mut stream, MAX_REQUEST).unwrap();
+                assert_eq!(request.command, "blocked");
+                if request.debug_phases {
+                    send(&mut stream, &(), MAX_REPLY).unwrap();
+                    send(&mut stream, &(), MAX_REPLY).unwrap();
+                    send(
+                        &mut stream,
+                        &debug_phases::Packet {
+                            result: Ok(reply),
+                            phases: debug_phases::Phases::default(),
+                        },
+                        MAX_REPLY,
+                    )
+                    .unwrap();
+                } else {
+                    send(&mut stream, &Ok::<_, String>(reply), MAX_REPLY).unwrap();
+                }
+            }
+        });
+        let cli = Cli::try_parse_from(["sd", "--json", "blocked"]).unwrap();
+        let result = read_diagnostic(&cli, &f.cfg, &context(), &f.config_path, enabled).unwrap();
+        server.join().unwrap();
+        assert_eq!(result.stdout, format!("attempt {}", bounds.len() - 1));
+        assert!(result.stderr.starts_with("reader notice"));
+        assert!(result.stderr.contains("freshness bound <="));
+        assert_eq!(
+            result.stderr.matches("sd: WARNING:").count(),
+            bounds.iter().filter(|&&b| b > 5000).count()
+        );
+        if bounds.len() == 2 {
+            assert!(result.stderr.contains("exceeds 5000 ms"));
+            assert!(result.stderr.contains("reader bound 5201 ms"));
+            assert!(result.stderr.contains("retrying once"));
+            assert_eq!(
+                result.stderr.contains("bounded retry exhausted"),
+                bounds[1] > 5000
+            );
+        }
+    }
+}
+
+#[test]
+fn client_freshness_retry_does_not_bypass_binding_or_reader_refusals() {
+    for retry in [false, true] {
+        for binding_mismatch in [false, true] {
+            let mut f = Fixture::new();
+            f.prove(1, 3);
+            let mut replies = Vec::new();
+            if retry {
+                let request = f.request(&["sd", "blocked"]);
+                let mut reply = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+                reply.bound_ms = 5_201;
+                replies.push(Ok(reply));
+            }
+            if binding_mismatch {
+                let request = f.request(&["sd", "blocked"]);
+                let mut reply = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+                reply.graph = "urn:wrong-scope".into();
+                reply.bound_ms = 5_401;
+                replies.push(Ok(reply));
+            } else {
+                replies.push(Err("reader refused fixture".to_string()));
+            }
+            let listener = UnixListener::bind(&f.config.socket).unwrap();
+            fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+            let server = thread::spawn(move || {
+                for reply in replies {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    timeout(&stream).unwrap();
+                    let _: Request = receive(&mut stream, MAX_REQUEST).unwrap();
+                    send(&mut stream, &reply, MAX_REPLY).unwrap();
+                }
+            });
+            let cli = Cli::try_parse_from(["sd", "blocked"]).unwrap();
+            let error =
+                read_diagnostic(&cli, &f.cfg, &context(), &f.config_path, false).unwrap_err();
+            assert!(error.message.contains(if binding_mismatch {
+                "binding"
+            } else {
+                "reader refused fixture"
+            }));
+            server.join().unwrap();
+        }
+    }
 }
 
 #[test]

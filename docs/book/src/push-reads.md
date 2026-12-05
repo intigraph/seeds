@@ -83,6 +83,15 @@ against the proof budget. Configured head reads do not silently fall back to
 primary polling; the one exception is explicit and documented below
 (closed-inclusive lists go to the primary). Other board bindings refuse rather than reuse this projection.
 
+When a validated reader reply exceeds `max_freshness_ms` only after the
+client charges the full round trip, the client records a warning and retries
+once through the same admitted reader. If the second valid reply also exceeds
+the cap, it returns that read with both measured warnings. Warnings include the
+cap, reader bound, wait, and source/local transactions; the returned read still
+reports its measured freshness. JSON stdout is unchanged. Binding mismatches,
+invalid packets, transport failures and reader refusals still fail; this retry
+never polls the primary or accepts an unproved projection.
+
 ### Waiting for freshness
 
 A read that arrives without freshness headroom waits for a new proof instead

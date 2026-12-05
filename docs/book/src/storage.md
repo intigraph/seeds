@@ -345,3 +345,23 @@ no-op update does not. Ordinary edits and undefer preserve the pair. Invalid or
 partial metadata and integer overflow refuse the whole write. The CLI JSON key
 contract is unchanged. These facts alone never change priority, dispatch, or
 lifecycle state.
+
+## Certified remote status counts
+
+A server with declared `board` and `board_items` projections can supply a
+same-snapshot compatibility certificate. Seeds requires complete class membership,
+a single plain status and identifier per item, unique identifiers, and matching
+transaction watermarks. Routine `sd info` can then read the issue count without
+transferring every work-item subject, and reports the certified transaction.
+Closed, tombstoned, iceboxed and operations items still count toward `info`.
+
+Status counts and the status totals in `sd stats` also use this evidence when
+there are no ephemeral facts, hidden work kinds or iceboxed items. Exclusion
+probes run between the certificate's watermarks; a concurrent write discards the
+optimization. Missing certificates and incompatible data retain the normalized
+read paths. Stats goes directly to its existing status aggregate when it cannot
+use the certificate, without adding a board-sized compatibility discovery.
+
+This does not precompute every stats field or exact comment count. Ready work,
+lead time, breakdowns and activity keep their existing definitions and reads.
+Certificates are checked per call; Seeds maintains no client-side summary cache.

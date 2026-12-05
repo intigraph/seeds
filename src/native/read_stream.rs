@@ -28,6 +28,7 @@ use std::{
 };
 
 pub(super) mod debug_phases;
+mod freshness_metrics;
 mod query_scope;
 mod refusals;
 mod spans;
@@ -893,7 +894,7 @@ fn jitter_permille() -> u64 {
 fn open_stream(
     remote: &transport::Transport,
     board: &StreamBoard,
-) -> Result<mpsc::Receiver<Result<(String, String)>>> {
+) -> Result<mpsc::Receiver<Result<(String, String, Instant)>>> {
     let tail = board.stream_request()?;
     let body = encode(
         &json!({"graphs":tail.graphs,"context_graphs":tail.context_graphs,"since":tail.since,"expected_store_id":tail.expected_store_id}),
@@ -913,7 +914,7 @@ fn open_stream(
             }
             let mut parser = Frames::new(BufReader::new(response.into_reader()));
             while let Some(frame) = parser.next_frame()? {
-                if frames.send(Ok(frame)).is_err() {
+                if frames.send(Ok((frame.0, frame.1, Instant::now()))).is_err() {
                     return Ok(());
                 }
             }
@@ -989,8 +990,14 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
         if let Some(stream) = incoming.as_ref() {
             for _ in 0..64 {
                 match stream.try_recv() {
-                    Ok(Ok((event, data))) => {
-                        if board.apply_frame(&event, &data, now).is_ok() {
+                    Ok(Ok((event, data, received))) => {
+                        if let Ok(outcome) = board.apply_frame(&event, &data, now) {
+                            if let quipu::applier::Outcome::ProofAccepted { t_send_ms } = outcome {
+                                if let Some(elapsed) = received.checked_duration_since(clock.origin)
+                                {
+                                    refusals.freshness.proof(t_send_ms, spans::millis(elapsed));
+                                }
+                            }
                             live.frame_applied(now);
                             applied = true;
                         } else {
@@ -1084,6 +1091,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
         if now.saturating_sub(stats_at) >= STATS_EVERY_MS {
             stats_at = now;
             eprintln!("sd read-stream: {}", refusals.counters());
+            eprint!("{}", refusals.freshness.histograms());
             eprintln!(
                 "sd read-stream: challenges scheduled={} on_demand={} parked_reads={} as_of_fallbacks={} (since start) {}",
                 live.scheduled_sent,
@@ -1350,6 +1358,10 @@ fn answer(
     if changed {
         board.clock_discontinuity();
     }
+    let bound = board
+        .staleness_bound(now)
+        .map(|b| b.saturating_add(after.saturating_sub(now)));
+    let phases = bound.and_then(|b| refusals.freshness.phases(after, b));
     let result = result
         .and_then(|mut r| {
             r.bound_ms = r.bound_ms.saturating_add(after.saturating_sub(now));
@@ -1370,12 +1382,17 @@ fn answer(
             Ok(r)
         })
         .map_err(|e| {
+            let detail = format!(
+                "{} dominant_phase={}",
+                e.message,
+                phases.map_or("unknown", freshness_metrics::Phases::dominant)
+            );
             if waited == 0 {
-                refusal_reason(&e.message)
+                refusal_reason(&detail)
             } else {
                 refusal_reason(&format!(
                     "{} after waiting {waited} ms ({})",
-                    e.message,
+                    detail,
                     board.lag(after)
                 ))
             }
@@ -1393,6 +1410,9 @@ fn answer(
             now.saturating_sub(since),
             after.saturating_sub(now),
         );
+    }
+    if let Some(phases) = phases {
+        refusals.freshness.observe(phases, result.is_err());
     }
     let result = result.map_err(|reason| refusals.report(after, &reason));
     let failed = result.is_err();

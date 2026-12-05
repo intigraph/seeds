@@ -166,6 +166,27 @@ pressure, so keep the service out of swap and size its memory cap for the
 replica held resident. Refreshing an aged bootstrap cut shortens the replay
 at start; it is not a fix for growth.
 
+### Freshness bound histograms
+
+The periodic reader metrics log exports `seeds_push_read_freshness_ms` in
+Prometheus histogram text format, with fixed `phase` and `outcome` labels.
+Outcomes are `ok` and `refused`. Phases are `send_to_receive`,
+`receive_to_reply`, and `total`. The two component sums equal the total bound:
+the first starts at the verified challenge send time and ends when its answer
+frame is parsed from the stream; the second includes the local frame queue,
+apply, proof age, and rendering through the reader's reply freshness check.
+Socket encoding/write time remains in the separate `send_ms` diagnostic.
+These observations do not claim source commit, server emission, or server
+queue timings: the stream does not carry those timestamps.
+
+Every read with an attributable verified bound increments the histograms,
+including refusals and fast reads. Reads without a verified bound cannot be
+timed and are counted by the existing refusal counters instead. Refusal details
+include `dominant_phase` (or `unknown` when no bound can be attributed).
+Histogram counts are cumulative since reader startup; finite buckets are
+10, 50, 100, 500, 1000, 2500, 5000, and 10000 milliseconds, plus infinity.
+The freshness cap and fail-closed behavior are unchanged.
+
 ### Bounded phase diagnostics
 
 Slow reads (at least 1000 ms) and refusals emit `phase_span` diagnostics to

@@ -2616,6 +2616,7 @@ impl Backend for RemoteBackend {
         let response = request
             .timeout(Duration::from_secs(2))
             .set("Content-Type", "application/json")
+            .set("Accept", "application/sparql-results+json")
             .send_string(&body)
             .map_err(|_| SdError::failed("directive rank read UNKNOWN"))?;
         let mut text = String::new();

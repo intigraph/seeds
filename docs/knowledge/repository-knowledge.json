@@ -71,7 +71,7 @@
       "source": "docs/book/src/storage.md",
       "subject": "http://aegis.gastown.local/ontology/doc/seeds/docs%2Fbook%2Fsrc%2Fstorage.md",
       "summary": "One project is one named graph. A work item is a schema.org Action; public vocabulary and Quechua governance terms are preferred over tracker-specific terms.",
-      "source_sha256": "0d0d48dda9d0d8ba610f9f4a5043409a062eb5cce5f725e9f7185fffd70286d2",
+      "source_sha256": "5357be25ae7f05fa10d253d7380573771f5d26aaac5b5d37820e6a5e6a1290f9",
       "type": "DecisionRecord",
       "properties": {
         "status": "active",

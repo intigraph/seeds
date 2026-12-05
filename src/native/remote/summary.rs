@@ -961,10 +961,13 @@ impl RemoteBackend {
             term::issue_type(),
             icebox_excluded()
         );
-        let statuses = self.grouped(
-            &self.effective_normalized(&(self.status_fields() + &work)),
-            "status",
-        )?;
+        let statuses = match self.projection_status_totals()? {
+            Some(statuses) => statuses,
+            None => self.grouped(
+                &self.effective_normalized(&(self.status_fields() + &work)),
+                "status",
+            )?,
+        };
         let count = |status: &str| {
             statuses
                 .iter()

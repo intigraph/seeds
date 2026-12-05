@@ -2808,6 +2808,9 @@ impl Backend for RemoteBackend {
     }
 
     fn ledger_issue_count(&self) -> Result<(usize, u64)> {
+        if let Some(count) = self.certified_ledger_issue_count()? {
+            return Ok(count);
+        }
         let graphs = self.both_graphs();
         let seeds = self.aggregate_number(&format!(
             "SELECT (COUNT(DISTINCT ?id) AS ?n) WHERE {{ {{ GRAPH <{}> {{ ?s a <{}> ; <{}> ?id . FILTER(isLiteral(?id) && sameTerm(?id, STR(?id))) }} }} UNION {{ GRAPH <{}> {{ ?s a <{}> ; <{}> ?id . FILTER(isLiteral(?id) && sameTerm(?id, STR(?id))) }} }} }}",

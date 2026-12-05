@@ -1433,6 +1433,7 @@ fn instrumented_reader_still_refuses_expired_proof_and_emits_span() {
     clock.last = (Duration::from_millis(5001), SystemTime::now());
     let (mut server, mut client) = UnixStream::pair().unwrap();
     let mut refusals = refusals::Refusals::default();
+    refusals.freshness.proof(0, 4500);
     let request = f.request(&["sd", "list"]);
     answer(
         &mut server,
@@ -1446,7 +1447,14 @@ fn instrumented_reader_still_refuses_expired_proof_and_emits_span() {
         &mut refusals,
     );
     let reply: std::result::Result<Reply, String> = receive(&mut client, MAX_REPLY).unwrap();
-    assert!(reply.is_err());
+    assert!(reply
+        .err()
+        .expect("expired proof must refuse")
+        .contains("dominant_phase=send_to_receive"));
+    assert!(refusals
+        .freshness
+        .histograms()
+        .contains("_count{phase=\"total\",outcome=\"refused\"} 1"));
     assert!(refusals.spans.emitted(spans::category("list")));
     let line = spans::last_emitted().expect("reader refusal must emit phase span");
     assert!(line.contains("side=reader category=list"));
@@ -1478,6 +1486,8 @@ fn list_backend_phase_receipt_preserves_outer_freshness_refusal() {
     let (mut server, mut client) = UnixStream::pair().unwrap();
     let mut request = f.request(&["sd", "list"]);
     request.max_ms = 500;
+    let mut refusals = refusals::Refusals::default();
+    refusals.freshness.proof(now, now + 1);
     answer(
         &mut server,
         request,
@@ -1487,13 +1497,17 @@ fn list_backend_phase_receipt_preserves_outer_freshness_refusal() {
         &mut clock,
         now,
         0,
-        &mut refusals::Refusals::default(),
+        &mut refusals,
     );
     let reply: std::result::Result<Reply, String> = receive(&mut client, MAX_REPLY).unwrap();
     assert!(reply
         .err()
         .expect("outer proof must refuse")
         .contains("proof_budget"));
+    assert!(refusals
+        .freshness
+        .histograms()
+        .contains("_count{phase=\"total\",outcome=\"refused\"} 1"));
     let line = super::super::list_spans::last_line().unwrap();
     assert!(line.contains("failed=false"), "{line}");
     assert!(line.contains("freshness_outcome=refused"), "{line}");

@@ -38,12 +38,18 @@ impl RemoteBackend {
         }
 
         let url = format!("{}/projections", self.base);
-        match background_read_request(
-            quipu_read_request(self.agent.post(&url), "projections")
-                .set("Content-Type", "application/json")
-                .set("Accept", "application/json"),
-            Some(body.to_string().as_bytes()),
-        ) {
+        // Older servers can close an unknown POST route after an empty 404
+        // without advertising it. Do not pool that capability-probe socket
+        // for the SPARQL fallback; its next POST can race the server's close.
+        let request = quipu_read_request(self.agent.post(&url), "projections")
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json");
+        let request = if body["action"] == "list" {
+            request.set("Connection", "close")
+        } else {
+            request
+        };
+        match background_read_request(request, Some(body.to_string().as_bytes())) {
             Ok(r) => {
                 let text = r.into_string().map_err(|_| invalid())?;
                 serde_json::from_str(&text).map(Some).map_err(|_| invalid())
@@ -982,6 +988,85 @@ predicate="https://schema.org/agent"
         assert_eq!(remote.count_summary(&CountReq::default()).unwrap().total, 3);
         eprintln!("COUNT_READER source=sparql fallback=true parity_cases={cases}");
     }
+    #[test]
+    fn projection_route_absence_does_not_reuse_the_probe_socket() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            for step in 0..3 {
+                let (socket, _) = crate::native::test_tcp::accept_until(
+                    &listener,
+                    std::time::Instant::now() + Duration::from_secs(5),
+                    || false,
+                )
+                .unwrap()
+                .expect("fallback must open a fresh connection");
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut length = 0;
+                let mut close = false;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let line = line.to_ascii_lowercase();
+                    if let Some(value) = line.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    close |= line.trim() == "connection: close";
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let (status, body) = match step {
+                    0 => (200, "ok"),
+                    1 => {
+                        assert!(first.starts_with("POST /projections "));
+                        (404, "")
+                    }
+                    _ => {
+                        assert!(first.starts_with("POST /query "));
+                        (200, "fallback")
+                    }
+                };
+                let connection = if step != 1 || close {
+                    "Connection: close\r\n"
+                } else {
+                    ""
+                };
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n{connection}\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                if step == 1 && !close {
+                    // Reproduce an unadvertised close racing the next POST.
+                    let mut byte = [0];
+                    assert_eq!(reader.read(&mut byte).unwrap(), 0, "probe socket reused");
+                }
+            }
+        });
+        let remote = RemoteBackend::connect(&base, "urn:projection", None, None, &[]).unwrap();
+        assert!(remote
+            .projection_read(json!({"action":"list"}))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            remote
+                .post("/query", "application/json", "{}", false)
+                .unwrap(),
+            "fallback"
+        );
+        worker.join().unwrap();
+    }
+
     #[test]
     fn projection_count_route_absence_and_errors_are_distinct() {
         for code in [404, 405, 401, 403, 408, 500, 503] {

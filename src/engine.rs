@@ -2606,6 +2606,28 @@ pub fn ready(b: &dyn Backend, ctx: &Ctx, req: &ReadyReq, at: Option<u64>) -> Res
         "oldest" => sort_seeds(&mut seeds, Some("created"))?,
         _ => sort_seeds(&mut seeds, Some(sort))?,
     }
+    if at.is_none() && sort == "priority,rank" {
+        // One advisory read before pagination. Any error preserves ordinary order.
+        if let Ok(Some(evidence)) = b.directive_rank_evidence() {
+            let linked: BTreeSet<String> = seeds
+                .iter()
+                .filter(|s| evidence.linked(&s.id, &snap))
+                .map(|s| s.id.clone())
+                .collect();
+            seeds.sort_by_key(|s| {
+                (
+                    s.priority,
+                    s.rank.is_none(),
+                    s.rank.as_deref().and_then(|r| crate::rank::parse(r).ok()),
+                    !linked.contains(&s.id),
+                    s.rank.is_some() && s.due_at.is_none(),
+                    s.rank.as_ref().and(s.due_at.as_ref()).cloned(),
+                    s.created_at.clone(),
+                    s.id.clone(),
+                )
+            });
+        }
+    }
     let limit = req.limit.unwrap_or(0);
     let counts = if scoped {
         b.dependent_counts(&page_ids(&seeds, 0, limit))?

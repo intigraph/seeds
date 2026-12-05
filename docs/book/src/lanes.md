@@ -6,7 +6,7 @@ orders work inside a priority; the lane is the column.
 | lane | what it holds | default cap |
 |---|---|---|
 | `triage` | unrefined intake, emptied by refinement | uncapped |
-| `later` | refined, epic-assigned work | 150 |
+| `later` | refined, epic-assigned work | uncapped |
 | `next` | ready work, about two weeks of throughput | 40 |
 | `now` | in the sprint | 10 in total, and 2 per assignee |
 | `icebox` | parked, with a reason and a review date or event | never counted |
@@ -69,7 +69,7 @@ places:
 
   ```toml
   [lanes]
-  later = 150
+  later = 0      # backlog may grow; rank it instead of refusing intake
   now = 10
   now_per_assignee = 2
   next = 40

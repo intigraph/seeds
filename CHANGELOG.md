@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.35.4] - 2026-12-05
+
+### Fixed
+
+- *(reads)* Warn and retry once above client freshness cap (#419) ([18545df](https://github.com/scbrown/seeds/commit/18545df33db77a8e069fec66d8b55a1bd2d3b59a))
+
 ## [0.35.3] - 2026-12-05
 
 ### Fixed

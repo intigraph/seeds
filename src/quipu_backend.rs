@@ -1004,6 +1004,45 @@ impl Backend for QuipuBackend {
         Ok(n)
     }
 
+    fn directive_rank_evidence(&self) -> Result<Option<crate::directive_rank::Evidence>> {
+        let result = query_temporal(
+            &self.store,
+            &crate::directive_rank::query(&self.graph_iri),
+            &Self::ctx(None)?,
+        )?;
+        let rows = result.rows();
+        if rows.len() > crate::directive_rank::MAX_ROWS {
+            return Err(SdError::failed("directive rank row bound"));
+        }
+        let mut evidence = crate::directive_rank::Evidence::default();
+        for row in rows {
+            let string = |key| match row.get(key) {
+                Some(Value::Str(v)) => Some(v.as_str()),
+                _ => None,
+            };
+            let (Some(kind), Some(source), Some(target)) =
+                (string("kind"), string("source"), string("target"))
+            else {
+                return Err(SdError::failed("directive rank malformed row"));
+            };
+            let Some(target) = crate::directive_rank::item_id(target) else {
+                continue;
+            };
+            match kind {
+                "signal" => {
+                    evidence.targets.insert(target);
+                }
+                "parent" => {
+                    if let Some(child) = crate::directive_rank::item_id(source) {
+                        evidence.parents.entry(child).or_default().insert(target);
+                    }
+                }
+                _ => return Err(SdError::failed("directive rank malformed kind")),
+            }
+        }
+        Ok(Some(evidence))
+    }
+
     fn lane_cap_config(&self) -> crate::model::LaneCapSettings {
         self.lane_caps.clone()
     }

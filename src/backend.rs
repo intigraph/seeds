@@ -644,6 +644,12 @@ pub trait Backend {
     /// of `at`. Filters and the defer date are applied by the caller.
     fn ready_ids(&self, at: Option<u64>) -> Result<Vec<String>>;
 
+    /// Optional, bounded operator-link evidence. Failure is advisory UNKNOWN.
+    /// Historical reads must never call this current-state reader.
+    fn directive_rank_evidence(&self) -> Result<Option<crate::directive_rank::Evidence>> {
+        Ok(None)
+    }
+
     /// The lane caps the project file sets (`[lanes]` in
     /// `.seeds/config.toml`), handed to the backend by the native layer
     /// (aegis-8dda.3). Empty = none set there.

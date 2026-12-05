@@ -750,3 +750,71 @@ fn remote_lane_cap_graph_refuses_a_truncated_or_oversized_read() {
     assert_eq!(caps.get("later"), Some(&150));
     worker.join().unwrap();
 }
+
+#[test]
+fn directive_rank_negotiates_the_decodable_wire_format() {
+    const STANDARD: &str = r#"{"results":{"bindings":[{"kind":{"type":"literal","value":"signal"},"source":{"type":"literal","value":"label"},"target":{"type":"literal","value":"https://seeds.local/item/control"}}]}}"#;
+    const DEFAULT: &str = r#"{"rows":[{"kind":"signal","source":"label","target":"https://seeds.local/item/control"}],"count":1,"truncated":false}"#;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        for step in 0..2 {
+            let (stream, _) = crate::native::test_tcp::accept_until(
+                &listener,
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+                || false,
+            )
+            .unwrap()
+            .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut headers = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                headers.push_str(&line);
+            }
+            let mut payload = vec![0; length];
+            reader.read_exact(&mut payload).unwrap();
+            let headers = headers.to_ascii_lowercase();
+            let body = if step == 0 {
+                "ok"
+            } else if headers.contains("accept: application/sparql-results+json\r\n") {
+                STANDARD
+            } else {
+                DEFAULT
+            };
+            captured.push(headers);
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        captured
+    });
+    let backend = RemoteBackend::connect(&base, "urn:fixture", None, None, &[]).unwrap();
+    let result = backend.directive_rank_evidence();
+    let requests = worker.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(result.unwrap().unwrap().targets.contains("control"));
+    assert!(requests[1].contains("accept: application/sparql-results+json\r\n"));
+}
+
+#[test]
+fn directive_rank_refusals_make_one_attempt_without_replaying() {
+    for code in [400, 403, 408, 500] {
+        let (base, worker) = server(vec![(200, "ok"), (code, "refused")]);
+        let backend = RemoteBackend::connect(&base, "urn:fixture", None, None, &[]).unwrap();
+        assert!(backend.directive_rank_evidence().is_err());
+        assert_eq!(worker.join().unwrap().len(), 2);
+    }
+}

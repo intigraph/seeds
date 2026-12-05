@@ -60,7 +60,7 @@
       "source": "src/lib.rs",
       "subject": "http://aegis.gastown.local/ontology/code/seeds/src%2Flib.rs",
       "summary": "The Rust library exposes the work-item model and backend abstraction independently of native process, file, clock and network integration.",
-      "source_sha256": "320107fccf457fe21427ff27f5e252de862a14ab97aeb63349999754b8fa218f",
+      "source_sha256": "ceeb388287b68307924957a95262ae1a0a4307ef44fd84deab343c01680da254",
       "properties": {
         "interfaceKind": "library",
         "publicName": "seeds Rust core"
@@ -71,7 +71,7 @@
       "source": "docs/book/src/storage.md",
       "subject": "http://aegis.gastown.local/ontology/doc/seeds/docs%2Fbook%2Fsrc%2Fstorage.md",
       "summary": "One project is one named graph. A work item is a schema.org Action; public vocabulary and Quechua governance terms are preferred over tracker-specific terms.",
-      "source_sha256": "0d0d48dda9d0d8ba610f9f4a5043409a062eb5cce5f725e9f7185fffd70286d2",
+      "source_sha256": "5357be25ae7f05fa10d253d7380573771f5d26aaac5b5d37820e6a5e6a1290f9",
       "type": "DecisionRecord",
       "properties": {
         "status": "active",

@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.35.2] - 2026-12-05
+
+### Fixed
+
+- *(ranking)* Resolve directive ancestry from bounded flat evidence (#414) ([19a7486](https://github.com/scbrown/seeds/commit/19a7486814b64bf9a1bf70669dfce5e2179bdb84))
+- *(ranking)* Negotiate the remote directive response format (#416) ([f884af4](https://github.com/scbrown/seeds/commit/f884af4d817340e61a917715a4e159f64c4841c2))
+
 ## [0.35.1] - 2026-12-04
 
 ### Added

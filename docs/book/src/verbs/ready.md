@@ -2,8 +2,9 @@
 
 List seeds that are ready to work on: status `open`, no `blocks` dependency on
 a seed that is not closed, and no defer date in the future. Sorted by priority,
-then explicit rank, then due date for tied ranks. Unranked items follow ranked
-ones within each priority, oldest first. `--sort priority` retains age ordering.
+then explicit rank. For tied ranks (or unranked work), operator-directive
+links sort first, followed by due date and age. Unranked items follow ranked
+ones within each priority. `--sort priority` retains age ordering.
 
 ```bash
 sd ready --sort priority,rank --json
@@ -44,3 +45,19 @@ that ceiling is reached; a refusal is an unreadable set, not an empty one.
 Without `-t/--type`, human output ends with `N asks/ops hidden (-t ask to show)`
 when asks or ops match the other filters. The count is before pagination.
 The footer is absent at zero and from JSON output.
+
+## Operator directive evidence
+
+The default `priority,rank` order uses one bounded advisory read before
+pagination. An item qualifies through a `stiwi-directive` label, a typed
+operator Directive named `stiwi-directive-*` or `om-*` linked to it, or a
+parent/dotted ancestor with that evidence. Flat label and parent relations
+are read from the selected board and its ephemeral graph; shared records
+shadowed by ephemeral items are excluded. Ancestry is resolved locally,
+with cycle detection and a 128-node bound. Priority and explicit rank keep
+precedence; this signal never changes stored priority, rank or lane.
+
+Native remote reads have a two-second timeout, a 512 KiB response bound and
+no retries. A partial, malformed, unsupported, over-bound or failed read
+preserves ordinary ordering and successful readiness. Historical reads and
+explicit alternate sorts do not request current directive evidence.

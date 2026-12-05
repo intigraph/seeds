@@ -121,7 +121,7 @@ impl Default for LaneCaps {
             now: Some(10),
             now_per_assignee: Some(2),
             next: Some(40),
-            later: Some(150),
+            later: None,
             triage: None,
         }
     }

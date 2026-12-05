@@ -3224,6 +3224,7 @@ impl SlowSearchServer {
                         })
                         .unwrap_or(0);
                     let health_request = header.starts_with("GET /health ");
+                    let projection_request = header.starts_with("POST /projections ");
                     let substring_contract = header.lines().any(|line| {
                         line.split_once(':').is_some_and(|(name, value)| {
                             name.eq_ignore_ascii_case("x-quipu-require-substring")
@@ -3235,6 +3236,10 @@ impl SlowSearchServer {
                     let response = if health_request {
                         seen.fetch_add(1, Ordering::SeqCst);
                         serde_json::json!({"status":"ok"})
+                    } else if projection_request {
+                        // No projections are configured in this slow-query
+                        // fixture. Info must retain its normalized fallback.
+                        serde_json::json!({"declared":[]})
                     } else {
                         let request: Value = serde_json::from_slice(&bytes[header_end..]).unwrap();
                         let query = request["query"].as_str().unwrap();

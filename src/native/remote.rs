@@ -2584,6 +2584,83 @@ impl Backend for RemoteBackend {
         message_listing::collect_unread(windows, recipient, since, |q| self.select_marked(q, None))
     }
 
+    fn directive_rank_evidence(&self) -> Result<Option<crate::directive_rank::Evidence>> {
+        use crate::directive_rank::{Evidence, MAX_BYTES, MAX_ROWS};
+        use std::io::Read;
+        use std::time::Duration;
+        // A composed/pilot board cannot silently escape its declared dataset.
+        #[cfg(unix)]
+        if self.graph_sets.is_some() {
+            return Ok(None);
+        }
+        let body = json!({"query": crate::directive_rank::query(&self.graph)}).to_string();
+        let bearer = self.read_token.as_deref();
+        let request = if let Some(token) = bearer {
+            quipu_read_request(
+                self.agent.post(&format!("{}/query", self.base)),
+                "directive-rank",
+            )
+            .set("Authorization", &format!("Bearer {token}"))
+        } else if self.signer.is_some() {
+            super::provenance::apply_signed_read(
+                self.signed_request("POST", "/query", "application/json", body.as_bytes())?,
+                "directive-rank",
+            )
+        } else {
+            quipu_read_request(
+                self.agent.post(&format!("{}/query", self.base)),
+                "directive-rank",
+            )
+        };
+        // No retries, unbounded error bodies, or fallback query.
+        let response = request
+            .timeout(Duration::from_secs(2))
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/sparql-results+json")
+            .send_string(&body)
+            .map_err(|_| SdError::failed("directive rank read UNKNOWN"))?;
+        let mut text = String::new();
+        response
+            .into_reader()
+            .take(MAX_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|_| SdError::failed("directive rank response UNKNOWN"))?;
+        if text.len() as u64 > MAX_BYTES {
+            return Err(SdError::failed("directive rank byte bound"));
+        }
+        let (rows, truncated) = decode_select_general(&text)?;
+        if truncated || rows.len() > MAX_ROWS {
+            return Err(SdError::failed("directive rank row bound"));
+        }
+        let mut evidence = Evidence::default();
+        for row in rows {
+            let string = |key| match row.get(key) {
+                Some(Obj::Str(v)) => Some(v.as_str()),
+                _ => None,
+            };
+            let (Some(kind), Some(source), Some(target)) =
+                (string("kind"), string("source"), string("target"))
+            else {
+                return Err(SdError::failed("directive rank malformed row"));
+            };
+            let Some(target) = crate::directive_rank::item_id(target) else {
+                continue;
+            };
+            match kind {
+                "signal" => {
+                    evidence.targets.insert(target);
+                }
+                "parent" => {
+                    if let Some(child) = crate::directive_rank::item_id(source) {
+                        evidence.parents.entry(child).or_default().insert(target);
+                    }
+                }
+                _ => return Err(SdError::failed("directive rank malformed kind")),
+            }
+        }
+        Ok(Some(evidence))
+    }
+
     fn lane_cap_config(&self) -> crate::model::LaneCapSettings {
         self.lane_caps.clone()
     }
@@ -2731,6 +2808,9 @@ impl Backend for RemoteBackend {
     }
 
     fn ledger_issue_count(&self) -> Result<(usize, u64)> {
+        if let Some(count) = self.certified_ledger_issue_count()? {
+            return Ok(count);
+        }
         let graphs = self.both_graphs();
         let seeds = self.aggregate_number(&format!(
             "SELECT (COUNT(DISTINCT ?id) AS ?n) WHERE {{ {{ GRAPH <{}> {{ ?s a <{}> ; <{}> ?id . FILTER(isLiteral(?id) && sameTerm(?id, STR(?id))) }} }} UNION {{ GRAPH <{}> {{ ?s a <{}> ; <{}> ?id . FILTER(isLiteral(?id) && sameTerm(?id, STR(?id))) }} }} }}",

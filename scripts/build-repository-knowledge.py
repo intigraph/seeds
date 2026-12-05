@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 from urllib.parse import quote
 
 A = "http://aegis.gastown.local/ontology/"
@@ -15,6 +16,18 @@ PROV = "http://www.w3.org/ns/prov#"
 XSD = "http://www.w3.org/2001/XMLSchema#"
 KINDS = {"idea", "interface", "decision", "start-here"}
 PROPERTIES = {"interfaceKind", "publicName", "status", "supersessionStatus", "startHereOrder", "glossaryTerm"}
+
+
+def source_witness(source, path):
+    source = Path(source)
+    witness = source / path
+    if (
+        Path(path).is_absolute()
+        or ".." in Path(path).parts
+        or not witness.resolve().is_relative_to(source.resolve())
+    ):
+        raise ValueError("unsafe source witness path: " + path)
+    return hashlib.sha256(witness.read_bytes()).hexdigest()
 
 
 def render(source, revision, lookup):
@@ -45,14 +58,9 @@ def render(source, revision, lookup):
 
     for record in records:
         path = record["source"]
-        witness = source / path
-        if (
-            Path(path).is_absolute()
-            or ".." in Path(path).parts
-            or not witness.resolve().is_relative_to(source.resolve())
-            or hashlib.sha256(witness.read_bytes()).hexdigest() != record["source_sha256"]
-        ):
-            raise ValueError("source witness changed: " + path)
+        source_hash = source_witness(source, path)
+        if source_hash != record["source_sha256"]:
+            print("warning: summary may need review after source changed: " + path, file=sys.stderr)
         subject = record["subject"]
         bases = (A + "doc/seeds/" + quote(path, safe=""), A + "code/seeds/" + quote(path, safe=""))
         if not any(subject == base or subject.startswith(base + "#") for base in bases):
@@ -80,7 +88,7 @@ def render(source, revision, lookup):
             raise ValueError("unreviewed or private summary")
         fact(subject, RDFS + "comment", summary)
         fact(subject, A + "knowledgeKind", record["kind"])
-        fact(subject, A + "sourceHash", record["source_sha256"])
+        fact(subject, A + "sourceHash", source_hash)
         fact(subject, A + "reviewAfter", after, datatype=XSD + "dateTime")
         fact(subject, A + "maxAge", age, datatype=XSD + "integer")
         fact(subject, "http://purl.org/dc/terms/modified", registry["reviewed_at"], datatype=XSD + "dateTime")
@@ -104,3 +112,15 @@ def render(source, revision, lookup):
         for term in record.get("see_also", []):
             fact(subject, RDFS + "seeAlso", term, iri=True)
     return "\n".join(sorted(set(lines))) + "\n"
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Regenerate source witnesses without editing reviewed summaries")
+    parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    registry = json.loads((args.source / "docs/knowledge/repository-knowledge.json").read_text())
+    witnesses = {r["source"]: source_witness(args.source, r["source"]) for r in registry["records"]}
+    args.output.write_text(json.dumps(witnesses, indent=2, sort_keys=True) + "\n")

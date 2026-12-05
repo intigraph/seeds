@@ -205,6 +205,7 @@ struct ConcurrentWrite {
     graph: i64,
     datums: Vec<Datum>,
     calls: usize,
+    enabled: bool,
 }
 
 thread_local! {
@@ -218,7 +219,7 @@ fn write_between_probe_and_selection(phase: seeds::quipu_backend::ReadPhase, beg
     CONCURRENT_WRITE.with(|slot| {
         if let Some(change) = slot.borrow_mut().as_mut() {
             change.calls += 1;
-            if change.calls == 2 {
+            if change.enabled && change.calls == 2 {
                 change
                     .writer
                     .transact_to_graph(
@@ -236,15 +237,20 @@ fn write_between_probe_and_selection(phase: seeds::quipu_backend::ReadPhase, beg
 
 #[test]
 fn a_concurrent_external_default_status_is_not_lost_after_the_probe() {
-    compare_concurrent_default(false);
+    compare_concurrent_default(false, true);
 }
 
 #[test]
 fn labeled_owner_keeps_a_concurrent_default_status_after_the_probe() {
-    compare_concurrent_default(true);
+    compare_concurrent_default(true, true);
 }
 
-fn compare_concurrent_default(labeled: bool) {
+#[test]
+fn unchanged_local_cut_keeps_the_indexed_status_selection() {
+    compare_concurrent_default(false, false);
+}
+
+fn compare_concurrent_default(labeled: bool, concurrent: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("synthetic.db");
     let mut store = Store::open(path.to_str().unwrap()).unwrap();
@@ -299,6 +305,7 @@ fn compare_concurrent_default(labeled: bool) {
             graph,
             datums,
             calls: 0,
+            enabled: concurrent,
         })
     });
     let mut backend = QuipuBackend::read_only(store, "urn:board");
@@ -317,6 +324,14 @@ fn compare_concurrent_default(labeled: bool) {
     let change = CONCURRENT_WRITE
         .with(|slot| slot.borrow_mut().take())
         .unwrap();
+    if !concurrent {
+        assert_eq!(change.calls, 2, "one indexed selection per graph; no retry");
+        assert!(selected.seeds.is_empty());
+        return;
+    }
+    if !labeled {
+        assert_eq!(change.calls, 4, "two indexed reads and two full selections");
+    }
     assert!(
         change.calls >= 3,
         "changed local cut requires a conservative selection"

@@ -22,6 +22,7 @@ struct Fixture {
     board: StreamBoard,
     source: QuipuBackend,
     session: Session,
+    challenge_calls: u64,
     id: String,
 }
 fn context() -> Ctx {
@@ -125,10 +126,12 @@ impl Fixture {
             board,
             source,
             session,
+            challenge_calls: 0,
             id,
         }
     }
     fn prove(&mut self, nonce: u8, now: u64) {
+        self.challenge_calls += 1;
         self.board.challenge([nonce; 16], now).unwrap();
         let (frames, answered) = self
             .session
@@ -214,6 +217,73 @@ fn actual_shared_applier_renders_existing_board_plate_ready_and_show_outputs() {
         let got = render(&mut f.board, &f.config, &f.cfg, r, 6).unwrap();
         assert!(got.result.stdout.contains("after push"));
     }
+}
+
+#[test]
+#[ignore = "large signed replica timing qualification; run explicitly"]
+fn large_signed_replica_read_latency() {
+    use crate::vocab::term;
+    use quipu::{Datum, Op, Value as QValue};
+    let mut f = Fixture::new();
+    let store = f.source.store();
+    let graph = store.lookup(GRAPH).unwrap().unwrap();
+    let ty = store.intern(vocab::RDF_TYPE).unwrap();
+    let class = store.intern(&term::work_item()).unwrap();
+    let status = store.intern(&term::status()).unwrap();
+    let id = store.intern(&term::identifier()).unwrap();
+    let title = store.intern(&term::name()).unwrap();
+    let label = store.intern(&term::label()).unwrap();
+    let blocker = store.intern(&term::blocked_on()).unwrap();
+    let mut facts = Vec::new();
+    for n in 0..7000 {
+        let entity = store
+            .intern(&vocab::item_iri(&format!("sd-load-{n:05}")))
+            .unwrap();
+        let mut fields = vec![
+            (ty, QValue::Ref(class)),
+            (status, QValue::Str("open".into())),
+            (id, QValue::Str(format!("sd-load-{n:05}"))),
+            (title, QValue::Str(format!("Synthetic item {n}"))),
+            (label, QValue::Str(format!("group-{}", n % 8))),
+        ];
+        if n % 3 == 1 {
+            let parent = store
+                .intern(&vocab::item_iri(&format!("sd-load-{:05}", n - 1)))
+                .unwrap();
+            fields.push((blocker, QValue::Ref(parent)));
+        }
+        facts.extend(fields.into_iter().map(|(attribute, value)| Datum {
+            entity,
+            attribute,
+            value,
+            valid_from: context().now,
+            valid_to: None,
+            op: Op::Assert,
+        }));
+    }
+    f.source
+        .store_mut()
+        .transact_to_graph(&facts, &context().now, None, None, graph)
+        .unwrap();
+    f.prove(1, 3);
+    for command in ["list", "ready", "list", "ready", "list", "ready"] {
+        let args = ["sd", "--json", command, "--limit", "5"];
+        let request = f.request(&args);
+        let challenges_before = f.challenge_calls;
+        let started = Instant::now();
+        let got = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+        let elapsed = started.elapsed();
+        let cli = Cli::try_parse_from(args).unwrap();
+        let expected = super::super::dispatch(&cli, &f.cfg, &context(), &mut f.source).unwrap();
+        assert_eq!(got.result.stdout, expected.stdout);
+        assert_eq!(f.challenge_calls - challenges_before, 0);
+        eprintln!(
+            "synthetic signed replica {command}: {} ms; warm_read_challenges=0",
+            elapsed.as_millis()
+        );
+    }
+    let request = f.request(&["sd", "ready", "--limit", "5"]);
+    assert!(render(&mut f.board, &f.config, &f.cfg, request, 5004).is_err());
 }
 
 #[test]
@@ -1511,7 +1581,7 @@ fn list_backend_phase_receipt_preserves_outer_freshness_refusal() {
     let line = super::super::list_spans::last_line().unwrap();
     assert!(line.contains("failed=false"), "{line}");
     assert!(line.contains("freshness_outcome=refused"), "{line}");
-    assert!(line.contains("selection_query_calls=6"), "{line}");
+    assert!(line.contains("selection_query_calls=4"), "{line}");
     assert!(line.contains("phase_accounting_valid=true"), "{line}");
     assert!(!line.contains(GRAPH));
     assert!(!line.contains(&f.id));

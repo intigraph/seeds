@@ -463,9 +463,9 @@ mod phase_tests {
             crate::output::list_json(&observed)
         );
         let line = span.line();
-        // Two local status-presence probes, two matching reads, and two
-        // dependent reads. The probes stay inside the selection accounting.
-        assert_eq!(field(&line, "selection_query_calls="), 6);
+        // Two indexed status selections and two dependent reads stay inside
+        // the selection accounting.
+        assert_eq!(field(&line, "selection_query_calls="), 4);
         assert!(field(&line, "facts_read_calls=") > 0);
         assert!(field(&line, "facts_decode_calls=") > 0);
         assert!(field(&line, "snapshot_build_calls=") > 0);

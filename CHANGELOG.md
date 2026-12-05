@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.35.3] - 2026-12-05
+
+### Fixed
+
+- *(knowledge)* Regenerate source witnesses during CI and release builds (#410) ([94961c0](https://github.com/scbrown/seeds/commit/94961c005a58c6d2ff920fb96238a46575671560))
+
+### Perf
+
+- Use certified remote issue and status counts (#417) ([b0dd43e](https://github.com/scbrown/seeds/commit/b0dd43e2779fbfab1832e4d5c608e26e7215b5e0))
+
 ## [0.35.2] - 2026-12-05
 
 ### Fixed

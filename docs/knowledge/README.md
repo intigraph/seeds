@@ -2,8 +2,9 @@
 
 The repository-owned release job exports code and document **pointers**, plus
 reviewed summaries of ideas, interfaces, decisions, freshness and starting points.
-It does not export source chunk text or line spans. Source witnesses bind each
-summary to its defining tracked file. The native index must resolve every
+It does not export source chunk text or line spans. Generated source witnesses bind each
+summary to its defining tracked file; changed review baselines warn. See the
+[book](../book/src/repository-witnesses.md) for regeneration and integrity rules. The native index must resolve every
 curated pointer before the build can proceed. Stored queries and validating
 shapes travel with the share.
 

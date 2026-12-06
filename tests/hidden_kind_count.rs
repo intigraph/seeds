@@ -156,7 +156,6 @@ fn local_hidden_counts_preserve_model_without_reading_comments() {
         .collect();
     WHOLE_READS.with(|n| n.set(0));
     b.set_read_observer(Some(observe));
-    let started = std::time::Instant::now();
     for (request, expected) in requests.iter().zip(expected) {
         assert_eq!(
             engine::hidden_kind_count(&b, request, None).unwrap(),
@@ -164,12 +163,6 @@ fn local_hidden_counts_preserve_model_without_reading_comments() {
             "{request:?}"
         );
     }
-    eprintln!(
-        "hidden-count requests={} elapsed={:?} whole_graph_reads={}",
-        requests.len(),
-        started.elapsed(),
-        WHOLE_READS.with(Cell::get)
-    );
     assert_eq!(
         WHOLE_READS.with(Cell::get),
         0,

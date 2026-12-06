@@ -294,7 +294,10 @@ impl StreamBoard {
     /// Board or plate using the existing engine definition at a committed cut.
     pub fn list(&self, request: &ListReq, now_ms: u64, max_ms: u64) -> Result<Projected<Page>> {
         let (progress, bound) = self.progress(now_ms, max_ms)?;
-        let value = engine::list(&self.backend, request, Some(progress.local_tx))?;
+        // No applier write can interleave this borrow. The proven committed
+        // cut is the head, so scoped current-state reads preserve that cut
+        // without loading comment history through a temporal snapshot.
+        let value = engine::list(&self.backend, request, None)?;
         Ok(Projected {
             value,
             progress,

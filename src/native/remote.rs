@@ -1151,10 +1151,6 @@ impl RemoteBackend {
             req.send_string(body)
         };
         match response {
-            Err(error) if search_remaining.is_some() => Err((false, SdError::failed(format!(
-                "UNKNOWN: remote search failed within client deadline ({} ms remaining at request start): {error}; no retry",
-                search_remaining.map_or(0, |remaining| remaining.as_millis())
-            )))),
             Ok(r) if require_substring && r.header("X-Quipu-Substring-Index") != Some("v6") => Err((false,
                 SdError::refused("remote title+description/full search requires the supported complete substring index; server did not acknowledge readiness, refusing a snapshot fallback"))),
             Ok(r) => r.into_string().map_err(|e| {
@@ -1171,6 +1167,10 @@ impl RemoteBackend {
                     Err((false, status_error(path, 400, &body)))
                 }
             }
+            Err(error) if search_remaining.is_some() => Err((false, SdError::failed(format!(
+                "UNKNOWN: remote search failed within client deadline ({} ms remaining at request start): {error}; no retry",
+                search_remaining.map_or(0, |remaining| remaining.as_millis())
+            )))),
             Err(ureq::Error::Transport(t)) => Err((true, transport(&self.base, &t))),
             // The server refused the body for its size before evaluating
             // it: definite, and the caller may split the write.
@@ -4523,6 +4523,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Refused);
         assert!(error.message.contains("routed graphs"), "{error:?}");
         assert!(error.message.contains("refusing a snapshot fallback"));
         let requests = seen.lock().unwrap();

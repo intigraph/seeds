@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.35.7] - 2026-12-06
+
+### Fixed
+
+- *(list)* Count hidden kinds without snapshotting the whole board (#428) ([9d07f58](https://github.com/scbrown/seeds/commit/9d07f58b5928bd2b75ce89e1a22c37ae13e5a0b6))
+
+### Perf
+
+- *(reader)* Qualify IPC reads and preserve scoped board lists (#430) ([44b63bc](https://github.com/scbrown/seeds/commit/44b63bce840e91dce9a0cba54e0f71c0db3b84c4))
+
 ## [0.35.6] - 2026-12-05
 
 ### Perf

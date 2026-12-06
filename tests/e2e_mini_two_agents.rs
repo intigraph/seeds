@@ -344,11 +344,14 @@ fn competing_claim_refuses_atomically_and_decisions_resolve() {
             .iter()
             .map(|slot| {
                 assert_eq!(slot["graph"], graph);
-                let record = slot;
-                assert!(record["subject"].is_string(), "{slot}");
-                assert!(record["predicate"].is_string(), "{slot}");
-                json!({"graph":slot["graph"], "subject":record["subject"],
-                    "predicate":record["predicate"], "choice":"theirs"})
+                let subject = slot["subject"].as_str().unwrap();
+                let subject = subject
+                    .strip_prefix('<')
+                    .and_then(|s| s.strip_suffix('>'))
+                    .expect("portable decisions require a named subject IRI");
+                assert!(slot["predicate"].is_string(), "{slot}");
+                json!({"graph":slot["graph"], "subject":subject,
+                    "predicate":slot["predicate"], "choice":"theirs"})
             })
             .collect();
         let path = f.root.path().join("decisions.json");

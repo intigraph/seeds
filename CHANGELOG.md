@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.35.8] - 2026-12-06
+
+### Perf
+
+- *(remote)* Reuse full facts for small list cohorts (#431) ([8a2392c](https://github.com/scbrown/seeds/commit/8a2392cfd869e070dbdfce75c5ef1bc3f241592e))
+
 ## [0.35.7] - 2026-12-06
 
 ### Fixed

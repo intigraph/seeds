@@ -326,7 +326,7 @@ fn competing_claim_refuses_atomically_and_decisions_resolve() {
             .iter()
             .map(|slot| {
                 assert_eq!(slot["graph"], graph);
-                let record = &slot["record"];
+                let record = slot.get("record").unwrap_or(slot);
                 assert!(record["subject"].is_string(), "{slot}");
                 assert!(record["predicate"].is_string(), "{slot}");
                 json!({"graph":slot["graph"], "subject":record["subject"],

@@ -322,11 +322,29 @@ fn competing_claim_refuses_atomically_and_decisions_resolve() {
         assert_eq!(fs::read(f.mini("b")).unwrap(), mini_before);
         let conflicts = preview["plan"]["conflicts"].as_array().unwrap();
         assert!(!conflicts.is_empty(), "{preview}");
+        let subject = format!("<{}>", seeds::vocab::item_iri(&f.seed("Z").id));
+        let assignee = conflicts
+            .iter()
+            .find(|slot| {
+                slot["graph"] == graph
+                    && slot["subject"] == subject
+                    && slot["predicate"] == seeds::vocab::term::assigned_to()
+            })
+            .expect("competing assignees must be a decision slot");
+        assert_eq!(assignee["max_count"], 1);
+        assert_eq!(
+            assignee["ours"],
+            json!([format!("<{}>", seeds::vocab::principal_iri("a"))])
+        );
+        assert_eq!(
+            assignee["theirs"],
+            json!([format!("<{}>", seeds::vocab::principal_iri("b"))])
+        );
         let decisions: Vec<Value> = conflicts
             .iter()
             .map(|slot| {
                 assert_eq!(slot["graph"], graph);
-                let record = &slot["record"];
+                let record = slot;
                 assert!(record["subject"].is_string(), "{slot}");
                 assert!(record["predicate"].is_string(), "{slot}");
                 json!({"graph":slot["graph"], "subject":record["subject"],
@@ -362,6 +380,28 @@ fn competing_claim_refuses_atomically_and_decisions_resolve() {
             );
         }
         assert_eq!(f.seed("Z").assignee.as_deref(), Some("b"));
+        let store = Store::open_cold_read_only(&f.home()).unwrap();
+        let g = store.committed_graph_id(graph).unwrap().unwrap();
+        let values: Vec<_> = store
+            .facts_as_of_in_graph(
+                &quipu::store::AsOf {
+                    tx: None,
+                    valid_at: None,
+                },
+                g,
+            )
+            .unwrap()
+            .into_iter()
+            .filter(|fact| {
+                format!("<{}>", store.resolve(fact.entity).unwrap()) == subject
+                    && store.resolve(fact.attribute).unwrap() == seeds::vocab::term::assigned_to()
+            })
+            .map(|fact| match fact.value {
+                TermValue::Ref(id) => store.resolve(id).unwrap(),
+                value => panic!("assignee must be an IRI: {value:?}"),
+            })
+            .collect();
+        assert_eq!(values, vec![seeds::vocab::principal_iri("b")]);
     }
 }
 #[test]

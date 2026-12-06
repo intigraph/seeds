@@ -327,9 +327,13 @@ fn competing_claim_refuses_atomically_and_decisions_resolve() {
             .map(|slot| {
                 assert_eq!(slot["graph"], graph);
                 let record = slot.get("record").unwrap_or(slot);
-                assert!(record["subject"].is_string(), "{slot}");
+                let subject = record["subject"].as_str().unwrap();
+                let subject = subject
+                    .strip_prefix('<')
+                    .and_then(|value| value.strip_suffix('>'))
+                    .expect("preview conflict subject must be an IRI");
                 assert!(record["predicate"].is_string(), "{slot}");
-                json!({"graph":slot["graph"], "subject":record["subject"],
+                json!({"graph":slot["graph"], "subject":subject,
                     "predicate":record["predicate"], "choice":"theirs"})
             })
             .collect();

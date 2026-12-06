@@ -1678,3 +1678,20 @@ fn debug_phases_off_omits_wire_fields_and_does_not_emit_json() {
     assert!(read_diagnostic(&cli, &f.cfg, &context(), &f.config_path, false).is_err());
     assert!(debug_phases::last_line().is_none());
 }
+
+#[test]
+fn projected_list_uses_scoped_reads_at_the_proven_cut() {
+    let mut f = Fixture::new();
+    f.prove(1, 1);
+    let expected = engine::list(&f.source, &engine::ListReq::default(), None).unwrap();
+    for _ in 0..20 {
+        let span = super::super::list_spans::Span::new();
+        let actual = f.board.list(&engine::ListReq::default(), 2, 5000).unwrap();
+        assert_eq!(
+            crate::output::list_json(&actual.value),
+            crate::output::list_json(&expected)
+        );
+        let line = span.line();
+        assert!(line.contains("whole_query_calls=0"), "{line}");
+    }
+}

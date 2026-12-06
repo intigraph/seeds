@@ -92,7 +92,7 @@ impl Span {
     }
 
     #[cfg(test)]
-    fn line(&self) -> String {
+    pub(super) fn line(&self) -> String {
         self.line_with(&self.phases.sample())
     }
 

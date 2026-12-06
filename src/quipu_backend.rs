@@ -814,6 +814,14 @@ impl Backend for QuipuBackend {
         true
     }
 
+    fn hidden_kind_count(&self, req: &crate::engine::HiddenKindReq) -> Result<Option<usize>> {
+        // Counts need seed metadata and dependency targets, never comments.
+        // Keep every seed so readiness, recursive parents and ephemeral
+        // overlays use exactly the same model as a whole snapshot.
+        let snap = self.snapshot_where(&crate::backend::SeedQuery::default())?;
+        crate::engine::hidden_kind_count_in(self, req, &snap, None).map(Some)
+    }
+
     /// The named seeds WITHOUT their comments, as the trait allows (a
     /// listing never prints them; `show` reads through `snapshot_items`,
     /// which keeps them): one bound subject read each instead of a comment

@@ -863,7 +863,7 @@ pub struct SearchArgs {
     /// Include closed seeds
     #[arg(short, long)]
     pub all: bool,
-    /// Page size (default 50; 0 = all). The output says when it was cut short.
+    /// Page size (local: 50, 0 = all; remote: 20, maximum 100 matching identities)
     #[arg(long)]
     pub limit: Option<usize>,
     /// priority (default), priority,rank, created, updated, id or title

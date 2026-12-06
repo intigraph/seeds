@@ -163,8 +163,9 @@ seeds:SeedShape a sh:NodeShape ;
     ] ;
     sh:property [
         sh:path schema:agent ;
+        sh:maxCount 1 ;
         sh:nodeKind sh:IRI ;
-        sh:message "seeds: an assignee is a principal IRI" ;
+        sh:message "seeds: a seed has at most one assignee, a principal IRI" ;
     ] ;
     sh:property [
         sh:path schema:creator ;

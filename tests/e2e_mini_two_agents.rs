@@ -136,7 +136,7 @@ fn binary() -> std::path::PathBuf {
             "{:x}",
             Sha256::digest(fs::read(&path).expect("pinned quipu binary"))
         ),
-        "57adc2e1dde597cc221e093c9c00e9f4aa91c2326b50a39462cb983764b17992"
+        "b7757f4ed8a1144985436a7f158566245b386e4f00d2ceabe1b00480aafdf9eb"
     );
     path
 }
@@ -291,7 +291,7 @@ fn disjoint_edits_and_no_home_effects_before_admission() {
 }
 #[test]
 #[ignore = "pinned release"]
-fn competing_claim_refuses_atomically_and_refork_resolves() {
+fn competing_claim_refuses_atomically_and_decisions_resolve() {
     for graph in graphs() {
         let f = Fixture::new(graph);
         f.register("a");
@@ -315,12 +315,96 @@ fn competing_claim_refuses_atomically_and_refork_resolves() {
             .unwrap();
         assert_eq!(after_tx, before_tx, "HELD wrote a home transaction");
         assert_eq!(f.content_hash(), home, "HELD changed logical home content");
-        // Supported resolution path: fresh fork from current home and explicit redo.
-        f.register("resolved-b");
-        f.edit("resolved-b", "Z", "--assignee", "b");
-        let receipt = f.merge("resolved-b");
-        assert!(receipt["receipt"].is_object(), "{receipt}");
+        let mini_before = fs::read(f.mini("b")).unwrap();
+        let (exit, preview) = f.call_named(&["plan", "--timestamp", TIME], "b");
+        assert_eq!(exit, 0, "{preview}");
+        assert_eq!(f.content_hash(), home, "preview changed home content");
+        assert_eq!(fs::read(f.mini("b")).unwrap(), mini_before);
+        let conflicts = preview["plan"]["conflicts"].as_array().unwrap();
+        assert!(!conflicts.is_empty(), "{preview}");
+        let subject = format!("<{}>", seeds::vocab::item_iri(&f.seed("Z").id));
+        let assignee = conflicts
+            .iter()
+            .find(|slot| {
+                slot["graph"] == graph
+                    && slot["subject"] == subject
+                    && slot["predicate"] == seeds::vocab::term::assigned_to()
+            })
+            .expect("competing assignees must be a decision slot");
+        assert_eq!(assignee["max_count"], 1);
+        assert_eq!(
+            assignee["ours"],
+            json!([format!("<{}>", seeds::vocab::principal_iri("a"))])
+        );
+        assert_eq!(
+            assignee["theirs"],
+            json!([format!("<{}>", seeds::vocab::principal_iri("b"))])
+        );
+        let decisions: Vec<Value> = conflicts
+            .iter()
+            .map(|slot| {
+                assert_eq!(slot["graph"], graph);
+                let subject = slot["subject"].as_str().unwrap();
+                let subject = subject
+                    .strip_prefix('<')
+                    .and_then(|s| s.strip_suffix('>'))
+                    .expect("portable decisions require a named subject IRI");
+                assert!(slot["predicate"].is_string(), "{slot}");
+                json!({"graph":slot["graph"], "subject":subject,
+                    "predicate":slot["predicate"], "choice":"theirs"})
+            })
+            .collect();
+        let path = f.root.path().join("decisions.json");
+        private_json(
+            &path,
+            &json!({"version":1,"plan_digest":preview["plan"]["plan_digest"],
+                "reviewer":"fixture-reviewer","decisions":decisions}),
+        );
+        let (exit, merged) = f.call_named(
+            &[
+                "merge",
+                "--timestamp",
+                TIME,
+                "--decisions",
+                path.to_str().unwrap(),
+            ],
+            "b",
+        );
+        assert_eq!(exit, 0, "{merged}");
+        assert_eq!(merged["outcome"], "OK", "{merged}");
+        for phase in ["receive_tx", "decide_tx"] {
+            assert!(
+                merged["receipt"][phase]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tx| tx.as_i64().unwrap() > 0),
+                "{merged}"
+            );
+        }
         assert_eq!(f.seed("Z").assignee.as_deref(), Some("b"));
+        let store = Store::open_cold_read_only(&f.home()).unwrap();
+        let g = store.committed_graph_id(graph).unwrap().unwrap();
+        let values: Vec<_> = store
+            .entity_facts_in_graph(
+                store
+                    .lookup(&seeds::vocab::item_iri(&f.seed("Z").id))
+                    .unwrap()
+                    .unwrap(),
+                g,
+            )
+            .unwrap()
+            .into_iter()
+            .filter(|fact| {
+                format!("<{}>", store.resolve(fact.entity).unwrap()) == subject
+                    && store.resolve(fact.attribute).unwrap() == seeds::vocab::term::assigned_to()
+            })
+            .map(|fact| match fact.value {
+                TermValue::Ref(id) => store.resolve(id).unwrap(),
+                value => panic!("assignee must be an IRI: {value:?}"),
+            })
+            .collect();
+        assert_eq!(values, vec![seeds::vocab::principal_iri("b")]);
     }
 }
 #[test]
@@ -433,7 +517,7 @@ fn descriptor_mismatches_refuse_without_writes() {
 }
 
 #[test]
-#[ignore = "awaiting upstream Quipu stored-declaration integrity fix and a new release pin"]
+#[ignore = "pinned release"]
 fn edited_carried_declaration_must_refuse_admission() {
     for graph in graphs() {
         let f = Fixture::new(graph);
@@ -454,7 +538,11 @@ c.commit()
         let before = f.hash();
         let (exit, value) = f.call_named(&["merge", "--timestamp", TIME], "a");
         eprintln!("forged probe home before={before} after={}", f.hash());
-        assert_ne!(exit, 0, "edited declaration admitted: {value}");
+        assert_eq!(exit, 43, "{value}");
+        assert_eq!(
+            value["error"]["code"], "declaration-binding-mismatch",
+            "{value}"
+        );
         assert_eq!(f.hash(), before);
     }
 }
@@ -497,6 +585,9 @@ fn check_shape_drift_or_stale_owner(drift: bool) {
         let before = f.hash();
         let (exit, value) = f.call_named(&["merge", "--timestamp", TIME], "a");
         assert_ne!(exit, 0, "{value}");
+        if drift {
+            assert_eq!(value["error"]["code"], "shape-pin-drift", "{value}");
+        }
         assert_eq!(f.hash(), before);
     }
 }
@@ -508,7 +599,7 @@ fn stale_owner_refuses_atomically() {
 }
 
 #[test]
-#[ignore = "awaiting upstream Quipu carried-shape integrity fix and a new release pin"]
+#[ignore = "pinned release"]
 fn shape_drift_refuses_atomically() {
     check_shape_drift_or_stale_owner(true);
 }

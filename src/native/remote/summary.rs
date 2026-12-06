@@ -1,4 +1,4 @@
-//! Indexed summaries: no ledger snapshot, seed body or comment materialization.
+//! Scoped summaries with bounded full-fact reuse for small listings.
 use super::*;
 use crate::engine::{self, Activity, Count, CountReq, Filter, Stats, StatsReq};
 
@@ -402,12 +402,16 @@ impl RemoteBackend {
         } else {
             subjects.extend(req.filter.ids.iter().map(|id| vocab::item_iri(id)));
         }
+        // Small cohorts fit in one bounded full-fact read, so reuse those
+        // facts for filtering and the page rather than fetching metadata first.
+        const FULL_FACT_CANDIDATE_LIMIT: usize = 50;
         // A listing that takes everything (limit 0, no offset) reads every
         // candidate's full facts for its page anyway. Filter and sort on those
         // full facts directly instead of reading the metadata first: the full
         // facts hold every predicate the metadata read selects, so the same
         // seeds match in the same order (aegis-ek4.1: ~10s of an export).
-        if req.limit == Some(0) && req.offset == 0 {
+        if subjects.len() <= FULL_FACT_CANDIDATE_LIMIT || (req.limit == Some(0) && req.offset == 0)
+        {
             let has_ephemeral = self.ephemeral_may_hold_facts()?;
             let full = self.full_snapshot(&subjects.iter().collect::<Vec<_>>(), has_ephemeral)?;
             let mut page = engine::list_matches_page(req, &full)?;

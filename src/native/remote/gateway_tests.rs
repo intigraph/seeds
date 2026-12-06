@@ -552,7 +552,7 @@ fn an_unusable_stats_refuses_before_anything_is_signed() {
 
 #[test]
 fn lost_message_response_resolves_original_binding_without_replaying_update() {
-    use crate::message::{binding_graph, message_id, window_graph, Message};
+    use crate::message::{message_id, window_graph, Message};
     let graph = "https://example.org/project/mail";
     let first_at = "2026-11-01T23:59:59Z";
     let retry_at = "2026-11-02T00:00:01Z";
@@ -569,11 +569,6 @@ fn lost_message_response_resolves_original_binding_without_replaying_update() {
     };
     let old = window_graph(graph, first_at).unwrap();
     let new = window_graph(graph, retry_at).unwrap();
-    let bg = binding_graph(graph);
-    let graphs =
-        json!({"graphs":[{"iri":new},{"iri":provenance_graph(&new)},{"iri":bg}]}).to_string();
-    let binding =
-        json!({"results":{"bindings":[{"window":{"type":"uri","value":old}}]}}).to_string();
     let facts: Vec<_> = original
         .facts()
         .into_iter()
@@ -586,21 +581,14 @@ fn lost_message_response_resolves_original_binding_without_replaying_update() {
                 }
                 _ => panic!("unexpected fixture fact"),
             };
-            json!({"p":{"type":"uri","value":p},"o":value})
+            json!({"window":{"type":"uri","value":old},"p":{"type":"uri","value":p},"o":value})
         })
         .collect();
     let body = json!({"results":{"bindings":facts}}).to_string();
     for outcome in ["present", "absent", "unreadable"] {
-        let mut replies = vec![
-            (200, "ok"),
-            (200, Box::leak(graphs.clone().into_boxed_str()) as &str),
-            (502, "lost"),
-        ];
+        let mut replies = vec![(200, "ok"), (502, "lost")];
         match outcome {
-            "present" => replies.extend([
-                (200, Box::leak(binding.clone().into_boxed_str()) as &str),
-                (200, Box::leak(body.clone().into_boxed_str()) as &str),
-            ]),
+            "present" => replies.extend([(200, Box::leak(body.clone().into_boxed_str()) as &str)]),
             "absent" => replies.push((200, r#"{"results":{"bindings":[]}}"#)),
             _ => replies.push((408, "unreadable")),
         }
@@ -628,9 +616,9 @@ fn lost_message_response_resolves_original_binding_without_replaying_update() {
                 .count(),
             1
         );
-        assert!(requests[3].contains("message-bindings"));
+        assert!(requests[2].contains("message-bindings"));
         if outcome == "present" {
-            assert!(requests[4].contains("2026-W44"));
+            assert!(requests[2].contains("OPTIONAL"));
         }
     }
 }

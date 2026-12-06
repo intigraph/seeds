@@ -615,6 +615,17 @@ impl Backend for QuipuBackend {
             .ok_or_else(|| SdError::failed(format!("message {id} in {window} is malformed")))
     }
 
+    fn message_ack(&mut self, ctx: &Ctx, window: &str, id: &str, recipient: &str) -> Result<bool> {
+        crate::message::validate_ack(&self.graph_iri, window, id, recipient)?;
+        let Some(message) = self.message_in_window(window, id)? else {
+            return Ok(false);
+        };
+        if message.recipient != recipient {
+            return Ok(false);
+        }
+        self.message_mark_read(ctx, window, id)
+    }
+
     fn message_mark_read(&mut self, ctx: &Ctx, window: &str, id: &str) -> Result<bool> {
         if !self.writable {
             return Err(SdError::failed(

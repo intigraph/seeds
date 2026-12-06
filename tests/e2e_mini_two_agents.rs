@@ -386,11 +386,11 @@ fn competing_claim_refuses_atomically_and_decisions_resolve() {
         let store = Store::open_cold_read_only(&f.home()).unwrap();
         let g = store.committed_graph_id(graph).unwrap().unwrap();
         let values: Vec<_> = store
-            .facts_as_of_in_graph(
-                &quipu::store::AsOf {
-                    tx: None,
-                    valid_at: None,
-                },
+            .entity_facts_in_graph(
+                store
+                    .lookup(&seeds::vocab::item_iri(&f.seed("Z").id))
+                    .unwrap()
+                    .unwrap(),
                 g,
             )
             .unwrap()

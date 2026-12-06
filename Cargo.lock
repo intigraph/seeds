@@ -2144,9 +2144,8 @@ dependencies = [
 
 [[package]]
 name = "quipu-ai"
-version = "0.19.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c5948d25370b1dd6dd2dfcbf55822dc85aa176ff302b4d0ca2b4055c8d7c102"
+version = "0.19.12"
+source = "git+https://github.com/intigraph/quipu?rev=671c7f541263292edfb378e11712c4d6ef1eb2cf#671c7f541263292edfb378e11712c4d6ef1eb2cf"
 dependencies = [
  "base64 0.22.1",
  "bigdecimal",
@@ -2186,6 +2185,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml 0.8.23",
+ "url",
  "yaml-rust2",
 ]
 

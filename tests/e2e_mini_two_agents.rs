@@ -492,7 +492,11 @@ c.commit()
         let before = f.hash();
         let (exit, value) = f.call_named(&["merge", "--timestamp", TIME], "a");
         eprintln!("forged probe home before={before} after={}", f.hash());
-        assert_ne!(exit, 0, "edited declaration admitted: {value}");
+        assert_eq!(exit, 43, "{value}");
+        assert_eq!(
+            value["error"]["code"], "declaration-binding-mismatch",
+            "{value}"
+        );
         assert_eq!(f.hash(), before);
     }
 }
@@ -535,6 +539,9 @@ fn check_shape_drift_or_stale_owner(drift: bool) {
         let before = f.hash();
         let (exit, value) = f.call_named(&["merge", "--timestamp", TIME], "a");
         assert_ne!(exit, 0, "{value}");
+        if drift {
+            assert_eq!(value["error"]["code"], "shape-pin-drift", "{value}");
+        }
         assert_eq!(f.hash(), before);
     }
 }

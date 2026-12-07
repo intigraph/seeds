@@ -361,8 +361,17 @@ fn external_status_changes_never_hide_default_open_items() {
     check(&store, 1, "external irregular status");
 }
 
+fn assert_declared_read_agent(request: &str) {
+    let expected = crate::native::provenance::declared_agent_from(|key| std::env::var(key).ok())
+        .map(|agent| agent.to_ascii_lowercase());
+    let actual = request
+        .lines()
+        .find_map(|line| line.strip_prefix("x-quipu-agent: ").map(str::trim));
+    assert_eq!(actual, expected.as_deref(), "{request}");
+}
+
 #[test]
-fn signed_identity_checks_binding_and_never_sends_declared_actor() {
+fn signed_identity_checks_binding_and_preserves_declared_attribution() {
     for mutation in [
         "valid",
         "wrong_key",
@@ -449,7 +458,11 @@ fn signed_identity_checks_binding_and_never_sends_declared_actor() {
         assert!(requests[2].starts_with("post /identity "));
         for (index, request) in requests.into_iter().enumerate().skip(1) {
             assert_eq!(request.contains("x-quipu-attestation:"), index != 1);
-            assert!(!request.contains("x-quipu-agent:"));
+            if index == 1 {
+                assert_declared_read_agent(&request);
+            } else {
+                assert!(!request.contains("x-quipu-agent:"));
+            }
             assert!(!request.contains("x-quipu-session:"));
             assert!(!request.contains("authorization:"));
         }
@@ -698,7 +711,7 @@ fn signed_reads_declare_source_and_operation_but_never_the_actor() {
             request.contains(&format!("x-quipu-operation: {operation}\r\n")),
             "{request}"
         );
-        assert!(!request.contains("x-quipu-agent:"), "{request}");
+        assert_declared_read_agent(request);
         assert!(!request.contains("x-quipu-session:"), "{request}");
         assert!(!request.contains("authorization:"), "{request}");
     }

@@ -196,10 +196,14 @@ Each message includes its actual `window` for acknowledgement. A page with
 `has_more: true` is successful and explicitly bounded; `total` counts all
 matching unread messages in the declared scope.
 
-The remote inbox uses one query for the count and bounded message facts.
-Truncated facts, absent counts, inconsistent page coverage and malformed
-messages fail the read without an unbounded traversal fallback. The remote
-query has a 4096 fact-row ceiling; larger pages must use a smaller limit.
+The remote inbox matches unread subjects once, sharing that result for the
+count and oldest-first page, then reads facts with explicit window/subject
+bindings. Both queries declare only the admitted TTL windows as their named
+dataset. Each query has a 4096-row sentinel ceiling: reaching it or receiving
+truncated evidence fails the read, including when the matching inbox itself
+reaches that ceiling. Inconsistent page coverage and malformed messages also
+fail without a traversal fallback. A smaller limit can reduce payload size.
+The two reads are not an atomic snapshot; concurrent changes can fail validation.
 Existing `msg list` and `count` retain their output contracts.
 
 `sd msg ack ID --to reader --window WINDOW --json` performs one conditional

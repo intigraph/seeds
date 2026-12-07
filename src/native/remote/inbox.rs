@@ -29,6 +29,13 @@ pub(super) fn collect(
         .map(|w| format!("<{w}>"))
         .collect::<Vec<_>>()
         .join(" ");
+    let dataset = windows
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|w| format!("FROM NAMED <{w}>"))
+        .collect::<Vec<_>>()
+        .join(" ");
     let s = vocab::SCHEMA;
     let cutoff = since
         .map(|at| {
@@ -42,7 +49,9 @@ pub(super) fn collect(
     let pattern = format!("VALUES ?window {{ {values} }} GRAPH ?window {{ ?m a <{s}Message> ; <{s}recipient> <{}> ; <{s}dateSent> ?sent . {cutoff} FILTER NOT EXISTS {{ ?m <{s}dateRead> ?read . FILTER(isLiteral(?read)) }} }}", vocab::principal_iri(recipient));
     // Share the matching work between the count and page. A sentinel cap
     // prevents a partial match set from becoming an understated total.
-    let query = format!("SELECT DISTINCT ?window ?m ?sent WHERE {{ {pattern} }} LIMIT {FACT_CAP}");
+    let query = format!(
+        "SELECT DISTINCT ?window ?m ?sent {dataset} WHERE {{ {pattern} }} LIMIT {FACT_CAP}"
+    );
     let (matches, truncated) = select(&query)?;
     if truncated || matches.len() >= FACT_CAP {
         return Err(SdError::failed("incomplete inbox match coverage"));
@@ -85,7 +94,7 @@ pub(super) fn collect(
         .map(|((w, m), _)| format!("(<{w}> <{m}>)"))
         .collect::<Vec<_>>()
         .join(" ");
-    let query = format!("SELECT ?window ?m ?p ?o WHERE {{ VALUES (?window ?m) {{ {bindings} }} GRAPH ?window {{ ?m ?p ?o }} }} LIMIT {FACT_CAP}");
+    let query = format!("SELECT ?window ?m ?p ?o {dataset} WHERE {{ VALUES (?window ?m) {{ {bindings} }} GRAPH ?window {{ ?m ?p ?o }} }} LIMIT {FACT_CAP}");
     let (rows, truncated) = select(&query)?;
     if truncated || rows.len() >= FACT_CAP {
         return Err(SdError::failed("incomplete inbox fact coverage"));
@@ -228,7 +237,7 @@ mod tests {
                 |query| {
                     calls += 1;
                     assert!(query.contains("LIMIT 4096"));
-                    spargebra::Query::parse(query, None).unwrap();
+                    spargebra::SparqlParser::new().parse_query(query).unwrap();
                     if calls == 1 {
                         assert_eq!(query.matches("recipient>").count(), 1);
                         let mut matched: Rows = [&later, &m]
@@ -286,6 +295,140 @@ mod tests {
                 assert!(result.is_err(), "{mode}");
             }
         }
+    }
+
+    #[test]
+    fn inbox_payload_work_is_independent_of_unrelated_graphs() {
+        use quipu::{Datum, Op, Store, Value};
+        let project = "https://example.org/mail";
+        let mut messages = Vec::new();
+        for day in ["2026-10-31", "2026-11-02"] {
+            for n in 0..5 {
+                let mut m = message();
+                m.sent_at = format!("{day}T00:00:0{n}Z");
+                m.id = message_id(None, "reader", &m.sent_at, &m.text);
+                messages.push(m);
+            }
+        }
+        let m = &messages[5];
+        let windows: Vec<_> = messages
+            .iter()
+            .map(|m| window_graph(project, &m.sent_at).unwrap())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let w = window_graph(project, &m.sent_at).unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        let mut fixtures: Vec<_> = messages
+            .iter()
+            .map(|m| {
+                (
+                    window_graph(project, &m.sent_at).unwrap(),
+                    crate::message::message_iri(&m.id),
+                    m.facts(),
+                )
+            })
+            .collect();
+        fixtures.push((
+            "urn:unrelated".into(),
+            "urn:noise".into(),
+            (0..12000)
+                .map(|n| (format!("urn:noise:p{n}"), Obj::Str("noise".into())))
+                .collect(),
+        ));
+        for (graph, iri, facts) in fixtures {
+            let graph = store.graph_create(&graph).unwrap();
+            let entity = store.intern(&iri).unwrap();
+            let facts: Vec<_> = facts
+                .into_iter()
+                .map(|(p, o)| {
+                    let attribute = store.intern(&p).unwrap();
+                    let value = match o {
+                        Obj::Iri(i) => Value::Ref(store.intern(&i).unwrap()),
+                        Obj::Str(s) => Value::Str(s),
+                        Obj::Typed { lexical, datatype } => Value::Typed { lexical, datatype },
+                        _ => panic!("unexpected fixture value"),
+                    };
+                    Datum {
+                        entity,
+                        attribute,
+                        value,
+                        op: Op::Assert,
+                        valid_from: "2026-01-01T00:00:00Z".into(),
+                        valid_to: None,
+                    }
+                })
+                .collect();
+            store
+                .transact_to_graph(&facts, "2026-01-01T00:00:00Z", None, None, graph)
+                .unwrap();
+        }
+        let mut work = 0;
+        let page = collect(project, &windows, "reader", Some(&m.sent_at), 1, |q| {
+            assert_eq!(q.matches("FROM NAMED").count(), 2);
+            let response =
+                quipu::mcp::tool_query(&store, &json!({"query":q,"execution_profile":true}))
+                    .unwrap();
+            let operators = response["execution_profile"]["operators"]
+                .as_array()
+                .unwrap();
+            work += operators
+                .iter()
+                .filter(|op| op["operator"] == "bgp")
+                .map(|op| op["output_rows_sum"].as_u64().unwrap())
+                .sum::<u64>();
+            let rows = response["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    row.as_object()
+                        .unwrap()
+                        .iter()
+                        .map(|(k, v)| {
+                            let value = v.as_str().unwrap().to_string();
+                            let obj = if value.starts_with("https://") {
+                                Obj::Iri(value)
+                            } else {
+                                Obj::Str(value)
+                            };
+                            (k.clone(), obj)
+                        })
+                        .collect()
+                })
+                .collect();
+            Ok((rows, response["truncated"].as_bool().unwrap_or(false)))
+        })
+        .unwrap();
+        assert_eq!(page.total, 5);
+        assert_eq!(page.messages, vec![(w.clone(), m.clone())]);
+        eprintln!("inbox BGP rows across both queries: {work}");
+        assert!(work <= 200);
+        // Equal identifiers in different windows remain an ambiguity.
+        let mut other = m.clone();
+        other.sent_at = "2026-10-31T00:00:00Z".into();
+        let other_window = window_graph(project, &other.sent_at).unwrap();
+        let matches: Rows = [(&w, m), (&other_window, &other)]
+            .into_iter()
+            .map(|(w, m)| {
+                BTreeMap::from([
+                    ("window".into(), Obj::Iri(w.clone())),
+                    ("m".into(), Obj::Iri(crate::message::message_iri(&m.id))),
+                    ("sent".into(), Obj::Str(m.sent_at.clone())),
+                ])
+            })
+            .collect();
+        let mut calls = 0;
+        assert!(collect(project, &windows, "reader", None, 2, |_| {
+            calls += 1;
+            if calls == 1 {
+                return Ok((matches.clone(), false));
+            }
+            let mut facts = rows(&w, m);
+            facts.extend(rows(&other_window, &other));
+            Ok((facts, false))
+        })
+        .is_err());
     }
 
     #[test]

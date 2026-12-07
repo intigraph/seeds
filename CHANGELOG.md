@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.36.1] - 2026-12-07
+
+### Fixed
+
+- *(inbox)* Restrict payload queries to admitted message windows (#436) ([1b49997](https://github.com/scbrown/seeds/commit/1b49997bc106f67189e3f1c3d83f94f550c3e7fc))
+
+### Perf
+
+- *(inbox)* Share count and page matching; bind payload lookup (#438) ([3ac8154](https://github.com/scbrown/seeds/commit/3ac8154005bb386daa0f9fe725ac74cc724fb498))
+
 ## [0.36.0] - 2026-12-07
 
 ### Added

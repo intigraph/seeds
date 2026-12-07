@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-07
+
+### Added
+
+- *(msg)* Bounded counted inbox, two-call send, recipient-guarded ACK (#435) ([7c87d42](https://github.com/scbrown/seeds/commit/7c87d425cf2fb5ab80a05c2d560d6fe04c82325a))
+
+### Perf
+
+- *(search)* One bounded query, client deadline, no retry (#433) ([b847488](https://github.com/scbrown/seeds/commit/b847488c6fad6b8536fc003e84e87418fd16fbd3))
+
 ## [0.35.8] - 2026-12-06
 
 ### Perf

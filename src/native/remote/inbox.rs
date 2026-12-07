@@ -294,7 +294,7 @@ mod tests {
             .collect();
         let w = window_graph(project, &m.sent_at).unwrap();
         let mut query = String::new();
-        let mut data = rows(&w, &m);
+        let mut data = rows(&w, m);
         data.push(BTreeMap::from([("n".into(), Obj::Int(5))]));
         collect(project, &windows, "reader", Some(&m.sent_at), 1, |q| {
             query = q.into();

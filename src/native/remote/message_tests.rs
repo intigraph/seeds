@@ -246,7 +246,7 @@ fn committed_message_with_lost_response_is_not_written_again() {
     let base = server.base.clone();
     let proxy = std::thread::spawn(move || {
         let mut updates = 0;
-        for _ in 0..5 {
+        for _ in 0..3 {
             let (stream, _) = crate::native::test_tcp::accept_until(
                 &listener,
                 std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -355,4 +355,39 @@ fn live_window_registry_refuses_unknown_coverage_and_keeps_old_windows() {
         {"iri": format!("{project}/messages/2026-W02"), "source": "attachment", "lifecycle": null},
         {"iri": "https://example.org/foreign/messages/2026-W03", "source": null, "lifecycle": null}]});
     assert_eq!(live_message_windows(project, &registry).unwrap(), vec![old]);
+}
+
+#[test]
+fn remote_bounded_inbox_and_atomic_recipient_ack() {
+    let Some(server) = super::tests::quipu_server() else {
+        return;
+    };
+    let graph = "https://example.org/project/counted-mail";
+    let mut b = RemoteBackend::connect(&server.base, graph, None, None, &[]).unwrap();
+    let (ctx, m) = candidate("2026-11-24T12:00:00Z", "counted");
+    let window = window_graph(graph, &ctx.now).unwrap();
+    send_checked(&mut b, &ctx, &window, &m, "test");
+    let page = b
+        .message_inbox(std::slice::from_ref(&window), "reader", None, 1)
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.messages, vec![(window.clone(), m.clone())]);
+    match b.message_ack(&ctx, &window, &m.id, "other") {
+        Ok(changed) => assert!(!changed),
+        Err(e) => assert_eq!(e.kind, ErrorKind::Indeterminate),
+    }
+    assert_eq!(
+        b.message_inbox(std::slice::from_ref(&window), "reader", None, 1)
+            .unwrap()
+            .total,
+        1
+    );
+    match b.message_ack(&ctx, &window, &m.id, "reader") {
+        Ok(changed) => assert!(changed),
+        Err(e) => assert_eq!(e.kind, ErrorKind::Indeterminate),
+    }
+    assert_eq!(
+        b.message_inbox(&[window], "reader", None, 1).unwrap().total,
+        0
+    );
 }

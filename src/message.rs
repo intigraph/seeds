@@ -49,6 +49,45 @@ pub struct Listing {
     pub warnings: Vec<String>,
 }
 
+/// A bounded unread page and the total matching messages in its scope.
+#[derive(Debug, Default)]
+pub struct Inbox {
+    pub messages: Vec<(String, Message)>,
+    pub total: usize,
+}
+
+/// Validate exact ACK targets before interpolating them into a query.
+pub fn validate_ack(
+    project: &str,
+    window: &str,
+    id: &str,
+    recipient: &str,
+) -> crate::error::Result<()> {
+    let suffix = id.strip_prefix("msg-").unwrap_or("");
+    if !is_window_of(project, window)
+        || suffix.len() != 20
+        || !suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        || recipient.is_empty()
+    {
+        return Err(crate::error::SdError::usage("invalid message ACK target"));
+    }
+    Ok(())
+}
+
+/// Keep both query size and returned payload bounded.
+pub fn validate_inbox(
+    windows: &[String],
+    recipient: &str,
+    limit: usize,
+) -> crate::error::Result<()> {
+    if recipient.is_empty() || !(1..=50).contains(&limit) || windows.len() > 64 {
+        return Err(crate::error::SdError::usage(
+            "inbox requires a recipient, limit 1..50 and at most 64 windows",
+        ));
+    }
+    Ok(())
+}
+
 fn schema(local: &str) -> String {
     format!("{}{local}", vocab::SCHEMA)
 }

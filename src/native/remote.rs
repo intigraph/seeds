@@ -59,6 +59,7 @@ mod gateway_tests;
 mod graph_sets;
 mod handshake;
 pub mod history;
+mod inbox;
 mod message_listing;
 #[cfg(test)]
 mod message_tests;
@@ -377,6 +378,7 @@ pub struct RemoteBackend {
     /// kept for the commit that follows it in the same command (see
     /// [`ItemRead`]). A commit takes it; it is never read twice.
     last_items: std::cell::RefCell<Option<ItemRead>>,
+    sent_receipt: Option<(String, crate::message::Message)>,
     /// Refuse, unsent, a write request larger than this many bytes.
     /// Scoped to one search call; never a cached readiness observation.
     require_substring: std::cell::Cell<bool>,
@@ -821,6 +823,7 @@ impl RemoteBackend {
             ephemeral_registered: false,
             ephemeral_seen: std::cell::Cell::new(false),
             last_items: std::cell::RefCell::new(None),
+            sent_receipt: None,
             require_substring: std::cell::Cell::new(false),
             search_deadline: std::cell::Cell::new(None),
             max_write_bytes: super::config::DEFAULT_MAX_WRITE_BYTES,
@@ -2296,22 +2299,11 @@ impl Backend for RemoteBackend {
                 problems.join("; ")
             )));
         }
-        // Register the window and its provenance side graph first: a WHERE
-        // only sees registered graphs, so the absence guard below would pass
-        // vacuously on an unregistered window.
+        self.sent_receipt = None;
+        // The update registers every graph it asserts into. Its absence guard
+        // sees an existing registered binding, including a prior week's delivery.
         let pg = provenance_graph(window);
         let bg = crate::message::binding_graph(&self.graph);
-        let existing = self.graph_iris();
-        for g in [window.to_string(), pg.clone(), bg.clone()] {
-            if !existing.as_ref().is_some_and(|e| e.contains(&g)) {
-                self.post(
-                    "/graph/create",
-                    "application/json",
-                    &json!({ "graph": g }).to_string(),
-                    true,
-                )?;
-            }
-        }
         let iri = crate::message::message_iri(&message.id);
         let write_iri = format!(
             "urn:seeds:write:{}",
@@ -2359,8 +2351,11 @@ impl Backend for RemoteBackend {
             Ok(body) => match update_report(&body) {
                 // asserted > 0 exactly when the absence guard matched.
                 Some((changed, tx)) => {
-                    match self.message_receipt(&message.id) {
-                        Ok(Some((_, original))) if original.same_delivery(message) => Ok((changed > 0, tx.unwrap_or(0))),
+                    match self.delivery_receipt(&message.id) {
+                        Ok(Some((window, original))) if original.same_delivery(message) => {
+                            self.sent_receipt = Some((window, original));
+                            Ok((changed > 0, tx.unwrap_or(0)))
+                        },
                         Ok(Some(_)) => Err(SdError::conflict("delivery key is already bound to a different message")),
                         other => Err(SdError::new(ErrorKind::Indeterminate, format!(
                             "message update returned but original delivery binding is unverified ({other:?}); do not assume delivery"))),
@@ -2378,8 +2373,9 @@ impl Backend for RemoteBackend {
             Err((false, e)) => Err(e),
             Err((true, e)) => {
                 // The request may have landed: look before saying anything.
-                match self.message_receipt(&message.id) {
-                    Ok(Some((_, original))) if original.same_delivery(message) => {
+                match self.delivery_receipt(&message.id) {
+                    Ok(Some((window, original))) if original.same_delivery(message) => {
+                        self.sent_receipt = Some((window, original));
                         eprintln!(
                             "sd: the server's response was lost ({}); a read-back shows the message landed",
                             e.message
@@ -2406,6 +2402,62 @@ impl Backend for RemoteBackend {
                     )),
                 }
             }
+        }
+    }
+
+    fn message_deliver(
+        &mut self,
+        ctx: &Ctx,
+        window: &str,
+        message: &crate::message::Message,
+        source: &str,
+    ) -> Result<(bool, u64, String, crate::message::Message)> {
+        let (written, tx) = self.message_send(ctx, window, message, source)?;
+        let (window, original) = self.sent_receipt.take().ok_or_else(|| {
+            SdError::new(ErrorKind::Indeterminate, "message receipt is unverified")
+        })?;
+        Ok((written, tx, window, original))
+    }
+
+    fn message_inbox(
+        &self,
+        windows: &[String],
+        recipient: &str,
+        since: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::message::Inbox> {
+        inbox::collect(&self.graph, windows, recipient, since, limit, |q| {
+            self.select_marked(q, None)
+        })
+    }
+
+    fn message_ack(&mut self, ctx: &Ctx, window: &str, id: &str, recipient: &str) -> Result<bool> {
+        crate::message::validate_ack(&self.graph, window, id, recipient)?;
+        let iri = crate::message::message_iri(id);
+        let s = vocab::SCHEMA;
+        let (p, o) = crate::message::read_fact(&ctx.now);
+        let update = format!("INSERT {{ GRAPH <{window}> {{ <{iri}> <{p}> {} }} }} WHERE {{ GRAPH <{window}> {{ <{iri}> a <{s}Message> ; <{s}recipient> <{}> . FILTER NOT EXISTS {{ <{iri}> <{s}dateRead> ?read }} }} }}", sparql_obj(&o), vocab::principal_iri(recipient));
+        let form = format!(
+            "update={}&actor={}&source={}",
+            form_encode(&update),
+            form_encode(&ctx.actor),
+            form_encode("sd msg ack")
+        );
+        match self.send("/update", "application/x-www-form-urlencoded", &form, true) {
+            Ok(body) => update_report(&body).map(|(n, _)| n > 0).ok_or_else(|| {
+                SdError::new(
+                    ErrorKind::Indeterminate,
+                    "server did not report the ACK affected count",
+                )
+            }),
+            Err((false, e)) => Err(e),
+            Err((true, e)) => Err(SdError::new(
+                ErrorKind::Indeterminate,
+                format!(
+                    "ACK outcome is UNKNOWN ({}); repeating the same ACK is safe",
+                    e.message
+                ),
+            )),
         }
     }
 

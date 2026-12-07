@@ -4,14 +4,6 @@ use super::*;
 type Rows = Vec<BTreeMap<String, Obj>>;
 const FACT_CAP: usize = 4096;
 
-fn number(value: Option<&Obj>) -> Option<usize> {
-    match value {
-        Some(Obj::Int(n)) => usize::try_from(*n).ok(),
-        Some(Obj::Str(n)) => n.parse().ok(),
-        _ => None,
-    }
-}
-
 pub(super) fn collect(
     project: &str,
     windows: &[String],
@@ -48,25 +40,61 @@ pub(super) fn collect(
         })
         .unwrap_or_default();
     let pattern = format!("VALUES ?window {{ {values} }} GRAPH ?window {{ ?m a <{s}Message> ; <{s}recipient> <{}> ; <{s}dateSent> ?sent . {cutoff} FILTER NOT EXISTS {{ ?m <{s}dateRead> ?read . FILTER(isLiteral(?read)) }} }}", vocab::principal_iri(recipient));
-    let query = format!("SELECT ?n ?window ?m ?p ?o WHERE {{ {{ SELECT (COUNT(*) AS ?n) WHERE {{ {{ SELECT DISTINCT ?window ?m WHERE {{ {pattern} }} }} }} }} UNION {{ {{ SELECT DISTINCT ?window ?m ?sent WHERE {{ {pattern} }} ORDER BY ?sent ?m ?window LIMIT {limit} }} GRAPH ?window {{ ?m ?p ?o }} }} }} LIMIT {FACT_CAP}");
+    // Share the matching work between the count and page. A sentinel cap
+    // prevents a partial match set from becoming an understated total.
+    let query = format!("SELECT DISTINCT ?window ?m ?sent WHERE {{ {pattern} }} LIMIT {FACT_CAP}");
+    let (matches, truncated) = select(&query)?;
+    if truncated || matches.len() >= FACT_CAP {
+        return Err(SdError::failed("incomplete inbox match coverage"));
+    }
+    let mut selected = BTreeMap::new();
+    for row in matches {
+        match (row.get("window"), row.get("m"), row.get("sent")) {
+            (Some(Obj::Iri(w)), Some(Obj::Iri(m)), Some(sent))
+                if windows.contains(w) && oxiri::Iri::parse(m.as_str()).is_ok() =>
+            {
+                let sent = match sent {
+                    Obj::Str(s) | Obj::Typed { lexical: s, .. } => s.clone(),
+                    _ => return Err(SdError::failed("invalid inbox sent time")),
+                };
+                selected
+                    .entry((w.clone(), m.clone()))
+                    .and_modify(|old: &mut String| {
+                        if sent < *old {
+                            *old = sent.clone();
+                        }
+                    })
+                    .or_insert(sent);
+            }
+            _ => return Err(SdError::failed("invalid inbox match row")),
+        }
+    }
+    let total = selected.len();
+    let mut page: Vec<_> = selected.into_iter().collect();
+    page.sort_by(|a, b| (&a.1, &a.0 .1, &a.0 .0).cmp(&(&b.1, &b.0 .1, &b.0 .0)));
+    page.truncate(limit);
+    if page.is_empty() {
+        return Ok(crate::message::Inbox {
+            messages: vec![],
+            total,
+        });
+    }
+    let expected: BTreeSet<_> = page.iter().map(|(key, _)| key.clone()).collect();
+    let bindings = page
+        .iter()
+        .map(|((w, m), _)| format!("(<{w}> <{m}>)"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let query = format!("SELECT ?window ?m ?p ?o WHERE {{ VALUES (?window ?m) {{ {bindings} }} GRAPH ?window {{ ?m ?p ?o }} }} LIMIT {FACT_CAP}");
     let (rows, truncated) = select(&query)?;
     if truncated || rows.len() >= FACT_CAP {
         return Err(SdError::failed("incomplete inbox fact coverage"));
     }
-    let mut total = None;
     let mut groups: BTreeMap<(String, String), Vec<Fact>> = BTreeMap::new();
     for row in rows {
-        if row.contains_key("n") {
-            if row.len() != 1 || total.is_some() {
-                return Err(SdError::failed("ambiguous inbox count"));
-            }
-            total =
-                Some(number(row.get("n")).ok_or_else(|| SdError::failed("invalid inbox count"))?);
-            continue;
-        }
         match (row.get("window"), row.get("m"), row.get("p"), row.get("o")) {
             (Some(Obj::Iri(w)), Some(Obj::Iri(m)), Some(Obj::Iri(p)), Some(o))
-                if windows.contains(w) =>
+                if expected.contains(&(w.clone(), m.clone())) =>
             {
                 groups
                     .entry((w.clone(), m.clone()))
@@ -76,8 +104,7 @@ pub(super) fn collect(
             _ => return Err(SdError::failed("invalid inbox fact row")),
         }
     }
-    let total = total.ok_or_else(|| SdError::failed("missing inbox count"))?;
-    if groups.len() != total.min(limit) {
+    if groups.len() != expected.len() {
         return Err(SdError::failed("inbox page disagrees with count"));
     }
     let mut messages = Vec::new();
@@ -174,33 +201,23 @@ mod tests {
     }
 
     #[test]
-    fn counted_inbox_is_one_bounded_query_and_rejects_partial_evidence() {
+    fn counted_inbox_shares_matching_and_binds_payload_subjects() {
         let project = "https://example.org/mail";
         let m = message();
         let w = window_graph(project, &m.sent_at).unwrap();
+        let mut later = m.clone();
+        later.id = "later".into();
+        later.sent_at = "2026-11-03T00:00:00Z".into();
         for mode in [
             "good",
-            "missing-count",
+            "empty",
             "short",
-            "truncated",
+            "truncated-match",
+            "truncated-facts",
             "foreign",
             "wrong-recipient",
+            "cap",
         ] {
-            let mut data = rows(&w, &m);
-            if mode == "wrong-recipient" {
-                let mut other = m.clone();
-                other.recipient = "elsewhere".into();
-                data = rows(&w, &other);
-            }
-            if mode == "foreign" {
-                data = rows("https://example.org/other/messages/2026-W45", &m);
-            }
-            if mode == "short" {
-                data.clear();
-            }
-            if mode != "missing-count" {
-                data.push(BTreeMap::from([("n".into(), Obj::Int(2))]));
-            }
             let mut calls = 0;
             let result = collect(
                 project,
@@ -210,17 +227,61 @@ mod tests {
                 1,
                 |query| {
                     calls += 1;
-                    assert!(query.contains("COUNT(*)"));
-                    assert!(query.contains("LIMIT 1"));
                     assert!(query.contains("LIMIT 4096"));
-                    Ok((data.clone(), mode == "truncated"))
+                    spargebra::Query::parse(query, None).unwrap();
+                    if calls == 1 {
+                        assert_eq!(query.matches("recipient>").count(), 1);
+                        let mut matched: Rows = [&later, &m]
+                            .into_iter()
+                            .map(|msg| {
+                                BTreeMap::from([
+                                    ("window".into(), Obj::Iri(w.clone())),
+                                    ("m".into(), Obj::Iri(crate::message::message_iri(&msg.id))),
+                                    ("sent".into(), Obj::Str(msg.sent_at.clone())),
+                                ])
+                            })
+                            .collect();
+                        if mode == "empty" {
+                            matched.clear();
+                        }
+                        if mode == "cap" {
+                            matched = vec![matched[0].clone(); FACT_CAP];
+                        }
+                        return Ok((matched, mode == "truncated-match"));
+                    }
+                    assert!(query.contains("VALUES (?window ?m)"));
+                    assert!(query.contains(&crate::message::message_iri(&m.id)));
+                    assert!(!query.contains(&crate::message::message_iri(&later.id)));
+                    assert!(!query.contains("recipient>"));
+                    let mut data = rows(&w, &m);
+                    if mode == "short" {
+                        data.clear();
+                    }
+                    if mode == "foreign" {
+                        data = rows("https://example.org/other/messages/2026-W45", &m);
+                    }
+                    if mode == "wrong-recipient" {
+                        let mut other = m.clone();
+                        other.recipient = "elsewhere".into();
+                        data = rows(&w, &other);
+                    }
+                    Ok((data, mode == "truncated-facts"))
                 },
             );
-            assert_eq!(calls, 1);
+            assert_eq!(
+                calls,
+                if matches!(mode, "empty" | "truncated-match" | "cap") {
+                    1
+                } else {
+                    2
+                }
+            );
             if mode == "good" {
                 let page = result.unwrap();
                 assert_eq!(page.total, 2);
                 assert_eq!(page.messages, vec![(w.clone(), m.clone())]);
+            } else if mode == "empty" {
+                assert_eq!(result.unwrap().total, 0);
             } else {
                 assert!(result.is_err(), "{mode}");
             }

@@ -386,12 +386,14 @@ mod tests {
                         .unwrap()
                         .iter()
                         .map(|(k, v)| {
-                            let value = v.as_str().unwrap().to_string();
-                            let obj = if value.starts_with("https://") {
-                                Obj::Iri(value)
-                            } else {
-                                Obj::Str(value)
-                            };
+                            let obj = term(v).unwrap_or_else(|| {
+                                let value = v.as_str().unwrap().to_string();
+                                if value.starts_with("http://") || value.starts_with("https://") {
+                                    Obj::Iri(value)
+                                } else {
+                                    Obj::Str(value)
+                                }
+                            });
                             (k.clone(), obj)
                         })
                         .collect()

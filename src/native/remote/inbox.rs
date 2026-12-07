@@ -298,6 +298,44 @@ mod tests {
     }
 
     #[test]
+    fn inbox_dataset_limits_graphs_and_preserves_boundary_checks() {
+        let project = "https://example.org/mail";
+        let m = message();
+        let first = window_graph(project, &m.sent_at).unwrap();
+        let second = window_graph(project, "2026-10-31T00:00:00Z").unwrap();
+        let windows = vec![first.clone(), second.clone(), first.clone()];
+        for cutoff in [m.sent_at.as_str(), "2026-11-02T00:00:01Z"] {
+            let mut calls = 0;
+            let result = collect(project, &windows, "reader", Some(cutoff), 2, |q| {
+                calls += 1;
+                assert_eq!(q.matches("FROM NAMED").count(), 2);
+                for w in [&first, &second] {
+                    assert_eq!(q.matches(&format!("FROM NAMED <{w}>")).count(), 1);
+                }
+                spargebra::SparqlParser::new().parse_query(q).unwrap();
+                if calls == 1 {
+                    assert!(q.contains(&format!("FILTER(?sent >= \"{cutoff}\"")));
+                    Ok((
+                        vec![BTreeMap::from([
+                            ("window".into(), Obj::Iri(first.clone())),
+                            ("m".into(), Obj::Iri(crate::message::message_iri(&m.id))),
+                            ("sent".into(), Obj::Str(m.sent_at.clone())),
+                        ])],
+                        false,
+                    ))
+                } else {
+                    Ok((rows(&first, &m), false))
+                }
+            });
+            if cutoff == m.sent_at {
+                assert_eq!(result.unwrap().messages, vec![(first.clone(), m.clone())]);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
     fn inbox_payload_work_is_independent_of_unrelated_graphs() {
         use quipu::{Datum, Op, Store, Value};
         let project = "https://example.org/mail";
@@ -387,7 +425,18 @@ mod tests {
                         .iter()
                         .map(|(k, v)| {
                             let obj = term(v).unwrap_or_else(|| {
-                                let value = v.as_str().unwrap().to_string();
+                                if let (Some(lexical), Some(datatype)) =
+                                    (v["value"].as_str(), v["datatype"].as_str())
+                                {
+                                    return Obj::Typed {
+                                        lexical: lexical.into(),
+                                        datatype: datatype.into(),
+                                    };
+                                }
+                                let value = v
+                                    .as_str()
+                                    .expect("fixture string or typed literal")
+                                    .to_string();
                                 if value.starts_with("http://") || value.starts_with("https://") {
                                     Obj::Iri(value)
                                 } else {

@@ -28,7 +28,9 @@ sd search "comment phrase" --full --all
   text says how many, and `--json` carries `hidden_closed_count`.
 - Takes the [list](list.md) filters (`-s`, `-t`, `--assignee`,
   `--unassigned`, `-l`, `-p`), `--sort`, and `--limit` (default 50, as br;
-  0 = all). A cut-short page says so.
+  0 = all) for local reads. Current remote reads default to 20, accept 1–100,
+  and refuse when more than that many identities match before filtering; see
+  [remote search bounds](../full-field-search.md). A cut-short local page says so.
 
 **`--json`**: br's envelope `{issues, hidden_closed_count, limit, offset,
 has_more}`, plus `total`. Routine mode adds `search_scope`, `search_notice` and

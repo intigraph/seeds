@@ -428,7 +428,7 @@ fn reads(b: &dyn Backend, c: &Ctx, n: &[String], all_ids: &[String], indexed: bo
                 offset,
                 reverse,
                 sort: Some(sort.into()),
-                limit: Some(5),
+                limit: Some(100),
                 ..Default::default()
             };
             out.push(match engine::search(b, &req, None) {
@@ -897,14 +897,14 @@ fn ready_refuses_a_seed_stored_under_a_non_canonical_iri() {
 }
 
 #[test]
-fn broad_full_search_uses_bounded_requests_and_matches_whole_snapshot() {
+fn broad_full_search_refuses_at_the_candidate_bound() {
     let indexed = std::env::var_os("SEEDS_TEST_QUIPU_INDEX_PREPARER").is_some();
     let Some(server) = quipu_server() else {
         eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER");
         return;
     };
     let graph = "https://seeds.local/project/broad-search";
-    let mut remote = RemoteBackend::connect(&server.base, graph, None, None, &[]).unwrap();
+    let remote = RemoteBackend::connect(&server.base, graph, None, None, &[]).unwrap();
     // Enough matching metadata to exceed the request budget when read as
     // small per-subject UNION batches, without large bodies or comments.
     for batch in 0..15 {
@@ -952,21 +952,14 @@ fn broad_full_search_uses_bounded_requests_and_matches_whole_snapshot() {
             eprintln!("unprepared broad full search refusal verified (all={all})");
             continue;
         }
-        let expected = engine::search(&Whole(&mut remote), &req, None).unwrap();
         let before = super::tests::seeds_queries(&server.base);
-        let actual = engine::search(&remote, &req, None).unwrap();
+        let error = engine::search(&remote, &req, None).unwrap_err();
         let calls = super::tests::seeds_queries(&server.base) - before;
-        eprintln!(
-            "full search (all={all}): {calls} upstream queries, {} matches, {} hidden closed",
-            actual.page.total, actual.hidden_closed
-        );
         assert!(
-            calls <= 20,
-            "broad full search made {calls} upstream queries"
+            error.message.contains("more than 25 matching identities"),
+            "{error}"
         );
-        assert_eq!(actual.page.total, if all { 3000 } else { 2250 });
-        assert_eq!(actual.hidden_closed, if all { 0 } else { 750 });
-        assert_eq!(output::search_json(&actual), output::search_json(&expected));
+        assert!(calls <= 3, "broad full search made {calls} queries");
     }
 }
 
@@ -1023,7 +1016,7 @@ fn search_shadowing_and_identifier_counts_match_effective_snapshot() {
             query: query.into(),
             full,
             all,
-            limit: Some(0),
+            limit: Some(100),
             ..Default::default()
         };
         if std::env::var_os("SEEDS_TEST_QUIPU_INDEX_PREPARER").is_none() {

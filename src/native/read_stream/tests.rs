@@ -235,7 +235,11 @@ fn large_signed_replica_read_latency() {
     let label = store.intern(&term::label()).unwrap();
     let blocker = store.intern(&term::blocked_on()).unwrap();
     let mut facts = Vec::new();
-    for n in 0..7000 {
+    let items: usize = std::env::var("SEEDS_PROFILE_ITEMS")
+        .ok()
+        .map(|v| v.parse().unwrap())
+        .unwrap_or(7000);
+    for n in 0..items {
         let entity = store
             .intern(&vocab::item_iri(&format!("sd-load-{n:05}")))
             .unwrap();
@@ -261,6 +265,33 @@ fn large_signed_replica_read_latency() {
             op: Op::Assert,
         }));
     }
+    let comments: usize = std::env::var("SEEDS_PROFILE_COMMENTS")
+        .ok()
+        .map(|v| v.parse().unwrap())
+        .unwrap_or(0);
+    let comment_on = store.intern(&term::comment_on()).unwrap();
+    let text = store.intern("https://schema.org/text").unwrap();
+    let parent = store.intern(&vocab::item_iri(&f.id)).unwrap();
+    for n in 0..comments {
+        let entity = store.intern(&format!("urn:test:comment:{n}")).unwrap();
+        for (attribute, value) in [
+            (comment_on, QValue::Ref(parent)),
+            (text, QValue::Str("Synthetic comment body ".repeat(16))),
+        ] {
+            facts.push(Datum {
+                entity,
+                attribute,
+                value,
+                valid_from: context().now,
+                valid_to: None,
+                op: Op::Assert,
+            });
+        }
+    }
+    eprintln!(
+        "qualification fixture: {items} items, {comments} comments, {} facts",
+        facts.len()
+    );
     f.source
         .store_mut()
         .transact_to_graph(&facts, &context().now, None, None, graph)
@@ -271,8 +302,15 @@ fn large_signed_replica_read_latency() {
         let request = f.request(&args);
         let challenges_before = f.challenge_calls;
         let started = Instant::now();
+        let capture = super::super::list_spans::ReaderCapture::new();
         let got = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
         let elapsed = started.elapsed();
+        eprintln!("{}", capture.line().unwrap_or_default());
+        drop(capture);
+        eprintln!(
+            "{}",
+            memory_line(&fs::read_to_string("/proc/self/status").unwrap())
+        );
         let cli = Cli::try_parse_from(args).unwrap();
         let expected = super::super::dispatch(&cli, &f.cfg, &context(), &mut f.source).unwrap();
         assert_eq!(got.result.stdout, expected.stdout);
@@ -1677,4 +1715,21 @@ fn debug_phases_off_omits_wire_fields_and_does_not_emit_json() {
     let cli = Cli::try_parse_from(["sd", "list"]).unwrap();
     assert!(read_diagnostic(&cli, &f.cfg, &context(), &f.config_path, false).is_err());
     assert!(debug_phases::last_line().is_none());
+}
+
+#[test]
+fn projected_list_uses_scoped_reads_at_the_proven_cut() {
+    let mut f = Fixture::new();
+    f.prove(1, 1);
+    let expected = engine::list(&f.source, &engine::ListReq::default(), None).unwrap();
+    for _ in 0..20 {
+        let span = super::super::list_spans::Span::new();
+        let actual = f.board.list(&engine::ListReq::default(), 2, 5000).unwrap();
+        assert_eq!(
+            crate::output::list_json(&actual.value),
+            crate::output::list_json(&expected)
+        );
+        let line = span.line();
+        assert!(line.contains("whole_query_calls=0"), "{line}");
+    }
 }

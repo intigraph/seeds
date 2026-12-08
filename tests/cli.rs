@@ -3186,7 +3186,6 @@ impl SlowSearchServer {
         let health = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (seen, halt) = (health.clone(), stop.clone());
-        let delayed_queries = Arc::new(AtomicUsize::new(0));
         let thread = std::thread::spawn(move || {
             while !halt.load(Ordering::SeqCst) {
                 let Some((mut stream, _)) = test_tcp::accept_until(
@@ -3198,7 +3197,6 @@ impl SlowSearchServer {
                     break;
                 };
                 let seen = seen.clone();
-                let delayed_queries = delayed_queries.clone();
                 std::thread::spawn(move || {
                     stream
                         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -3235,6 +3233,7 @@ impl SlowSearchServer {
                     stream.read_exact(&mut bytes[header_end..]).unwrap();
                     let response = if health_request {
                         seen.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_secs(19));
                         serde_json::json!({"status":"ok"})
                     } else if projection_request {
                         // No projections are configured in this slow-query
@@ -3243,13 +3242,11 @@ impl SlowSearchServer {
                     } else {
                         let request: Value = serde_json::from_slice(&bytes[header_end..]).unwrap();
                         let query = request["query"].as_str().unwrap();
-                        if delayed_queries.fetch_add(1, Ordering::SeqCst) < 4 {
-                            // Keep the initial peers admitted across the 30s
-                            // fence, independent of the number of vocabulary
-                            // probes. Each request stays below transport timeout.
-                            std::thread::sleep(std::time::Duration::from_secs(19));
-                        }
                         if query.starts_with("SELECT ?probe WHERE") {
+                            // Health and provenance together hold admission past
+                            // the 30s fence. Keep each request below its transport
+                            // timeout and search itself within its total deadline.
+                            std::thread::sleep(std::time::Duration::from_secs(19));
                             serde_json::json!({"results":{"bindings":[{"probe":{"type":"literal","value":"complete"}}]}})
                         } else if substring_contract && query.trim() == "ASK {}" {
                             serde_json::json!({"boolean":true})

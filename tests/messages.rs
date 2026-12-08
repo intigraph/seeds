@@ -377,3 +377,37 @@ fn messages_older_than_the_ttl_drop_out_of_live_reads_but_stay_stored() {
     // The expired message is still reachable by exact id.
     assert!(b.message_lookup(&[old_w], &old.id).unwrap().is_some());
 }
+
+#[test]
+fn bounded_inbox_counts_all_unread_and_ack_guards_the_recipient() {
+    let mut b = QuipuBackend::in_memory(GRAPH).unwrap();
+    let c = ctx("2026-11-02T04:00:00Z");
+    let w = window_graph(GRAPH, &c.now).unwrap();
+    let a = msg("page-a", "reader", &c.now, "first");
+    let z = msg("page-z", "reader", "2026-11-02T04:01:00Z", "second");
+    for m in [&a, &z, &msg("other", "elsewhere", &c.now, "private")] {
+        b.message_send(&c, &w, m, "test").unwrap();
+    }
+    let page = b
+        .message_inbox(std::slice::from_ref(&w), "reader", None, 1)
+        .unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.messages, vec![(w.clone(), a.clone())]);
+    assert!(!b.message_ack(&c, &w, &a.id, "elsewhere").unwrap());
+    assert_eq!(
+        b.message_inbox(std::slice::from_ref(&w), "reader", None, 1)
+            .unwrap()
+            .total,
+        2
+    );
+    assert!(b.message_ack(&c, &w, &a.id, "reader").unwrap());
+    assert!(!b
+        .message_ack(&ctx("2026-11-03T00:00:00Z"), &w, &a.id, "reader")
+        .unwrap());
+    let page = b
+        .message_inbox(std::slice::from_ref(&w), "reader", None, 1)
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.messages[0].1, z);
+    assert!(b.message_inbox(&[w], "reader", None, 0).is_err());
+}

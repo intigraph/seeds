@@ -25,3 +25,20 @@ whole-board scan. Historical reads retain the existing snapshot read-cost gate.
 The public synthetic demo and protocol contract live in Quipu's
 `docs/probes/pr-demos/substring-search/` and
 `docs/book/src/reference/substring-search.md`.
+
+Current remote searches read at most `limit + 1` distinct matching identities in
+one query, with `LIMIT` applied on the server. The default limit is 20 and the
+maximum is 100; zero is refused. Default and `--full` searches each use this cap.
+If more identities match, search reports `UNKNOWN` and the bound reached; narrow
+the terms or raise `--limit`. It does not enumerate the remaining matches.
+The cap precedes status and other eligibility filters. Refusing an overflowing
+candidate set preserves exact sorting, totals and hidden-closed counts on every
+successful response, rather than presenting partial counts as complete.
+
+All remote requests inside a search share a total client deadline of 5000 ms.
+`SEEDS_SEARCH_TIMEOUT_MS` accepts 1 through 9000 ms. Requests are never retried or
+widened during search; timeout and transport failures report `UNKNOWN` with the
+bound. The server's own deadline is unchanged. The current query still uses
+substring joins; the result cap bounds returned identities, not server scan work.
+The client deadline bounds waiting while field-selectable, graph-scoped indexed
+search remains an upstream requirement.

@@ -92,7 +92,7 @@ impl Span {
     }
 
     #[cfg(test)]
-    fn line(&self) -> String {
+    pub(super) fn line(&self) -> String {
         self.line_with(&self.phases.sample())
     }
 
@@ -200,6 +200,11 @@ impl ReaderCapture {
             pending: PENDING.with(|slot| slot.replace(None)),
         }
     }
+    #[cfg(test)]
+    pub(super) fn line(&self) -> Option<String> {
+        PENDING.with(|slot| slot.borrow().as_ref().map(|o| o.line.clone()))
+    }
+
     pub(super) fn finish(self, freshness: Freshness, wait_ms: u64, render_ms: u64) {
         if let Some(mut observation) = PENDING.with(|slot| slot.take()) {
             observation.line.push_str(&format!(

@@ -59,6 +59,7 @@ mod gateway_tests;
 mod graph_sets;
 mod handshake;
 pub mod history;
+mod inbox;
 mod message_listing;
 #[cfg(test)]
 mod message_tests;
@@ -377,9 +378,11 @@ pub struct RemoteBackend {
     /// kept for the commit that follows it in the same command (see
     /// [`ItemRead`]). A commit takes it; it is never read twice.
     last_items: std::cell::RefCell<Option<ItemRead>>,
+    sent_receipt: Option<(String, crate::message::Message)>,
     /// Refuse, unsent, a write request larger than this many bytes.
     /// Scoped to one search call; never a cached readiness observation.
     require_substring: std::cell::Cell<bool>,
+    search_deadline: std::cell::Cell<Option<std::time::Instant>>,
     max_write_bytes: usize,
     /// Refuse, unsent, a write nesting more guard clauses than this.
     max_write_clauses: usize,
@@ -820,7 +823,9 @@ impl RemoteBackend {
             ephemeral_registered: false,
             ephemeral_seen: std::cell::Cell::new(false),
             last_items: std::cell::RefCell::new(None),
+            sent_receipt: None,
             require_substring: std::cell::Cell::new(false),
+            search_deadline: std::cell::Cell::new(None),
             max_write_bytes: super::config::DEFAULT_MAX_WRITE_BYTES,
             max_write_clauses: super::config::DEFAULT_MAX_WRITE_CLAUSES,
             subject_page: SUBJECT_PAGE,
@@ -1030,9 +1035,30 @@ impl RemoteBackend {
         body: &str,
         auth: bool,
     ) -> std::result::Result<String, (bool, SdError)> {
+        let search_remaining = self
+            .search_deadline
+            .get()
+            .map(|deadline| {
+                deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .ok_or_else(|| {
+                        (
+                            false,
+                            SdError::failed(
+                                "UNKNOWN: remote search client deadline exhausted; no retry",
+                            ),
+                        )
+                    })
+            })
+            .transpose()?;
         #[cfg(unix)]
         if let Some(mode) = &self.graph_sets {
-            return if path == "/query" {
+            return if search_remaining.is_some() {
+                Err((
+                    false,
+                    SdError::refused("bounded search is unavailable for graph-set reads"),
+                ))
+            } else if path == "/query" {
                 mode.query(self, body).map_err(|e| (false, e))
             } else {
                 Err((
@@ -1097,7 +1123,9 @@ impl RemoteBackend {
             }
         }
         super::result::request_phase(matches!(path, "/update" | "/graph/create"));
-        let response = if matches!(path, "/query" | "/resolve")
+        let response = if let Some(remaining) = search_remaining {
+            req.timeout(remaining).send_string(body)
+        } else if matches!(path, "/query" | "/resolve")
             && !auth
             && super::config::background_reads()
         {
@@ -1131,7 +1159,7 @@ impl RemoteBackend {
             Ok(r) => r.into_string().map_err(|e| {
                 (
                     true,
-                    SdError::failed(format!("quipu {path}: reading the response: {e}")),
+                    SdError::failed(format!("{}quipu {path}: reading the response: {e}", if search_remaining.is_some() { "UNKNOWN: search client deadline/response failure; no retry: " } else { "" })),
                 )
             }),
             Err(ureq::Error::Status(400, r)) if require_substring => {
@@ -1142,6 +1170,10 @@ impl RemoteBackend {
                     Err((false, status_error(path, 400, &body)))
                 }
             }
+            Err(error) if search_remaining.is_some() => Err((false, SdError::failed(format!(
+                "UNKNOWN: remote search failed within client deadline ({} ms remaining at request start): {error}; no retry",
+                search_remaining.map_or(0, |remaining| remaining.as_millis())
+            )))),
             Err(ureq::Error::Transport(t)) => Err((true, transport(&self.base, &t))),
             // The server refused the body for its size before evaluating
             // it: definite, and the caller may split the write.
@@ -2267,22 +2299,11 @@ impl Backend for RemoteBackend {
                 problems.join("; ")
             )));
         }
-        // Register the window and its provenance side graph first: a WHERE
-        // only sees registered graphs, so the absence guard below would pass
-        // vacuously on an unregistered window.
+        self.sent_receipt = None;
+        // The update registers every graph it asserts into. Its absence guard
+        // sees an existing registered binding, including a prior week's delivery.
         let pg = provenance_graph(window);
         let bg = crate::message::binding_graph(&self.graph);
-        let existing = self.graph_iris();
-        for g in [window.to_string(), pg.clone(), bg.clone()] {
-            if !existing.as_ref().is_some_and(|e| e.contains(&g)) {
-                self.post(
-                    "/graph/create",
-                    "application/json",
-                    &json!({ "graph": g }).to_string(),
-                    true,
-                )?;
-            }
-        }
         let iri = crate::message::message_iri(&message.id);
         let write_iri = format!(
             "urn:seeds:write:{}",
@@ -2330,8 +2351,11 @@ impl Backend for RemoteBackend {
             Ok(body) => match update_report(&body) {
                 // asserted > 0 exactly when the absence guard matched.
                 Some((changed, tx)) => {
-                    match self.message_receipt(&message.id) {
-                        Ok(Some((_, original))) if original.same_delivery(message) => Ok((changed > 0, tx.unwrap_or(0))),
+                    match self.delivery_receipt(&message.id) {
+                        Ok(Some((window, original))) if original.same_delivery(message) => {
+                            self.sent_receipt = Some((window, original));
+                            Ok((changed > 0, tx.unwrap_or(0)))
+                        },
                         Ok(Some(_)) => Err(SdError::conflict("delivery key is already bound to a different message")),
                         other => Err(SdError::new(ErrorKind::Indeterminate, format!(
                             "message update returned but original delivery binding is unverified ({other:?}); do not assume delivery"))),
@@ -2349,8 +2373,9 @@ impl Backend for RemoteBackend {
             Err((false, e)) => Err(e),
             Err((true, e)) => {
                 // The request may have landed: look before saying anything.
-                match self.message_receipt(&message.id) {
-                    Ok(Some((_, original))) if original.same_delivery(message) => {
+                match self.delivery_receipt(&message.id) {
+                    Ok(Some((window, original))) if original.same_delivery(message) => {
+                        self.sent_receipt = Some((window, original));
                         eprintln!(
                             "sd: the server's response was lost ({}); a read-back shows the message landed",
                             e.message
@@ -2377,6 +2402,62 @@ impl Backend for RemoteBackend {
                     )),
                 }
             }
+        }
+    }
+
+    fn message_deliver(
+        &mut self,
+        ctx: &Ctx,
+        window: &str,
+        message: &crate::message::Message,
+        source: &str,
+    ) -> Result<(bool, u64, String, crate::message::Message)> {
+        let (written, tx) = self.message_send(ctx, window, message, source)?;
+        let (window, original) = self.sent_receipt.take().ok_or_else(|| {
+            SdError::new(ErrorKind::Indeterminate, "message receipt is unverified")
+        })?;
+        Ok((written, tx, window, original))
+    }
+
+    fn message_inbox(
+        &self,
+        windows: &[String],
+        recipient: &str,
+        since: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::message::Inbox> {
+        inbox::collect(&self.graph, windows, recipient, since, limit, |q| {
+            self.select_marked(q, None)
+        })
+    }
+
+    fn message_ack(&mut self, ctx: &Ctx, window: &str, id: &str, recipient: &str) -> Result<bool> {
+        crate::message::validate_ack(&self.graph, window, id, recipient)?;
+        let iri = crate::message::message_iri(id);
+        let s = vocab::SCHEMA;
+        let (p, o) = crate::message::read_fact(&ctx.now);
+        let update = format!("INSERT {{ GRAPH <{window}> {{ <{iri}> <{p}> {} }} }} WHERE {{ GRAPH <{window}> {{ <{iri}> a <{s}Message> ; <{s}recipient> <{}> . FILTER NOT EXISTS {{ <{iri}> <{s}dateRead> ?read }} }} }}", sparql_obj(&o), vocab::principal_iri(recipient));
+        let form = format!(
+            "update={}&actor={}&source={}",
+            form_encode(&update),
+            form_encode(&ctx.actor),
+            form_encode("sd msg ack")
+        );
+        match self.send("/update", "application/x-www-form-urlencoded", &form, true) {
+            Ok(body) => update_report(&body).map(|(n, _)| n > 0).ok_or_else(|| {
+                SdError::new(
+                    ErrorKind::Indeterminate,
+                    "server did not report the ACK affected count",
+                )
+            }),
+            Err((false, e)) => Err(e),
+            Err((true, e)) => Err(SdError::new(
+                ErrorKind::Indeterminate,
+                format!(
+                    "ACK outcome is UNKNOWN ({}); repeating the same ACK is safe",
+                    e.message
+                ),
+            )),
         }
     }
 
@@ -2785,6 +2866,27 @@ impl Backend for RemoteBackend {
                 }
             }
         }
+        let mut req = req.clone();
+        req.limit = Some(req.limit.unwrap_or(20));
+        if !matches!(req.limit, Some(1..=100)) {
+            return Err(SdError::usage(
+                "remote search --limit must be in 1..=100 (default 20)",
+            ));
+        }
+        let budget = super::config::search_timeout()?;
+        struct DeadlineRestore<'a>(
+            &'a std::cell::Cell<Option<std::time::Instant>>,
+            Option<std::time::Instant>,
+        );
+        impl Drop for DeadlineRestore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let previous_deadline = self
+            .search_deadline
+            .replace(Some(std::time::Instant::now() + budget));
+        let _deadline_restore = DeadlineRestore(&self.search_deadline, previous_deadline);
         // RemoteBackend is not Sync (it already has per-call Cell state).
         // Restore the scoped requirement on all returns and unwinding, so
         // unrelated verbs retain their contract. Both search scopes require the index.
@@ -2804,7 +2906,7 @@ impl Backend for RemoteBackend {
                 return Err(SdError::failed("substring readiness control was not true"));
             }
         }
-        self.search_summary(req).map(Some)
+        self.search_summary(&req).map(Some)
     }
 
     fn ledger_issue_count(&self) -> Result<(usize, u64)> {
@@ -4282,6 +4384,13 @@ mod tests {
         contract: Option<&'static str>,
         replies: Vec<(&'static str, &'static str)>,
     ) -> (String, Recorded) {
+        recording_server_with_delay(contract, replies, Duration::ZERO)
+    }
+    fn recording_server_with_delay(
+        contract: Option<&'static str>,
+        replies: Vec<(&'static str, &'static str)>,
+        delay: Duration,
+    ) -> (String, Recorded) {
         use std::io::{BufRead, BufReader, Read, Write};
         let contract_header = contract
             .map(|v| format!("X-Quipu-Substring-Index: {v}\r\n"))
@@ -4315,6 +4424,10 @@ mod tests {
                 }
                 let mut body = vec![0u8; length];
                 let _ = reader.read_exact(&mut body);
+                headers.push((
+                    "test-body".into(),
+                    String::from_utf8_lossy(&body).into_owned(),
+                ));
                 log.lock()
                     .unwrap()
                     .push((first.trim_end().to_string(), headers));
@@ -4323,6 +4436,9 @@ mod tests {
                 } else {
                     ("200 OK", r#"{"graphs":[]}"#)
                 };
+                if first.starts_with("POST ") {
+                    std::thread::sleep(delay);
+                }
                 let mut stream = reader.into_inner();
                 let _ = write!(
                     stream,
@@ -4459,6 +4575,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Refused);
         assert!(error.message.contains("routed graphs"), "{error:?}");
         assert!(error.message.contains("refusing a snapshot fallback"));
         let requests = seen.lock().unwrap();
@@ -4920,6 +5037,128 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(e.kind, ErrorKind::Config);
+    }
+
+    #[test]
+    fn bounded_search_has_one_identity_request_and_refuses_more() {
+        for full in [false, true] {
+            let (base, seen) = recording_server_with_replies(
+                Some("v6"),
+                vec![
+                    ("200 OK", r#"{"boolean":true}"#),
+                    ("200 OK", r#"{"boolean":false}"#),
+                    (
+                        "200 OK",
+                        r#"{"results":{"bindings":[{"s":{"type":"uri","value":"urn:a"}},{"s":{"type":"uri","value":"urn:b"}}]}}"#,
+                    ),
+                ],
+            );
+            let backend = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
+            let error = backend
+                .search_page(&crate::engine::SearchReq {
+                    query: "needle".into(),
+                    full,
+                    limit: Some(1),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert!(
+                error.message.contains("more than 1 matching identities"),
+                "{error:?}"
+            );
+            assert!(backend.search_deadline.get().is_none());
+            let requests = seen.lock().unwrap();
+            let bodies = requests
+                .iter()
+                .flat_map(|(_, headers)| headers.iter())
+                .filter(|(name, _)| name == "test-body")
+                .filter_map(|(_, body)| serde_json::from_str::<Json>(body).ok())
+                .filter_map(|body| body["query"].as_str().map(str::to_owned))
+                .filter(|query| query.starts_with("SELECT DISTINCT ?s WHERE"))
+                .collect::<Vec<_>>();
+            assert_eq!(bodies.len(), 1, "{requests:?}");
+            assert!(bodies[0].ends_with("LIMIT 2"), "{}", bodies[0]);
+            assert_eq!(bodies[0].contains(&term::comment_on()), full);
+        }
+    }
+
+    #[test]
+    fn bounded_search_timeout_is_unknown_without_retry() {
+        let (base, seen) = recording_server_with_replies(
+            Some("v6"),
+            vec![
+                ("408 Request Timeout", r#"{"error":"query timeout"}"#),
+                ("200 OK", r#"{"boolean":true}"#),
+            ],
+        );
+        let backend = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
+        let error = backend
+            .search_page(&crate::engine::SearchReq {
+                query: "needle".into(),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(error.message.contains("UNKNOWN"), "{error:?}");
+        assert!(error.message.contains("client deadline"), "{error:?}");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "health and one readiness request"
+        );
+        assert!(backend.search_deadline.get().is_none());
+        assert!(!backend.require_substring.get());
+    }
+
+    #[test]
+    fn bounded_search_client_deadline_stops_a_slow_response_without_retry() {
+        let (base, seen) =
+            recording_server_with_delay(Some("v6"), vec![], Duration::from_millis(250));
+        let backend = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
+        let start = std::time::Instant::now();
+        backend
+            .search_deadline
+            .set(Some(start + Duration::from_millis(50)));
+        let error = backend
+            .post("/query", "application/json", "{}", false)
+            .unwrap_err();
+        assert!(error.message.contains("UNKNOWN"), "{error:?}");
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "health and one search request"
+        );
+    }
+
+    #[test]
+    fn bounded_search_expired_deadline_sends_nothing() {
+        let (base, seen) = recording_server();
+        let backend = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
+        backend
+            .search_deadline
+            .set(Some(std::time::Instant::now() - Duration::from_millis(1)));
+        let error = backend
+            .post("/query", "application/json", "{}", false)
+            .unwrap_err();
+        assert!(error.message.contains("UNKNOWN"));
+        assert_eq!(seen.lock().unwrap().len(), 1, "health only");
+    }
+
+    #[test]
+    fn bounded_search_refuses_unbounded_limits_before_queries() {
+        for limit in [0, 101, usize::MAX] {
+            let (base, seen) = recording_server();
+            let backend = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
+            let error = backend
+                .search_page(&crate::engine::SearchReq {
+                    query: "needle".into(),
+                    limit: Some(limit),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Usage);
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
     }
 
     #[test]

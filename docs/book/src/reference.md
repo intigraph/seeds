@@ -185,6 +185,41 @@ window shortcut or retained receipt cache.
 without scanning unrelated mail. They still enforce the requested window
 scope; messages predating bindings retain the listing compatibility path.
 
+### Bounded inbox and direct ACK
+
+`sd msg inbox --to reader --limit 20 --json` returns `messages`, `total`,
+`returned`, `has_more`, `windows`, `since` and `to`. It selects unread mail
+oldest first, ordered by send time and identifier, within the configured TTL
+(default seven days). `--ttl` overrides that scope; an infinite TTL is refused.
+The limit must be 1–50 and the time scope may cover at most 64 ISO weeks.
+Each message includes its actual `window` for acknowledgement. A page with
+`has_more: true` is successful and explicitly bounded; `total` counts all
+matching unread messages in the declared scope.
+
+The remote inbox matches unread subjects once, sharing that result for the
+count and oldest-first page, then reads facts with explicit window/subject
+bindings. Both queries declare only the admitted TTL windows as their named
+dataset. Each query has a 4096-row sentinel ceiling: reaching it or receiving
+truncated evidence fails the read, including when the matching inbox itself
+reaches that ceiling. Inconsistent page coverage and malformed messages also
+fail without a traversal fallback. A smaller limit can reduce payload size.
+The two reads are not an atomic snapshot; concurrent changes can fail validation.
+Existing `msg list` and `count` retain their output contracts.
+
+`sd msg ack ID --to reader --window WINDOW --json` performs one conditional
+update without a preceding lookup. Its recipient and unread guards run in
+that update: another recipient, an absent message or an already read message
+returns `marked: false`. A successful mark preserves the first read time.
+The recipient guard checks the named recipient; server authentication and
+write authorization remain responsible for caller identity. Missing affected
+counts or a lost response remain UNKNOWN; repeating the same ACK is safe.
+
+Remote `msg send` uses one conditional update and one binding-plus-payload
+read-back, excluding connection health and identity checks. Quipu registers
+the inserted graphs as part of its normal update handling. Keyed retries
+return the original receipt even across week boundaries, and a conflicting
+payload refuses delivery. An uncertain write is never automatically replayed.
+
 ## Structured operation results
 
 `sd --result-json <command>` returns a `tracker-result/v1` envelope on stdout

@@ -4769,13 +4769,7 @@ fn msg(
             let window = window_graph(&graph, &sent_at).ok_or_else(|| {
                 SdError::failed(format!("the clock {sent_at:?} is not a valid instant"))
             })?;
-            let (written, tx) = b.message_send(ctx, &window, &m, "sd msg send")?;
-            // The key may already belong to a prior week. Never print the retry's
-            // proposed recipient/time/window as though those were the receipt.
-            let (window, m) = b.message_receipt(&m.id)?.ok_or_else(|| {
-                SdError::new(crate::error::ErrorKind::Indeterminate,
-                    "message write returned without a readable delivery binding; do not assume delivery")
-            })?;
+            let (written, tx, window, m) = b.message_deliver(ctx, &window, &m, "sd msg send")?;
             let text = format!(
                 "{} {} to {} in {}{}",
                 if written { "sent" } else { "already sent" },
@@ -4846,6 +4840,41 @@ fn msg(
             // Preserve readable messages, but callers must detect omitted records.
             outcome.code = i32::from(incomplete);
             Ok(outcome)
+        }
+        MsgCommand::Inbox { to, limit, ttl } => {
+            let ttl =
+                ttl_of(ttl, false)?.ok_or_else(|| SdError::usage("inbox needs a finite TTL"))?;
+            let cutoff = crate::message::ttl_cutoff(&ctx.now, ttl)
+                .ok_or_else(|| SdError::usage("invalid inbox time scope"))?;
+            let selected = crate::message::windows_since(&graph, &ctx.now, &cutoff)
+                .ok_or_else(|| SdError::usage("invalid inbox windows"))?;
+            let inbox = b.message_inbox(&selected, to, Some(&cutoff), *limit)?;
+            let rows: Vec<_> = inbox
+                .messages
+                .iter()
+                .map(|(window, m)| {
+                    let mut row = view(m);
+                    row["window"] = serde_json::json!(window);
+                    row
+                })
+                .collect();
+            Ok(ok(
+                json,
+                serde_json::json!({"messages": rows, "total": inbox.total,
+                "returned": rows.len(), "has_more": inbox.total > rows.len(),
+                "windows": selected, "since": cutoff, "to": to}),
+                format!("{} of {} unread messages", rows.len(), inbox.total),
+                vec![],
+            ))
+        }
+        MsgCommand::Ack { id, to, window } => {
+            let marked = b.message_ack(ctx, window, id, to)?;
+            Ok(ok(
+                json,
+                serde_json::json!({"id": id, "marked": marked}),
+                format!("{id}: marked={marked}"),
+                vec![],
+            ))
         }
         MsgCommand::Count {
             to,

@@ -7,7 +7,7 @@ use quipu::{
     graph_catalog::{Budget, GraphSetCatalog, Route},
     store::graph_owner::mini_fork::{
         local::{materialize_on_legacy, MaterializeSpec, MiniQuipu},
-        MemberRole, MiniForkMember,
+        MemberRole, MiniForkMember, DEFAULT_BASE_ROW_BUDGET,
     },
     Store,
 };
@@ -112,6 +112,7 @@ impl Fixture {
                         role: MemberRole::Writable,
                     })
                     .collect(),
+                base_row_budget: DEFAULT_BASE_ROW_BUDGET,
             };
             let path = dir.path().join(format!("{name}.db"));
             drop(materialize_on_legacy(&catalog, &mut store, &spec, &path).unwrap());

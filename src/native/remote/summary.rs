@@ -1,4 +1,4 @@
-//! Indexed summaries: no ledger snapshot, seed body or comment materialization.
+//! Scoped summaries with bounded full-fact reuse for small listings.
 use super::*;
 use crate::engine::{self, Activity, Count, CountReq, Filter, Stats, StatsReq};
 
@@ -211,95 +211,33 @@ impl RemoteBackend {
             })
             .collect::<Vec<_>>()
             .join(if req.any { " UNION " } else { " " });
-        let mut columns = Vec::new();
-        let mut fields = Vec::new();
-        for (origin, graph) in graphs
-            .iter()
-            .enumerate()
-            .take(if has_ephemeral { 2 } else { 1 })
-        {
-            for (i, predicate) in predicates.iter().enumerate() {
-                let variable = format!("?m{origin}_{i}");
-                columns.push(variable.clone());
-                fields.push(format!(
-                    "OPTIONAL {{ GRAPH <{graph}> {{ ?s <{predicate}> {variable} }} }}"
-                ));
-            }
+        let limit = req.limit.unwrap_or(20);
+        let cap = limit + 1;
+        let query = format!(
+            "SELECT DISTINCT ?s WHERE {{ {matching} FILTER(isIRI(?s)) }} ORDER BY STR(?s) LIMIT {cap}");
+        let (rows, truncated) = self.select_marked(&query, None)?;
+        if truncated {
+            return Err(SdError::failed(format!(
+                "UNKNOWN: server truncated search candidates at limit {cap}; no retry"
+            )));
         }
-        let columns = columns.join(" ");
-        let fields = fields.join(" ");
-        let page_size = if self.subject_page < SUBJECT_PAGE {
-            self.subject_page
-        } else {
-            ROW_CAP - 1
-        };
-        let mut lower: Option<String> = None;
-        loop {
-            let bound = lower
-                .as_ref()
-                .map(|s| format!("FILTER(STR(?s) > {})", literal(s)))
-                .unwrap_or_default();
-            // Limit identities before OPTIONAL metadata. Keeping each lookup
-            // beside the bounded identity table lets the evaluator bind its
-            // subject; a separate UNION of whole-graph metadata would first
-            // materialize both graphs and only then discard unmatched rows.
-            let query = format!(
-                "SELECT ?s {columns} WHERE {{ {{ SELECT DISTINCT ?s WHERE {{ {matching} FILTER(isIRI(?s)) {bound} }} ORDER BY STR(?s) LIMIT {page_size} }} {fields} }} ORDER BY STR(?s) LIMIT {page_size}");
-            let (rows, truncated) = self.select_marked(&query, None)?;
-            if truncated || rows.len() > page_size {
-                return Err(SdError::failed("quipu truncated matching search metadata"));
-            }
-            let mut last: Option<&String> = None;
-            for row in &rows {
-                let Some(Obj::Iri(subject)) = row.get("s") else {
-                    return Err(SdError::failed(
-                        "quipu returned an invalid search metadata subject",
-                    ));
-                };
-                if lower.as_ref().is_some_and(|s| subject <= s) || last.is_some_and(|s| subject < s)
-                {
-                    return Err(SdError::failed("quipu returned unordered search metadata"));
-                }
-                last = Some(subject);
-            }
-            let complete = rows.len() < page_size;
-            // A full page may split a subject's multi-valued fields or its
-            // project/ephemeral versions. Read that boundary identity's raw
-            // metadata before advancing, preserving both complete versions.
-            let boundary = if complete { None } else { last.cloned() };
-            for row in &rows {
-                let Some(Obj::Iri(subject)) = row.get("s") else {
-                    unreachable!()
-                };
-                if boundary.as_ref() == Some(subject) {
-                    continue;
-                }
-                for (origin, facts) in [&mut main, &mut eph]
-                    .into_iter()
-                    .enumerate()
-                    .take(if has_ephemeral { 2 } else { 1 })
-                {
-                    let target = facts.entry(subject.clone()).or_default();
-                    for (i, predicate) in predicates.iter().enumerate() {
-                        if let Some(value) = row.get(&format!("m{origin}_{i}")) {
-                            let fact = (predicate.clone(), value.clone());
-                            if !target.contains(&fact) {
-                                target.push(fact);
-                            }
-                        }
-                    }
-                }
-            }
-            if complete {
-                break;
-            }
-            let boundary =
-                boundary.ok_or_else(|| SdError::failed("search metadata made no progress"))?;
-            self.read_metadata(&self.graph, &[&boundary], &predicates, &mut main)?;
-            if has_ephemeral {
-                self.read_metadata(&graphs[1], &[&boundary], &predicates, &mut eph)?;
-            }
-            lower = Some(boundary);
+        if rows.len() > limit {
+            return Err(SdError::refused(format!(
+                "UNKNOWN: search has more than {limit} matching identities; bounded candidate limit {cap} reached; narrow the query or raise --limit (maximum 100)"
+            )));
+        }
+        let subjects = rows
+            .iter()
+            .map(|row| match row.get("s") {
+                Some(Obj::Iri(subject)) => Ok(subject),
+                _ => Err(SdError::failed(
+                    "quipu returned an invalid search metadata subject",
+                )),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.read_metadata(&self.graph, &subjects, &predicates, &mut main)?;
+        if has_ephemeral {
+            self.read_metadata(&graphs[1], &subjects, &predicates, &mut eph)?;
         }
         Ok((Snapshot::from_graphs(&main, &eph), has_ephemeral))
     }
@@ -402,12 +340,16 @@ impl RemoteBackend {
         } else {
             subjects.extend(req.filter.ids.iter().map(|id| vocab::item_iri(id)));
         }
+        // Small cohorts fit in one bounded full-fact read, so reuse those
+        // facts for filtering and the page rather than fetching metadata first.
+        const FULL_FACT_CANDIDATE_LIMIT: usize = 50;
         // A listing that takes everything (limit 0, no offset) reads every
         // candidate's full facts for its page anyway. Filter and sort on those
         // full facts directly instead of reading the metadata first: the full
         // facts hold every predicate the metadata read selects, so the same
         // seeds match in the same order (aegis-ek4.1: ~10s of an export).
-        if req.limit == Some(0) && req.offset == 0 {
+        if subjects.len() <= FULL_FACT_CANDIDATE_LIMIT || (req.limit == Some(0) && req.offset == 0)
+        {
             let has_ephemeral = self.ephemeral_may_hold_facts()?;
             let full = self.full_snapshot(&subjects.iter().collect::<Vec<_>>(), has_ephemeral)?;
             let mut page = engine::list_matches_page(req, &full)?;

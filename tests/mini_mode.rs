@@ -5,7 +5,7 @@ use quipu::{
     graph_catalog::{Budget, GraphSetCatalog, Route},
     store::graph_owner::mini_fork::{
         local::{materialize_on_legacy, MaterializeSpec, MiniQuipu, StoreCursor},
-        MemberRole, MiniForkMember,
+        MemberRole, MiniForkMember, DEFAULT_BASE_ROW_BUDGET,
     },
     Store,
 };
@@ -93,6 +93,7 @@ impl Fixture {
         )
         .unwrap();
         let spec = MaterializeSpec {
+            base_row_budget: DEFAULT_BASE_ROW_BUDGET,
             name: "agent".into(),
             created_at: NOW.into(),
             members: graphs

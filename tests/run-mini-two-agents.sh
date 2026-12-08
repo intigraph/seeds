@@ -4,12 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
-release=quipu-quipu-ai-v0.19.10-x86_64-unknown-linux-gnu
+release=quipu-ai-v0.19.15
+asset=quipu-$release-x86_64-unknown-linux-gnu
 python3 scripts/fetch-pinned-ci-asset.py \
-  --url "https://github.com/scbrown/quipu/releases/download/quipu-ai-v0.19.10/$release.tar.gz" \
-  --sha256 36318daebd1a296108a77625c0821aafb2fba23ab5006b190bf1e170239271dc \
+  --url "https://github.com/intigraph/quipu/releases/download/$release/$asset.tar.gz" \
+  --sha256 92c947943f449f5d5486bf7cea38441032443e091353c5aaf70b22fe30cb97cd \
   --output "$fixture/release.tar.gz"
-printf '%s  %s\n' 36318daebd1a296108a77625c0821aafb2fba23ab5006b190bf1e170239271dc "$fixture/release.tar.gz" | sha256sum --check --status
-tar -xzf "$fixture/release.tar.gz" -C "$fixture" "$release/quipu"
-export SEEDS_TEST_QUIPU_MINI="$fixture/$release/quipu"
-cargo test --locked --test e2e_mini_two_agents -- --ignored --nocapture --skip edited_carried_declaration_must_refuse_admission --skip shape_drift_refuses_atomically
+printf '%s  %s\n' 92c947943f449f5d5486bf7cea38441032443e091353c5aaf70b22fe30cb97cd "$fixture/release.tar.gz" | sha256sum --check --status
+tar -xzf "$fixture/release.tar.gz" -C "$fixture" "$asset/quipu"
+export SEEDS_TEST_QUIPU_MINI="$fixture/$asset/quipu"
+cargo test --locked --test e2e_mini_two_agents -- --ignored --nocapture

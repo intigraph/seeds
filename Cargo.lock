@@ -1556,7 +1556,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e195011aeadf93a2289bc6cc9ad8e9fcd0a7b9973ef4265f5224a6a7498bcc6f"
 dependencies = [
  "hashlink 0.10.0",
- "rudof_iri",
+ "rudof_iri 0.3.36",
  "serde",
  "serde_json",
  "thiserror",
@@ -2005,7 +2005,20 @@ dependencies = [
  "colored",
  "indexmap",
  "proptest",
- "rudof_iri",
+ "rudof_iri 0.3.36",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "prefixmap"
+version = "0.3.40"
+source = "git+https://github.com/rudof-project/rudof?rev=c39aceb8d84c1c459d15f1865370dfea96fcebfb#c39aceb8d84c1c459d15f1865370dfea96fcebfb"
+dependencies = [
+ "colored",
+ "indexmap",
+ "proptest",
+ "rudof_iri 0.3.40",
  "serde",
  "thiserror",
 ]
@@ -2144,9 +2157,8 @@ dependencies = [
 
 [[package]]
 name = "quipu-ai"
-version = "0.19.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c5948d25370b1dd6dd2dfcbf55822dc85aa176ff302b4d0ca2b4055c8d7c102"
+version = "0.19.15"
+source = "git+https://github.com/intigraph/quipu?rev=eec58689301cdedc93218fa52c3812264357dff7#eec58689301cdedc93218fa52c3812264357dff7"
 dependencies = [
  "base64 0.22.1",
  "bigdecimal",
@@ -2170,15 +2182,15 @@ dependencies = [
  "quipu-signing",
  "regex",
  "ring",
- "rudof_iri",
- "rudof_rdf",
+ "rudof_iri 0.3.40",
+ "rudof_rdf 0.3.40",
  "rusqlite",
  "rustix",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
- "shacl",
+ "shacl 0.3.40",
  "sparesults",
  "spargebra",
  "strsim",
@@ -2186,6 +2198,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml 0.8.23",
+ "url",
  "yaml-rust2",
 ]
 
@@ -2470,6 +2483,17 @@ dependencies = [
 
 [[package]]
 name = "rudof_config"
+version = "0.3.40"
+source = "git+https://github.com/rudof-project/rudof?rev=c39aceb8d84c1c459d15f1865370dfea96fcebfb#c39aceb8d84c1c459d15f1865370dfea96fcebfb"
+dependencies = [
+ "dirs",
+ "serde",
+ "thiserror",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "rudof_config"
 version = "0.3.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccc49a570da46861f2f9a6c2f0565e1eac80b45929388fe161638101fd779a46"
@@ -2485,6 +2509,23 @@ name = "rudof_iri"
 version = "0.3.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e268c90513da6d45d7f8775882ee509f485ebf231ee4541e99626b6a2a0db43"
+dependencies = [
+ "getrandom 0.3.4",
+ "getrandom 0.4.3",
+ "indexmap",
+ "oxiri 0.3.1",
+ "oxrdf",
+ "proptest",
+ "reqwest",
+ "serde",
+ "thiserror",
+ "url",
+]
+
+[[package]]
+name = "rudof_iri"
+version = "0.3.40"
+source = "git+https://github.com/rudof-project/rudof?rev=c39aceb8d84c1c459d15f1865370dfea96fcebfb#c39aceb8d84c1c459d15f1865370dfea96fcebfb"
 dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.3",
@@ -2521,12 +2562,12 @@ dependencies = [
  "oxsdatatypes",
  "oxttl",
  "paste",
- "prefixmap",
+ "prefixmap 0.3.36",
  "regex",
  "reqwest",
- "rudof_config",
- "rudof_iri",
- "rudof_viz",
+ "rudof_config 0.3.42",
+ "rudof_iri 0.3.36",
+ "rudof_viz 0.3.42",
  "rust_decimal",
  "schemars",
  "serde",
@@ -2543,12 +2584,83 @@ dependencies = [
 ]
 
 [[package]]
+name = "rudof_rdf"
+version = "0.3.40"
+source = "git+https://github.com/rudof-project/rudof?rev=c39aceb8d84c1c459d15f1865370dfea96fcebfb#c39aceb8d84c1c459d15f1865370dfea96fcebfb"
+dependencies = [
+ "colored",
+ "const_format",
+ "csv",
+ "getrandom 0.3.4",
+ "include_dir",
+ "once_cell",
+ "oxigraph",
+ "oxilangtag",
+ "oxiri 0.3.1",
+ "oxjsonld",
+ "oxrdf",
+ "oxrdfio",
+ "oxrdfxml",
+ "oxsdatatypes",
+ "oxttl",
+ "paste",
+ "prefixmap 0.3.40",
+ "regex",
+ "rudof_config 0.3.40",
+ "rudof_iri 0.3.40",
+ "rudof_viz 0.3.40",
+ "rust_decimal",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tabled",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "rudof_rdf_sink"
+version = "0.3.40"
+source = "git+https://github.com/rudof-project/rudof?rev=c39aceb8d84c1c459d15f1865370dfea96fcebfb#c39aceb8d84c1c459d15f1865370dfea96fcebfb"
+dependencies = [
+ "oxrdf",
+ "oxttl",
+ "prefixmap 0.3.40",
+ "rudof_iri 0.3.40",
+ "rudof_rdf 0.3.40",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "rudof_typing"
+version = "0.3.40"
+source = "git+https://github.com/rudof-project/rudof?rev=c39aceb8d84c1c459d15f1865370dfea96fcebfb#c39aceb8d84c1c459d15f1865370dfea96fcebfb"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "rudof_typing"
 version = "0.3.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b8dbb3db5b5742f7aed52fb915b3340235636b7ab029f329aa02dd7e7d29b80"
 dependencies = [
  "either",
+]
+
+[[package]]
+name = "rudof_viz"
+version = "0.3.40"
+source = "git+https://github.com/rudof-project/rudof?rev=c39aceb8d84c1c459d15f1865370dfea96fcebfb#c39aceb8d84c1c459d15f1865370dfea96fcebfb"
+dependencies = [
+ "serde",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -2815,7 +2927,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "shacl",
+ "shacl 0.3.36",
  "spargebra",
  "tempfile",
  "toml 0.8.23",
@@ -2950,16 +3062,44 @@ dependencies = [
  "itertools",
  "oxrdf",
  "petgraph 0.8.3",
- "prefixmap",
+ "prefixmap 0.3.36",
  "rayon",
- "rudof_config",
- "rudof_iri",
- "rudof_rdf",
- "rudof_typing",
+ "rudof_config 0.3.42",
+ "rudof_iri 0.3.36",
+ "rudof_rdf 0.3.36",
+ "rudof_typing 0.3.42",
  "rust_decimal",
  "schemars",
  "serde",
  "sparql_service",
+ "stacker",
+ "thiserror",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+]
+
+[[package]]
+name = "shacl"
+version = "0.3.40"
+source = "git+https://github.com/rudof-project/rudof?rev=c39aceb8d84c1c459d15f1865370dfea96fcebfb#c39aceb8d84c1c459d15f1865370dfea96fcebfb"
+dependencies = [
+ "anyhow",
+ "dashmap",
+ "either",
+ "indoc",
+ "itertools",
+ "oxrdf",
+ "petgraph 0.8.3",
+ "prefixmap 0.3.40",
+ "rayon",
+ "rudof_config 0.3.40",
+ "rudof_iri 0.3.40",
+ "rudof_rdf 0.3.40",
+ "rudof_rdf_sink",
+ "rudof_typing 0.3.40",
+ "rust_decimal",
+ "schemars",
+ "serde",
  "stacker",
  "thiserror",
  "toml 0.9.12+spec-1.1.0",
@@ -3116,10 +3256,10 @@ dependencies = [
  "oxrdf",
  "oxrdfio",
  "oxsdatatypes",
- "prefixmap",
- "rudof_config",
- "rudof_iri",
- "rudof_rdf",
+ "prefixmap 0.3.36",
+ "rudof_config 0.3.42",
+ "rudof_iri 0.3.36",
+ "rudof_rdf 0.3.36",
  "rust_decimal",
  "serde",
  "serde_json",

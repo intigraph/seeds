@@ -13,7 +13,7 @@ use super::{cli::Cli, config, store, Outcome};
 // aegis-8dda.3 lanes (triage, icebox) with icebox reason and review. This is
 // selected by the local executable, never by an incoming share.
 const PROFILE_SHA256: &str =
-    "sha256:e52d0d65a94b18f9b1f0015d7dfd9f24dd33791668323926df9809ba2607231e";
+    "sha256:d1bcdf4cdd619b9e2528b0d393ed09601b0a9e03945a21505ecd5dd6088d2348";
 const PROFILE_REF: &str = "seeds-lanes-v1 (shapes/seeds.shapes.ttl)";
 
 fn require_profile(b: &QuipuBackend) -> Result<()> {

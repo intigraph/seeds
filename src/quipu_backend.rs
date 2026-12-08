@@ -141,6 +141,24 @@ impl QuipuBackend {
         })
     }
 
+    /// Wrap a writable store whose project graph already exists, without
+    /// creating graphs or installing shapes (a mini's registered home, whose
+    /// shape pins must not move).
+    pub fn existing(store: Store, graph_iri: &str) -> Result<Self> {
+        if store.committed_graph_id(graph_iri)?.is_none() {
+            return Err(SdError::refused(format!(
+                "graph {graph_iri} does not exist in this store; nothing was written"
+            )));
+        }
+        Ok(Self {
+            store: BackendStore::Owned(Box::new(store)),
+            graph_iri: graph_iri.to_string(),
+            writable: true,
+            lane_caps: Default::default(),
+            read_observer: None,
+        })
+    }
+
     /// Wrap a store opened read-only. [`Backend::commit`] refuses.
     pub fn read_only(store: Store, graph_iri: &str) -> Self {
         Self {

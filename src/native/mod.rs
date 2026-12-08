@@ -65,6 +65,7 @@ pub struct Outcome {
 
 /// Run a parsed command against the configuration in the environment.
 mod mini;
+mod mini_live;
 
 pub fn run(cli: &Cli) -> Outcome {
     if cli.mini.is_some() {

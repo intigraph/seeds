@@ -92,5 +92,5 @@ against a scratch store. Where seeds follows `br` and bd differs, br wins
 
 bd's Dolt plumbing (`bd dolt …`, `bd backup …`, `bd vc …`) has no seeds
 equivalent: a seeds ledger is a quipu graph, shared as a
-[pendant](qpack-sharing.md) or a server, not a Dolt database. Workflow
+[pendant](pendant-sharing.md) or a server, not a Dolt database. Workflow
 molecules and formulas are shuttle's ([Formulas](formulas.md)).

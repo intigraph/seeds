@@ -406,3 +406,16 @@ fn reads_use_the_mini_view() {
     assert_eq!(v["live"], "mini");
     assert_eq!(f.home_head(), before);
 }
+
+#[test]
+fn a_live_create_lands_at_home_and_in_the_mini() {
+    let f = Fixture::new(&["a"]);
+    let (code, v, err) = f.sd("a", None, &["create", "new work"]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["live"]["applied"], "home", "{v}");
+    let home = QuipuBackend::read_only(Store::open_read_only(f.home.to_str().unwrap()).unwrap(), G)
+        .snapshot(None)
+        .unwrap();
+    let created = home.seeds.values().find(|s| s.title == "new work").unwrap();
+    assert_eq!(f.mini_snapshot("a").get(&created.id).unwrap(), created);
+}

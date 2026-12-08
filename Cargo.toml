@@ -40,7 +40,7 @@ shacl = ["quipu/shacl", "dep:shacl-pin"]
 
 [dependencies]
 # Match the pinned acceptance producer, including declaration bindings.
-quipu = { package = "quipu-ai", git = "https://github.com/intigraph/quipu", rev = "671c7f541263292edfb378e11712c4d6ef1eb2cf", default-features = false }
+quipu = { package = "quipu-ai", git = "https://github.com/intigraph/quipu", rev = "eec58689301cdedc93218fa52c3812264357dff7", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 # XSD canonical lexical forms for the typed times and the duration seeds

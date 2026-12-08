@@ -58,12 +58,12 @@ before a new incoming head can be admitted.
 Retire a fully merged mini with `quipu mini retire --reason final-merge`.
 Retirement fences further local writes. Retained home receipts remain available
 after deleting the disposable mini file. Nonmember writes, wrong identity and stale owner configuration refuse admission.
-Seeds local writes refuse changed shape pins. Quipu 0.19.12 also refuses edited
+Seeds local writes refuse changed shape pins. Quipu 0.19.15 also refuses edited
 stored carriage declarations and newly carried shapes without home effects.
 
 ## Disposable acceptance
 
-On Linux x86-64, `just mini-test` downloads the pinned Quipu 0.19.12 nightly, verifies the archive
+On Linux x86-64, `just mini-test` downloads the pinned Quipu 0.19.15 release, verifies the archive
 SHA-256 before execution, verifies the executable again in the tests, and runs
 all 11 cases in `tests/e2e_mini_two_agents.rs`, including both integrity
 regressions and plan-based conflict resolution. Fixtures contain only synthetic X/Y/Z items.

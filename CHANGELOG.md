@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.36.2] - 2026-12-08
+
+### Testing
+
+- *(mini)* Run both integrity cases against the pinned Quipu release (#427) ([2db6c07](https://github.com/scbrown/seeds/commit/2db6c07fdd96dec415b5eac814ab033d776ed733))
+
 ## [0.36.1] - 2026-12-07
 
 ### Fixed

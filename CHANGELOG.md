@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-08
+
+### Added
+
+- *(mini)* Opt-in live mode routes actionable writes home and merges before close (#439) ([01e9936](https://github.com/scbrown/seeds/commit/01e9936d0f5d846f2edd14264707eadcb5df629d))
+
+### Documentation
+
+- Rename qpack to pendant (#442) ([079542b](https://github.com/scbrown/seeds/commit/079542b33622a0fbf97f9c4244e88762ee9a8ace))
+
 ## [0.36.2] - 2026-12-08
 
 ### Testing

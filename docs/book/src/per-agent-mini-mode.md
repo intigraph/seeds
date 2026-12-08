@@ -4,6 +4,10 @@ Each agent can edit its own disposable mini file, then submit proposals to the
 home process with `quipu mini merge`. Local claims, assignments and comments
 stay local until admission; the home process decides what becomes authoritative.
 See [Explicit mini proposals](mini-mode.md) for supported Seeds commands.
+Add `--mini-home HOME.db` for live mode. Claims and other actionable writes go
+to home first as a compare-and-set, then mirror into the mini. `sd close`
+merges pending narrative before closing at home. See
+[Live mode](mini-mode.md#live-mode-opt-in).
 
 ## Select and check a registered mini
 
@@ -65,8 +69,10 @@ stored carriage declarations and newly carried shapes without home effects.
 
 On Linux x86-64, `just mini-test` downloads the pinned Quipu 0.19.12 nightly, verifies the archive
 SHA-256 before execution, verifies the executable again in the tests, and runs
-all 11 cases in `tests/e2e_mini_two_agents.rs`, including both integrity
-regressions and plan-based conflict resolution. Fixtures contain only synthetic X/Y/Z items.
+all 15 cases in `tests/e2e_mini_two_agents.rs`, including both integrity
+regressions, plan-based conflict resolution, and live mode: a losing second
+claim, close after the merge receipt, a crash before the merge, and a refused
+merge that keeps the item in progress. Fixtures contain only synthetic X/Y/Z items.
 The CI job runs this command separately from ordinary `cargo test`; external
 binary tests are explicitly ignored by the ordinary test run. No production
 board, remote enrollment or rollout is involved.

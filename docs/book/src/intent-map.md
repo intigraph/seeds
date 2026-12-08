@@ -88,3 +88,12 @@ groomer settle it later". On a graph store that is a typed hint edge
 `sd dupes` as the listing of hint edges with no `distinctFrom` on either side.
 There is no merge: `sd dupes resolve --duplicate` is an ordinary close with
 outcome `superseded`. See [hint mode](duplicate-intake.md#hint-mode).
+
+## Recipient mailbox view
+
+The inbox intent is "show a bounded unread page and tell me how much remains",
+not a traversal of every message. `msg inbox` returns its matching count and
+explicit time/window scope alongside the page. Acknowledgement names the exact
+window and recipient and guards both inside the write; delivery retains its
+immutable key binding and verifies the original receipt. See the
+[message reference](reference.md#bounded-inbox-and-direct-ack).

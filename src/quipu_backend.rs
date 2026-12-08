@@ -615,6 +615,17 @@ impl Backend for QuipuBackend {
             .ok_or_else(|| SdError::failed(format!("message {id} in {window} is malformed")))
     }
 
+    fn message_ack(&mut self, ctx: &Ctx, window: &str, id: &str, recipient: &str) -> Result<bool> {
+        crate::message::validate_ack(&self.graph_iri, window, id, recipient)?;
+        let Some(message) = self.message_in_window(window, id)? else {
+            return Ok(false);
+        };
+        if message.recipient != recipient {
+            return Ok(false);
+        }
+        self.message_mark_read(ctx, window, id)
+    }
+
     fn message_mark_read(&mut self, ctx: &Ctx, window: &str, id: &str) -> Result<bool> {
         if !self.writable {
             return Err(SdError::failed(
@@ -812,6 +823,14 @@ impl Backend for QuipuBackend {
     /// remaining defaults fall back to a whole snapshot, never to less.
     fn scoped_reads(&self) -> bool {
         true
+    }
+
+    fn hidden_kind_count(&self, req: &crate::engine::HiddenKindReq) -> Result<Option<usize>> {
+        // Counts need seed metadata and dependency targets, never comments.
+        // Keep every seed so readiness, recursive parents and ephemeral
+        // overlays use exactly the same model as a whole snapshot.
+        let snap = self.snapshot_where(&crate::backend::SeedQuery::default())?;
+        crate::engine::hidden_kind_count_in(self, req, &snap, None).map(Some)
     }
 
     /// The named seeds WITHOUT their comments, as the trait allows (a

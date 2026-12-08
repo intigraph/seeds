@@ -863,7 +863,7 @@ pub struct SearchArgs {
     /// Include closed seeds
     #[arg(short, long)]
     pub all: bool,
-    /// Page size (default 50; 0 = all). The output says when it was cut short.
+    /// Page size (local: 50, 0 = all; remote: 20, maximum 100 matching identities)
     #[arg(long)]
     pub limit: Option<usize>,
     /// priority (default), priority,rank, created, updated, id or title
@@ -1595,6 +1595,25 @@ pub enum MsgCommand {
         #[arg(long, conflicts_with = "ttl")]
         include_expired: bool,
     },
+    /// Bounded unread recipient inbox with a total count
+    Inbox {
+        #[arg(long)]
+        to: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Live time scope (default: configured TTL); zero is not supported
+        #[arg(long)]
+        ttl: Option<String>,
+    },
+    /// Atomically acknowledge one message for its recipient
+    Ack {
+        id: String,
+        #[arg(long)]
+        to: String,
+        /// Exact window returned by the inbox or send receipt
+        #[arg(long)]
+        window: String,
+    },
     /// Count messages
     Count {
         /// Only messages to this recipient
@@ -1888,6 +1907,8 @@ impl Command {
                 MsgCommand::Count { .. } => "msg count",
                 MsgCommand::Show { .. } => "msg show",
                 MsgCommand::Read { .. } => "msg read",
+                MsgCommand::Inbox { .. } => "msg inbox",
+                MsgCommand::Ack { .. } => "msg ack",
             },
             Command::Label { command } => match command {
                 LabelCommand::Add { .. } => "label add",

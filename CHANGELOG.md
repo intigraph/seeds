@@ -4,6 +4,42 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.36.1] - 2026-12-07
+
+### Fixed
+
+- *(inbox)* Restrict payload queries to admitted message windows (#436) ([1b49997](https://github.com/scbrown/seeds/commit/1b49997bc106f67189e3f1c3d83f94f550c3e7fc))
+
+### Perf
+
+- *(inbox)* Share count and page matching; bind payload lookup (#438) ([3ac8154](https://github.com/scbrown/seeds/commit/3ac8154005bb386daa0f9fe725ac74cc724fb498))
+
+## [0.36.0] - 2026-12-07
+
+### Added
+
+- *(msg)* Bounded counted inbox, two-call send, recipient-guarded ACK (#435) ([7c87d42](https://github.com/scbrown/seeds/commit/7c87d425cf2fb5ab80a05c2d560d6fe04c82325a))
+
+### Perf
+
+- *(search)* One bounded query, client deadline, no retry (#433) ([b847488](https://github.com/scbrown/seeds/commit/b847488c6fad6b8536fc003e84e87418fd16fbd3))
+
+## [0.35.8] - 2026-12-06
+
+### Perf
+
+- *(remote)* Reuse full facts for small list cohorts (#431) ([8a2392c](https://github.com/scbrown/seeds/commit/8a2392cfd869e070dbdfce75c5ef1bc3f241592e))
+
+## [0.35.7] - 2026-12-06
+
+### Fixed
+
+- *(list)* Count hidden kinds without snapshotting the whole board (#428) ([9d07f58](https://github.com/scbrown/seeds/commit/9d07f58b5928bd2b75ce89e1a22c37ae13e5a0b6))
+
+### Perf
+
+- *(reader)* Qualify IPC reads and preserve scoped board lists (#430) ([44b63bc](https://github.com/scbrown/seeds/commit/44b63bce840e91dce9a0cba54e0f71c0db3b84c4))
+
 ## [0.35.6] - 2026-12-05
 
 ### Perf

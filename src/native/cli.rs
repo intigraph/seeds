@@ -54,6 +54,14 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "FILE", requires = "mini")]
     pub mini_descriptor: Option<std::path::PathBuf>,
 
+    /// Live mode: actionable writes go first to this local home store (the mini's registered home)
+    #[arg(long, global = true, value_name = "PATH", requires_all = ["mini", "mini_descriptor"])]
+    pub mini_home: Option<std::path::PathBuf>,
+
+    /// quipu executable live mode runs for `quipu mini status|merge|receipt` (default: quipu on PATH)
+    #[arg(long, global = true, value_name = "PATH", requires = "mini_home")]
+    pub mini_quipu: Option<std::path::PathBuf>,
+
     /// URL of a shared quipu server to use (overrides config)
     #[arg(long, global = true, value_name = "URL")]
     pub quipu: Option<String>,

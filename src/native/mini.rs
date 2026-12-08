@@ -5,6 +5,8 @@ use quipu::store::graph_owner::mini_fork::local::MiniQuipu;
 
 pub(super) fn run(cli: &Cli) -> Outcome {
     let mut identity = json!({"store_id":null,"log_epoch":null,"base_cut":null});
+    let live_mode = cli.mini_home.is_some();
+    let mut live_meta = Json::Null;
     let mut execute = || {
         let result = (|| {
             let _lock = if cli.command.writes() && !matches!(cli.command, Command::Sync(_)) {
@@ -27,7 +29,7 @@ pub(super) fn run(cli: &Cli) -> Outcome {
             };
             let entry = mini.entry();
             identity = json!({"store_id":entry.store_id,"log_epoch":entry.log_epoch,"base_cut":entry.base});
-            if let Some(owner) = owner {
+            if let Some(owner) = &owner {
                 identity["descriptor_owner"] = json!(owner);
                 identity["descriptor_owner_verified"] = json!(false);
             }
@@ -45,6 +47,11 @@ pub(super) fn run(cli: &Cli) -> Outcome {
                 | Command::Ready(_)
                 | Command::Count(_)
                 | Command::Close(_) => (),
+                Command::Reopen(_)
+                | Command::Defer(_)
+                | Command::Undefer(_)
+                | Command::Dep { .. }
+                    if live_mode => {}
                 _ => {
                     return Err(SdError::refused(
                         "this command is unavailable in mini proposal mode",
@@ -70,6 +77,19 @@ pub(super) fn run(cli: &Cli) -> Outcome {
                 prefix: cfg.prefix.clone(),
                 claims: claims(cli)?,
             };
+            if let Some(home) = &cli.mini_home {
+                let live = super::mini_live::Live {
+                    home: super::mini_live::HomeTarget::Local(home.clone()),
+                    mini: cli.mini.as_deref().expect("mini selected"),
+                    entry: mini.entry().clone(),
+                    owner: owner.expect("--mini-home requires --mini-descriptor"),
+                    quipu: cli.mini_quipu.clone().unwrap_or_else(|| "quipu".into()),
+                };
+                result::request_phase(cli.command.writes());
+                let (outcome, meta) = live.run(cli, &cfg, &ctx, &graph, mini)?;
+                live_meta = meta;
+                return Ok(outcome);
+            }
             let mut backend = MiniBackend::new(mini, &graph);
             result::request_phase(cli.command.writes());
             dispatch(cli, &cfg, &ctx, &mut backend)
@@ -90,12 +110,26 @@ pub(super) fn run(cli: &Cli) -> Outcome {
                 value = json!({"data": value});
             }
             let object = value.as_object_mut().expect("object");
-            object.insert("mode".into(), json!("mini-proposal"));
+            if live_mode {
+                object.insert("mode".into(), json!("mini-live"));
+                object.insert("live".into(), live_meta.clone());
+            } else {
+                object.insert("mode".into(), json!("mini-proposal"));
+            }
             for (key, value) in identity.as_object().expect("identity").iter() {
                 object.insert(key.clone(), value.clone());
             }
             o.stdout = format!("{}\n", serde_json::to_string_pretty(&value).expect("JSON"));
         }
+    } else if o.code == 0 && live_mode {
+        let note = match live_meta.get("applied").and_then(Json::as_str) {
+            Some("home") => "\nmini-live: applied at home first, then mirrored into the mini\n",
+            None if live_meta == json!("mini-proposal") => {
+                "\nmini-live: narrative kept as a local proposal; it merges before close\n"
+            }
+            _ => "",
+        };
+        o.stderr.push_str(note);
     } else if o.code == 0 {
         o.stderr
             .push_str("\nmini-proposal: local proposal only; merge through quipu mini merge\n");

@@ -30,7 +30,7 @@ current. That is a fact-level pin.
 
 ## A pin that crosses teams
 
-When a ledger is shared as a pendant (see [Sharing a ledger](qpack-sharing.md)),
+When a ledger is shared as a pendant (see [Sharing a ledger](pendant-sharing.md)),
 a pinned reference is three things:
 
 - the payload hash of the shared ledger;

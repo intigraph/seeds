@@ -632,3 +632,216 @@ fn pending_remainder_fences_a_new_incoming_head() {
         assert_eq!(f.hash(), before);
     }
 }
+
+// ---------------------------------------------------------------- live mode
+
+impl Fixture {
+    /// sd in live mode: actionable writes go to the registered home first.
+    fn live(&self, name: &str, quipu: &Path, args: &[&str]) -> (i32, Value) {
+        let output = Command::new(env!("CARGO_BIN_EXE_sd"))
+            .arg("--mini")
+            .arg(self.mini(name))
+            .arg("--mini-descriptor")
+            .arg(self.root.path().join(format!("{name}.json")))
+            .arg("--mini-home")
+            .arg(self.home())
+            .arg("--mini-quipu")
+            .arg(quipu)
+            .args(["--graph", &self.graph, "--actor", name, "--json"])
+            .args(args)
+            .current_dir(self.root.path())
+            .env("HOME", self.root.path())
+            .env("XDG_CONFIG_HOME", self.root.path())
+            .env("QUIPU_MINI_OWNERS", self.root.path().join("owners.json"))
+            .env_remove("SEEDS_QUIPU_URL")
+            .env_remove("SEEDS_QUIPU_STORE")
+            .env_remove("SEEDS_GRAPH")
+            .output()
+            .unwrap();
+        let value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| json!({"stderr":String::from_utf8_lossy(&output.stderr)}));
+        (output.status.code().unwrap_or(-1), value)
+    }
+    fn latest_tx(&self) -> i64 {
+        Store::open_cold_read_only(&self.home())
+            .unwrap()
+            .latest_tx_id()
+            .unwrap()
+    }
+}
+
+#[test]
+#[ignore = "pinned release"]
+fn live_second_claim_refuses_at_home_with_zero_home_writes() {
+    for graph in graphs() {
+        let f = Fixture::new(graph);
+        f.register("a");
+        f.register("b");
+        let quipu = binary();
+        let id = f.seed("Z").id;
+        let (exit, v) = f.live("a", &quipu, &["update", &id, "--claim"]);
+        assert_eq!(exit, 0, "{v}");
+        assert_eq!(v["live"]["applied"], "home", "{v}");
+        assert_eq!(f.seed("Z").assignee.as_deref(), Some("a"));
+        let (home, tx) = (f.content_hash(), f.latest_tx());
+        let (exit, v) = f.live("b", &quipu, &["update", &id, "--claim"]);
+        assert_eq!(exit, 4, "{v}");
+        assert_eq!(f.latest_tx(), tx, "the loser wrote a home transaction");
+        assert_eq!(f.content_hash(), home, "the loser changed home content");
+        assert_eq!(f.seed("Z").assignee.as_deref(), Some("a"));
+    }
+}
+
+#[test]
+#[ignore = "pinned release"]
+fn live_close_merges_narrative_then_closes_at_home_after_the_receipt() {
+    for graph in graphs() {
+        let f = Fixture::new(graph);
+        f.register("a");
+        let quipu = binary();
+        let id = f.seed("X").id;
+        assert_eq!(f.live("a", &quipu, &["update", &id, "--claim"]).0, 0);
+        let (exit, v) = f.live("a", &quipu, &["update", &id, "--notes", "halfway"]);
+        assert_eq!(
+            (exit, v["live"].clone()),
+            (0, json!("mini-proposal")),
+            "{v}"
+        );
+        assert_eq!(
+            f.seed("X").notes,
+            None,
+            "narrative reached home before close"
+        );
+        let (exit, closed) = f.live("a", &quipu, &["close", &id, "--reason", "shipped"]);
+        assert_eq!(exit, 0, "{closed}");
+        let merge = &closed["live"]["merge"];
+        let home = f.seed("X");
+        assert_eq!(home.status, "closed");
+        assert_eq!(home.notes.as_deref(), Some("halfway"));
+        let reason = home.close_reason.unwrap();
+        assert!(
+            reason.contains(merge["merge_id"].as_str().unwrap())
+                && reason.contains(merge["incoming"].as_str().unwrap()),
+            "{reason}"
+        );
+        // The cited receipt exists at home, and every merge transaction
+        // precedes the home close.
+        let (exit, receipt) = f.call_named(
+            &["receipt", "--incoming", merge["incoming"].as_str().unwrap()],
+            "a",
+        );
+        assert_eq!(exit, 0, "{receipt}");
+        assert_eq!(receipt["merge_id"], merge["merge_id"]);
+        let close_tx = closed["live"]["home_tx"].as_i64().unwrap();
+        for tx in receipt["receipt"]["receive_tx"].as_array().unwrap() {
+            assert!(
+                tx.as_i64().unwrap() < close_tx,
+                "{receipt} vs close {close_tx}"
+            );
+        }
+        // The mini follows home after the close.
+        let (exit, shown) = f.sd("a", &["show", &id]);
+        assert_eq!(exit, 0, "{shown}");
+        assert!(shown.to_string().contains("\"closed\""), "{shown}");
+    }
+}
+
+#[test]
+#[ignore = "pinned release"]
+fn live_crash_before_merge_leaves_proposal_and_named_home_claim() {
+    for graph in graphs() {
+        let f = Fixture::new(graph);
+        f.register("a");
+        let quipu = binary();
+        // Delegates to the pinned binary, except that merge kills sd.
+        let crash = f.root.path().join("quipu-crash");
+        fs::write(
+            &crash,
+            format!(
+                "#!/bin/sh\nif [ \"$2\" = merge ]; then kill -9 $PPID; sleep 5; exit 1; fi\nexec '{}' \"$@\"\n",
+                quipu.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&crash, fs::Permissions::from_mode(0o700)).unwrap();
+        let id = f.seed("Y").id;
+        assert_eq!(f.live("a", &quipu, &["update", &id, "--claim"]).0, 0);
+        assert_eq!(
+            f.live("a", &quipu, &["update", &id, "--notes", "halfway"])
+                .0,
+            0
+        );
+        let tx = f.latest_tx();
+        let (exit, _) = f.live("a", &crash, &["close", &id, "--reason", "shipped"]);
+        assert_eq!(exit, -1, "sd must have died by signal");
+        assert_eq!(f.latest_tx(), tx, "home changed after the crash");
+        let home = f.seed("Y");
+        assert_eq!(
+            (home.status.as_str(), home.assignee.as_deref()),
+            ("in_progress", Some("a"))
+        );
+        assert_eq!(home.notes, None);
+        // The proposal is still in the mini file.
+        let (exit, shown) = f.sd("a", &["show", &id]);
+        assert_eq!(exit, 0, "{shown}");
+        assert!(shown.to_string().contains("halfway"), "{shown}");
+        // The home claim names the mini (fork name and mini store id).
+        let mini_store = f.register_value("a")["mini"]["store_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let store = Store::open_cold_read_only(&f.home()).unwrap();
+        let pg = store
+            .committed_graph_id(&seeds::vocab::provenance_graph(graph))
+            .unwrap()
+            .unwrap();
+        let named = store
+            .facts_as_of_in_graph(&quipu::store::AsOf { tx: None, valid_at: None }, pg)
+            .unwrap()
+            .into_iter()
+            .any(|fact| matches!(&fact.value, TermValue::Str(s) if s.ends_with(&format!(";live-mini=a@{mini_store}"))));
+        assert!(named, "no home write names the mini");
+        // Rerunning with the real merge path finishes the close.
+        let (exit, closed) = f.live("a", &quipu, &["close", &id, "--reason", "shipped"]);
+        assert_eq!(exit, 0, "{closed}");
+        assert_eq!(f.seed("Y").status, "closed");
+        assert_eq!(f.seed("Y").notes.as_deref(), Some("halfway"));
+    }
+}
+
+impl Fixture {
+    fn register_value(&self, name: &str) -> Value {
+        serde_json::from_slice(&fs::read(self.root.path().join(format!("{name}.json"))).unwrap())
+            .unwrap()
+    }
+}
+
+#[test]
+#[ignore = "pinned release"]
+fn live_close_with_a_refused_merge_keeps_the_item_in_progress() {
+    // The pinned release's current-home shape gate refuses merged Seeds
+    // comments, so a pending narrative comment makes the merge refuse.
+    let graph = "urn:fixture:project";
+    let f = Fixture::new(graph);
+    f.register("a");
+    let quipu = binary();
+    let id = f.seed("X").id;
+    assert_eq!(f.live("a", &quipu, &["update", &id, "--claim"]).0, 0);
+    let (exit, v) = f.live("a", &quipu, &["comments", "add", &id, "parser landed"]);
+    assert_eq!(
+        (exit, v["live"].clone()),
+        (0, json!("mini-proposal")),
+        "{v}"
+    );
+    let (home, tx) = (f.content_hash(), f.latest_tx());
+    let (exit, v) = f.live("a", &quipu, &["close", &id, "--reason", "shipped"]);
+    assert_ne!(exit, 0, "{v}");
+    assert!(v.to_string().contains("was not closed"), "{v}");
+    assert_eq!(f.latest_tx(), tx);
+    assert_eq!(f.content_hash(), home);
+    let seed = f.seed("X");
+    assert_eq!(
+        (seed.status.as_str(), seed.assignee.as_deref()),
+        ("in_progress", Some("a"))
+    );
+}

@@ -39,6 +39,8 @@ pub mod intake;
 pub mod message;
 #[cfg(feature = "native")]
 pub mod mini_backend;
+#[cfg(feature = "native")]
+pub mod mini_live;
 pub mod model;
 pub mod output;
 pub mod pendant;

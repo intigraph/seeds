@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.37.1] - 2026-12-09
+
+### Build
+
+- *(deps)* Pin quipu-ai 0.19.18 and its SHACL engine (#443) ([6832702](https://github.com/scbrown/seeds/commit/68327027c79401df960f39e80be272e4f28be207))
+
 ## [0.37.0] - 2026-12-08
 
 ### Added

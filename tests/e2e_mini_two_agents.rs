@@ -136,7 +136,7 @@ fn binary() -> std::path::PathBuf {
             "{:x}",
             Sha256::digest(fs::read(&path).expect("pinned quipu binary"))
         ),
-        "c4f696af7a868c0af4c7153bf3ddd1282cd3e214d5edcb17a564efb19a7ed4a0"
+        "98442e4e09f83f945d4d5223fda83486d679672594b3352ab9b22604bbd4cd14"
     );
     path
 }

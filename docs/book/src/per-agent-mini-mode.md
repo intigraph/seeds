@@ -67,7 +67,7 @@ stored carriage declarations and newly carried shapes without home effects.
 
 ## Disposable acceptance
 
-On Linux x86-64, `just mini-test` downloads the pinned Quipu 0.19.15 release, verifies the archive
+On Linux x86-64, `just mini-test` downloads the pinned Quipu 0.19.18 release, verifies the archive
 SHA-256 before execution, verifies the executable again in the tests, and runs
 all 15 cases in `tests/e2e_mini_two_agents.rs`, including both integrity
 regressions, plan-based conflict resolution, and live mode: a losing second

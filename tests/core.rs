@@ -404,7 +404,7 @@ fn item_snapshot_matches_full_state_without_unrelated_seeds() {
     assert!(b
         .snapshot_items(&["absent".into()])
         .unwrap()
-        .issues
+        .seeds
         .is_empty());
     engine::update(
         &mut b,

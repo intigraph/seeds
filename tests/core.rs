@@ -6298,6 +6298,12 @@ fn create_closed_is_atomic_and_never_ready() {
         fn snapshot(&self, at: Option<u64>) -> seeds::error::Result<seeds::model::Snapshot> {
             self.inner.snapshot(at)
         }
+        fn ready_ids(&self, at: Option<u64>) -> seeds::error::Result<Vec<String>> {
+            self.inner.ready_ids(at)
+        }
+        fn claims_of(&self, id: &str) -> seeds::error::Result<Vec<(u64, seeds::backend::Claims)>> {
+            self.inner.claims_of(id)
+        }
         fn commit(&mut self, batch: &WriteBatch, ctx: &Ctx) -> seeds::error::Result<u64> {
             self.writes += 1;
             assert_eq!(batch.seeds.len(), 1);

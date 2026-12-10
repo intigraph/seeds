@@ -46,7 +46,9 @@ pub(super) fn collect(
             )
         })
         .unwrap_or_default();
-    let pattern = format!("VALUES ?window {{ {values} }} GRAPH ?window {{ ?m a <{s}Message> ; <{s}recipient> <{}> ; <{s}dateSent> ?sent . {cutoff} FILTER NOT EXISTS {{ ?m <{s}dateRead> ?read . FILTER(isLiteral(?read)) }} }}", vocab::principal_iri(recipient));
+    // Start with the selective recipient index before expanding message type.
+    // Triple order affects the remote engine's nested BGP work on large windows.
+    let pattern = format!("VALUES ?window {{ {values} }} GRAPH ?window {{ ?m <{s}recipient> <{}> ; <{s}dateSent> ?sent ; a <{s}Message> . {cutoff} FILTER NOT EXISTS {{ ?m <{s}dateRead> ?read . FILTER(isLiteral(?read)) }} }}", vocab::principal_iri(recipient));
     // Share the matching work between the count and page. A sentinel cap
     // prevents a partial match set from becoming an understated total.
     let query = format!(

@@ -2157,6 +2157,29 @@ fn create_takes_an_initial_status_or_a_defer_date() {
         (Some("deferred"), Some("2099-01-01"))
     );
     assert_eq!(code(&sb.run(&["create", "x", "--status", "closed"])), 2);
+    let closed = sb.json(&[
+        "create",
+        "completed result",
+        "--status",
+        "closed",
+        "--reason",
+        "Recorded",
+    ]);
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["closed_at"], closed["created_at"]);
+    assert_eq!(closed["close_reason"], "Recorded");
+    let ready = sb.json(&["ready"]);
+    assert!(!ready
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == closed["id"]));
+    assert_eq!(
+        code(&sb.run(&["create", "invalid status", "--status", "unknown"])),
+        2
+    );
+    assert!(sb.ok(&["create", "--help"]).contains("--reason"));
+
     assert_eq!(
         code(&sb.run(&["create", "x", "--status", "open", "--defer", "+1d"])),
         2

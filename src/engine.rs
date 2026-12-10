@@ -86,8 +86,10 @@ pub struct CreateReq {
     /// Which entry into `step` this is (1 when absent).
     pub visit: Option<u32>,
     /// Compute and return the seed without writing it.
-    /// Initial status (open, in_progress, blocked, deferred); default open.
+    /// Initial status (open, in_progress, blocked, deferred, closed); default open.
     pub status: Option<String>,
+    /// Required non-empty close reason when creating a closed seed.
+    pub reason: Option<String>,
     /// Defer until this (br's forms); implies status deferred.
     pub defer: Option<String>,
     pub dry_run: bool,
@@ -186,12 +188,15 @@ fn new_seed(
     }
     if let Some(st) = &req.status {
         let st = model::parse_status(st)?;
-        if st == model::TOMBSTONE || st == "closed" {
+        if st == model::TOMBSTONE {
             return Err(SdError::usage(format!(
                 "create cannot start a seed as {st}; create it, then sd close or sd delete it"
             )));
         }
-        seed.status = st;
+        if st == "closed" && req.reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
+            return Err(SdError::usage("creating a closed seed requires --reason"));
+        }
+        set_status(&mut seed, &st, &ctx.now, req.reason.as_deref());
     }
     if let Some(d) = &req.defer {
         if req.status.as_deref().is_some_and(|s| s != "deferred") {

@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.38.1] - 2026-12-10
+
+### Perf
+
+- *(inbox)* Bind the recipient before expanding message facts (#448) ([7acd2d5](https://github.com/scbrown/seeds/commit/7acd2d553c554b0737d6d513e44514cd9db42145))
+
 ## [0.38.0] - 2026-12-10
 
 ### Testing

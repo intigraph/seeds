@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.38.0] - 2026-12-10
+
+### Testing
+
+- *(create)* Complete backend observation adapter (#446) ([a05651c](https://github.com/scbrown/seeds/commit/a05651c80b230789c7e226e37b5b1f7ad8938919))
+
 ## [0.37.1] - 2026-12-09
 
 ### Build

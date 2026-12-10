@@ -2980,6 +2980,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                 step: a.step.clone(),
                 visit: a.visit,
                 status: a.status.clone(),
+                reason: a.reason.clone(),
                 defer: a.defer.clone(),
                 dry_run: a.dry_run,
             };

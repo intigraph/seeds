@@ -634,7 +634,7 @@ pub struct CreateArgs {
     /// Criteria, Priority, Type, Assignee, Labels, Parent, Dependencies). br's --file
     #[arg(short = 'f', long = "file", value_name = "FILE", conflicts_with_all = [
         "title", "title_flag", "issue_type", "priority", "description", "status", "defer",
-        "description_file", "assignee", "owner", "labels", "parent", "deps", "workflow_run",
+        "description_file", "reason", "assignee", "owner", "labels", "parent", "deps", "workflow_run",
         "step", "visit", "acceptance_criteria", "external_ref", "due", "estimate", "slug",
         "agent_context", "ephemeral", "unblocks", "default", "expires_at", "new_despite", "because",
     ])]
@@ -662,9 +662,12 @@ pub struct CreateArgs {
     /// Description
     #[arg(short, long, visible_alias = "body")]
     pub description: Option<String>,
-    /// Initial status (open, in_progress, blocked or deferred; default open)
+    /// Initial status (open, in_progress, blocked, deferred or closed; default open)
     #[arg(short, long)]
     pub status: Option<String>,
+    /// Close reason (required with --status closed)
+    #[arg(long)]
+    pub reason: Option<String>,
     /// Defer until: +1d, tomorrow, YYYY-MM-DD, RFC 3339 (status deferred)
     #[arg(long)]
     pub defer: Option<String>,

@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.38.5] - 2026-12-11
+
+### Added
+
+- *(labels)* Check repo:<owner>/<name> labels and advise when a work seed has none (#456) ([3a30906](https://github.com/scbrown/seeds/commit/3a30906a06c2ff2f4aa2b1c0e9b7f742e1b9345c))
+
 ## [0.38.4] - 2026-12-11
 
 ### Testing

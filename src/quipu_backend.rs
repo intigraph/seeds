@@ -42,6 +42,9 @@ enum BackendStore {
     Owned(Box<Store>),
     #[cfg(feature = "native")]
     Mini(Box<quipu::store::graph_owner::mini_fork::local::MiniQuipu>),
+    /// A standalone (UNBOUND) proposal mini: no home, cut or pinned shapes.
+    #[cfg(feature = "native")]
+    Unbound(Box<quipu::store::graph_owner::mini_fork::local::unbound::UnboundMini>),
 }
 impl std::ops::Deref for BackendStore {
     type Target = Store;
@@ -50,6 +53,8 @@ impl std::ops::Deref for BackendStore {
             Self::Owned(store) => store,
             #[cfg(feature = "native")]
             Self::Mini(mini) => mini.store(),
+            #[cfg(feature = "native")]
+            Self::Unbound(mini) => mini.store(),
         }
     }
 }
@@ -61,6 +66,10 @@ impl BackendStore {
             Self::Mini(_) => Err(SdError::refused(
                 "mini proposals require membership-checked writes",
             )),
+            #[cfg(feature = "native")]
+            Self::Unbound(_) => Err(SdError::refused(
+                "mini proposals require membership-checked writes",
+            )),
         }
     }
     fn write_graph(&self, iri: &str) -> Result<i64> {
@@ -69,6 +78,12 @@ impl BackendStore {
             #[cfg(feature = "native")]
             Self::Mini(_) => self.committed_graph_id(iri)?.ok_or_else(|| {
                 SdError::refused(format!("mini graph is absent: {iri}; nothing was written"))
+            }),
+            #[cfg(feature = "native")]
+            Self::Unbound(_) => self.committed_graph_id(iri)?.ok_or_else(|| {
+                SdError::refused(format!(
+                    "{iri} is not a writable graph of this unbound mini; nothing was written"
+                ))
             }),
         }
     }
@@ -96,11 +111,36 @@ impl QuipuBackend {
         }
     }
 
+    /// Wrap a standalone (UNBOUND) proposal mini. No graph or shapes are created.
+    #[cfg(feature = "native")]
+    pub(crate) fn unbound(
+        mini: quipu::store::graph_owner::mini_fork::local::unbound::UnboundMini,
+        graph: &str,
+    ) -> Self {
+        Self {
+            store: BackendStore::Unbound(Box::new(mini)),
+            graph_iri: graph.into(),
+            writable: true,
+            lane_caps: Default::default(),
+            read_observer: None,
+        }
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn unbound_entry(
+        &self,
+    ) -> &quipu::store::graph_owner::mini_fork::local::unbound::UnboundEntry {
+        match &self.store {
+            BackendStore::Unbound(mini) => mini.entry(),
+            _ => unreachable!("only called by UnboundBackend"),
+        }
+    }
+
     #[cfg(feature = "native")]
     pub(crate) fn mini_entry(&self) -> &quipu::store::graph_owner::mini_fork::MiniForkEntry {
         match &self.store {
             BackendStore::Mini(mini) => mini.entry(),
-            BackendStore::Owned(_) => unreachable!("only called by MiniBackend"),
+            _ => unreachable!("only called by MiniBackend"),
         }
     }
 
@@ -1204,13 +1244,23 @@ impl Backend for QuipuBackend {
             return Ok(u64::try_from(self.store.transaction_head()?).unwrap_or(0));
         }
         #[cfg(feature = "native")]
-        if matches!(self.store, BackendStore::Mini(_)) {
+        if matches!(self.store, BackendStore::Mini(_) | BackendStore::Unbound(_)) {
             let named: Vec<_> = batches
                 .iter()
                 .map(|(g, d)| self.store.resolve(*g).map(|iri| (iri, d.clone())))
                 .collect::<std::result::Result<_, _>>()?;
             let parts: Vec<_> = named.iter().map(|(g, d)| (g.as_str(), d.clone())).collect();
             if let BackendStore::Mini(mini) = &mut self.store {
+                return Ok(u64::try_from(mini.transact_graphs(
+                    &parts,
+                    &ctx.now,
+                    Some(&ctx.actor),
+                )?)
+                .unwrap_or(0));
+            }
+            // One local transaction across every part; membership is checked
+            // by the mini before staging and again by its SQL triggers.
+            if let BackendStore::Unbound(mini) = &mut self.store {
                 return Ok(u64::try_from(mini.transact_graphs(
                     &parts,
                     &ctx.now,

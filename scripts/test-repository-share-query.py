@@ -37,14 +37,12 @@ def public(node):
 
 
 def published(triples):
-    """Rename subjects and non-class objects, and link each renamed subject back."""
+    """Rename subjects and non-class objects; no former-name alias (quipu #1254)."""
     out = set()
     for s, p, o in triples:
         new = public(s)
         obj = o if p == RDF.type or not isinstance(o, URIRef) else public(o)
         out.add((new, p, obj))
-        if new != s:
-            out.add((new, OWL_NS.sameAs, s))
     return out
 
 
@@ -151,13 +149,13 @@ class RepositoryQuery(unittest.TestCase):
         self.assertIn((new, RDF.type, A.Document), result)
         self.assertIn((new, RDFS.seeAlso, URIRef(W3ID + "quipu/id/doc/README.md")), result)
         self.assertIn((new, A.mentions, literal), result)
-        self.assertIn((new, OWL_NS.sameAs, own), result)
+        self.assertNotIn((new, OWL_NS.sameAs, own), result)
         for s, p, o in result:
             self.assertFalse(str(s).startswith(str(A)), s)
             if p not in (OWL_NS.sameAs, RDF.type) and isinstance(o, URIRef):
                 self.assertFalse(str(o).startswith(str(A)), o)
 
-    def test_build_admits_only_exact_former_name_links(self):
+    def test_build_refuses_every_former_name_alias(self):
         spec = importlib.util.spec_from_file_location(
             "share_builder", Path(__file__).resolve().parents[1] / "scripts/build-repository-share.py")
         builder = importlib.util.module_from_spec(spec)
@@ -170,21 +168,20 @@ class RepositoryQuery(unittest.TestCase):
         same = "<http://www.w3.org/2002/07/owl#sameAs>"
         with tempfile.TemporaryDirectory() as work:
             export = Path(work) / "export.nt"
-            export.write_bytes(source.query(QUERY).graph.serialize(format="nt", encoding="utf-8"))
-            self.assertEqual(builder.verify_former_names(export), 1)
+            result = source.query(QUERY).graph
+            self.assertFalse(any(p == OWL_NS.sameAs for _, p, _ in result))
+            export.write_bytes(result.serialize(format="nt", encoding="utf-8"))
+            self.assertEqual(builder.verify_public_names(export), 1)
             refused = {
+                "exact former name": f"<{new}> {same} <{own}> .",
                 "arbitrary": f"<{new}> {same} <https://example.org/other> .",
-                "mismatched path": f"<{new}> {same} <{A}doc/seeds/OTHER.md> .",
-                "other repository": f"<{new}> {same} <{A}doc/quipu/README.md> .",
                 "reverse": f"<{own}> {same} <{new}> .",
-                "public to public": f"<{new}> {same} <https://w3id.org/intigraph/quipu/id/doc/README.md> .",
-                "second link": f"<{new}> {same} <{own}> .\n<{new}> {same} <{own}> .",
             }
             for name, line in refused.items():
                 with self.subTest(name=name):
                     export.write_text(line + "\n")
                     with self.assertRaises(ValueError):
-                        builder.verify_former_names(export)
+                        builder.verify_public_names(export)
 
 if __name__ == "__main__":
     unittest.main()

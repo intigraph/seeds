@@ -1,7 +1,21 @@
 //! Opt-in mini routing precedes all ordinary store and remote command paths.
 use super::*;
-use crate::mini_backend::MiniBackend;
-use quipu::store::graph_owner::mini_fork::local::MiniQuipu;
+use crate::mini_backend::{MiniBackend, UnboundBackend};
+use quipu::store::graph_owner::mini_fork::local::{unbound::UnboundMini, MiniQuipu};
+
+/// The mini file as opened: a home-bound fork, or a standalone UNBOUND proposal store.
+enum Opened {
+    Bound(Box<MiniQuipu>),
+    Unbound(Box<UnboundMini>),
+}
+
+fn read_descriptor(path: &std::path::Path) -> Result<Json> {
+    serde_json::from_slice(
+        &std::fs::read(path)
+            .map_err(|e| SdError::refused(format!("cannot read mini descriptor: {e}")))?,
+    )
+    .map_err(|e| SdError::refused(format!("invalid mini descriptor JSON: {e}")))
+}
 
 pub(super) fn run(cli: &Cli) -> Outcome {
     let mut identity = json!({"store_id":null,"log_epoch":null,"base_cut":null});
@@ -16,24 +30,51 @@ pub(super) fn run(cli: &Cli) -> Outcome {
             } else {
                 None
             };
-            let mini = MiniQuipu::open_recorded(cli.mini.as_deref().expect("mini selected"))?;
-            let owner = if let Some(path) = &cli.mini_descriptor {
-                let descriptor: Json =
-                    serde_json::from_slice(&std::fs::read(path).map_err(|e| {
-                        SdError::refused(format!("cannot read mini descriptor: {e}"))
-                    })?)
-                    .map_err(|e| SdError::refused(format!("invalid mini descriptor JSON: {e}")))?;
-                Some(MiniBackend::check_descriptor(mini.entry(), &descriptor)?)
+            let path = cli.mini.as_deref().expect("mini selected");
+            let descriptor = cli
+                .mini_descriptor
+                .as_deref()
+                .map(read_descriptor)
+                .transpose()?;
+            // A standalone mini is selected only by its descriptor, before any
+            // open: the bound reader must never touch an UNBOUND file.
+            let unbound = descriptor
+                .as_ref()
+                .is_some_and(|d| d.get("base") == Some(&json!("UNBOUND")));
+            let (mini, owner) = if unbound {
+                let d = descriptor.as_ref().expect("descriptor");
+                let field = |key: &str| {
+                    d.get(key).and_then(Json::as_str).ok_or_else(|| {
+                        SdError::refused(format!(
+                            "unbound mini descriptor needs a string {key}; nothing was written"
+                        ))
+                    })
+                };
+                let mini = UnboundMini::open(path, field("owner")?, field("fork_name")?)?;
+                let owner = UnboundBackend::check_descriptor(mini.entry(), d)?;
+                let entry = mini.entry();
+                identity = json!({"store_id":entry.store_id,"log_epoch":entry.log_epoch,"base_cut":"UNBOUND"});
+                (Opened::Unbound(Box::new(mini)), Some(owner))
             } else {
-                None
+                let mini = MiniQuipu::open_recorded(path)?;
+                let owner = descriptor
+                    .as_ref()
+                    .map(|d| MiniBackend::check_descriptor(mini.entry(), d))
+                    .transpose()?;
+                let entry = mini.entry();
+                identity = json!({"store_id":entry.store_id,"log_epoch":entry.log_epoch,"base_cut":entry.base});
+                (Opened::Bound(Box::new(mini)), owner)
             };
-            let entry = mini.entry();
-            identity = json!({"store_id":entry.store_id,"log_epoch":entry.log_epoch,"base_cut":entry.base});
             if let Some(owner) = &owner {
                 identity["descriptor_owner"] = json!(owner);
                 identity["descriptor_owner_verified"] = json!(false);
             }
             match &cli.command {
+                Command::Sync(_) if unbound => {
+                    return Err(SdError::refused(
+                        "unbound mini proposals cannot merge; they are held for a lead decision",
+                    ))
+                }
                 Command::Sync(_) => {
                     return Err(SdError::refused(
                         "mini proposals merge back through `quipu mini merge`",
@@ -76,6 +117,19 @@ pub(super) fn run(cli: &Cli) -> Outcome {
                 actor: actor(cli),
                 prefix: cfg.prefix.clone(),
                 claims: claims(cli)?,
+            };
+            let mini = match mini {
+                Opened::Bound(mini) => *mini,
+                Opened::Unbound(mini) => {
+                    if live_mode {
+                        return Err(SdError::refused(
+                            "an unbound mini has no home; live mode is unavailable and nothing was written",
+                        ));
+                    }
+                    let mut backend = UnboundBackend::new(*mini, &graph);
+                    result::request_phase(cli.command.writes());
+                    return dispatch(cli, &cfg, &ctx, &mut backend);
+                }
             };
             if let Some(home) = &cli.mini_home {
                 let live = super::mini_live::Live {
@@ -130,6 +184,10 @@ pub(super) fn run(cli: &Cli) -> Outcome {
             _ => "",
         };
         o.stderr.push_str(note);
+    } else if o.code == 0 && identity["base_cut"] == json!("UNBOUND") {
+        o.stderr.push_str(
+            "\nmini-proposal: local proposal in an UNBOUND mini; merge held for a lead decision\n",
+        );
     } else if o.code == 0 {
         o.stderr
             .push_str("\nmini-proposal: local proposal only; merge through quipu mini merge\n");

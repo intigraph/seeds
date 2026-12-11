@@ -4478,3 +4478,55 @@ fn search_terms_any_order_phrases_and_any() {
     assert!(!sb.run(&["search", "\"unfinished"]).status.success());
     assert!(!sb.run(&["search", "\"\""]).status.success());
 }
+
+#[test]
+fn a_repo_label_is_checked_and_a_work_seed_without_one_is_advised() {
+    let sb = Sandbox::new("repo-label");
+    let err = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+
+    // A task with no repo label is written, with one advisory line.
+    let o = sb.run(&["create", "Fix the parser", "-t", "task", "--silent"]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let id = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let advice = err(&o);
+    assert_eq!(advice.matches("names no repository").count(), 1, "{advice}");
+    assert!(
+        advice.contains(&format!("sd label add {id} repo:<owner>/<name>")),
+        "{advice}"
+    );
+
+    // --json is unchanged: the advisory goes to stderr only.
+    let o = sb.run(&["create", "Add a flag", "-t", "feature", "--json"]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    serde_json::from_slice::<Value>(&o.stdout).expect("stdout stays JSON");
+    assert!(err(&o).contains("names no repository"), "{}", err(&o));
+
+    // A well-formed repo label, or a type that is not work, gets no advisory.
+    let o = sb.run(&[
+        "create",
+        "Fix the lexer",
+        "-t",
+        "bug",
+        "-l",
+        "repo:scbrown/seeds",
+        "--silent",
+    ]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(!err(&o).contains("names no repository"), "{}", err(&o));
+    let o = sb.run(&["create", "Plan the quarter", "-t", "epic", "--silent"]);
+    assert!(!err(&o).contains("names no repository"), "{}", err(&o));
+
+    // A malformed repo label is refused on create, add and rename; nothing is written.
+    let before = ids(&sb.json(&["list"])).len();
+    let o = sb.run(&["create", "Bad repo", "-l", "repo:seeds"]);
+    assert_eq!(code(&o), 5, "{}", err(&o));
+    assert!(err(&o).contains("repo:<owner>/<name>"), "{}", err(&o));
+    assert_eq!(ids(&sb.json(&["list"])).len(), before);
+    let o = sb.run(&["label", "add", &id, "repo:scbrown/seeds/extra"]);
+    assert_eq!(code(&o), 5, "{}", err(&o));
+    assert!(err(&o).contains("repo:<owner>/<name>"), "{}", err(&o));
+    sb.ok(&["label", "add", &id, "infra"]);
+    let o = sb.run(&["label", "rename", "infra", "repo:infra"]);
+    assert_eq!(code(&o), 5, "{}", err(&o));
+    sb.ok(&["label", "add", &id, "repo:scbrown/seeds"]);
+}

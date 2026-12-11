@@ -47,6 +47,7 @@ pub mod pendant;
 pub mod projection;
 pub mod quipu_backend;
 pub mod rank;
+pub mod repo_label;
 pub mod schema;
 pub mod spec;
 pub mod sync;

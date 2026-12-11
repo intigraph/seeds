@@ -558,6 +558,37 @@ mod shape_tests {
         );
     }
 
+    #[test]
+    fn a_malformed_repo_label_is_refused_and_a_well_formed_one_conforms() {
+        let keywords = vocab::term::label();
+        for good in [
+            "repo:scbrown/seeds",
+            "repo:a-b/c.d_e",
+            "repository",
+            "r",
+            "re:x",
+            "Repo:x",
+        ] {
+            mutant(0, |f| f.push((keywords.clone(), Obj::Str(good.into()))))
+                .unwrap_or_else(|e| panic!("{good}: must conform: {}", e.message));
+        }
+        for bad in [
+            "repo:",
+            "repo:seeds",
+            "repo:/x",
+            "repo:x/",
+            "repo:x/y/z",
+            "repo:-x/y",
+            "repo:x/..",
+        ] {
+            refused(
+                mutant(0, |f| f.push((keywords.clone(), Obj::Str(bad.into())))),
+                bad,
+                "repo:<owner>/<name>",
+            );
+        }
+    }
+
     /// Validate `data` against a one-constraint shape on `ex:T`.
     fn probe(constraint: &str, data: &str) -> bool {
         let shapes = format!(

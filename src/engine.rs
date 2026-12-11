@@ -3635,6 +3635,7 @@ fn unique(ids: &[String]) -> Vec<String> {
 fn new_labels(existing: &BTreeSet<String>, labels: BTreeSet<String>) -> Result<BTreeSet<String>> {
     for l in labels.difference(existing) {
         crate::blockers::refuse_block_label(l)?;
+        crate::repo_label::refuse_malformed(l)?;
     }
     Ok(labels)
 }
@@ -3661,6 +3662,7 @@ pub fn label_change(
         let changed = if add {
             if !before.labels.contains(&label) {
                 crate::blockers::refuse_block_label(&label)?;
+                crate::repo_label::refuse_malformed(&label)?;
             }
             s.labels.insert(label.clone())
         } else {
@@ -3703,6 +3705,7 @@ pub fn label_change(
 pub fn label_rename(b: &mut dyn Backend, ctx: &Ctx, old: &str, new: &str) -> Result<(usize, u64)> {
     let (old, new) = (one_label(old)?, one_label(new)?);
     crate::blockers::refuse_block_label(&new)?;
+    crate::repo_label::refuse_malformed(&new)?;
     let snap = b.snapshot(None)?;
     if old == new {
         return Ok((0, snap.tx));

@@ -2928,11 +2928,15 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                     .collect::<Vec<_>>()
                     .join("\n")
             };
+            let advice = seeds
+                .iter()
+                .filter_map(|s| crate::repo_label::advisory(&s.id, &s.issue_type, &s.labels))
+                .collect();
             Ok(ok(
                 json,
                 output::with_tx(output::seeds_json(&seeds), (!a.dry_run).then_some(tx)),
                 text,
-                vec![],
+                advice,
             ))
         }
         Command::Create(a) => {
@@ -3031,6 +3035,9 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             };
             let directive = intake::finish_directive_hint(b, directive);
             if !(existed || a.silent) { hints.extend(directive); }
+            if !existed {
+                hints.extend(crate::repo_label::advisory(&seed.id, &seed.issue_type, &seed.labels));
+            }
             Ok(ok(json, output::with_tx(seed.to_json(), tx), text, hints))
         }
         Command::Q(a) => {

@@ -118,3 +118,16 @@ Asks are absent from default lists, counts, statistics, lane capacity and
 `ready`, including lapsed deferred Asks. `list --type ask` and `count --type ask`
 select them explicitly; exact `show` still reads them. The older `question`
 type remains ordinary work and is not silently migrated.
+
+## The repository label
+
+A seed has no repository field. The repository its work lands in is the label
+`repo:<owner>/<name>`, for example `-l repo:scbrown/seeds`. The owner is
+letters, digits and `-`; the name is letters, digits, `.`, `_` and `-`. A
+`repo:` label of any other form is refused (exit 5) by `create`, `update`,
+`label add` and `label rename`, and by the seed shape (`seeds:SeedShape`) on
+every write. A seed may carry more than one.
+
+A `task`, `bug` or `feature` created without a `repo:` label gets one advisory
+line on stderr naming the `sd label add` that fills it. The seed is written
+either way, and `--json` output is unchanged.

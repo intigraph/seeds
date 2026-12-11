@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 
 - *(list)* Count the hidden asks/ops footer inside the list diagnostic span, so its reads no longer mark every span `phase_accounting_valid=false`; time `ready_ids` and `claims_of` there too
 - *(list)* The hidden asks/ops count reads only the statuses it can count, not every closed ask/ops item
+- *(history)* On a routed project, a seed migrated at cutover (earliest owner version above revision 1) now refuses explicitly with `history_precutover_routed` and the legacy read command, instead of a generic continuity error
 
 ## [0.38.5] - 2026-12-11
 

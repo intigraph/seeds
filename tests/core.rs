@@ -631,6 +631,13 @@ fn a_gate_lapses_back_to_ready_and_announces_it_exactly_once() {
     );
     blockers::engine::gate(&mut b, &ctx(2), &id, "lead", "sign-off", Some(&ctx(10).now)).unwrap();
     let seed = b.snapshot(None).unwrap().get(&id).unwrap().clone();
+    let active = seeds::output::gates_json(&seed, Some(&ctx(5).now));
+    assert_eq!(active["gates"][0]["state"], "active");
+    assert_eq!(active["gates"][0]["who"], "lead");
+    assert_eq!(active["gates"][0]["reason"], "sign-off");
+    let lapsed = seeds::output::gates_json(&seed, Some(&ctx(10).now));
+    assert_eq!(lapsed["gates"][0]["state"], "lapsed");
+    assert_eq!(active["gates"][0]["recheck_at"], ctx(10).now);
     assert_eq!(seed.status, "blocked");
     assert!(!ready_ids(&b, 5).contains(&id));
     let blocked = |b: &QuipuBackend, n: u32, lapsed: bool| {

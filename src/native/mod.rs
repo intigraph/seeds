@@ -3056,7 +3056,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             Ok(ok(json, value, seed.id.clone(), hints))
         }
         Command::Show(a) => {
-            show::run(a, b, at, json)
+            show::run(a, b, at, json, &ctx.now)
         }
         Command::List(a) => {
             let req = engine::ListReq {

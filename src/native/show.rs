@@ -8,6 +8,7 @@ pub(super) fn run(
     b: &dyn Backend,
     at: Option<u64>,
     as_json: bool,
+    now: &str,
 ) -> Result<Outcome> {
     let mut views = engine::show(b, &a.ids, at)?;
     let totals: Vec<_> = views.iter().map(|v| v.comments.len()).collect();
@@ -44,6 +45,12 @@ pub(super) fn run(
         if total > 20 {
             text.push_str("\n  Consolidate current state with sd rescope; historical comments remain available.");
         }
+        let gates = output::gates_json(&view.seed, Some(now));
+        if gates["status"] == "unknown" || gates["gates"].as_array().is_some_and(|g| !g.is_empty())
+        {
+            text.push_str(&format!("\ngates: {gates}"));
+        }
+        row["gates"] = gates;
         let external = crate::blockers::display(b, &view.seed, at);
         if crate::blockers::has_metadata(&view.seed) {
             text.push_str(&format!("\nexternal blockers: {external}"));

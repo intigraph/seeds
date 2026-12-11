@@ -45,8 +45,25 @@ fn view_json(v: &SeedView) -> Json {
     // archive, not the live graph (aegis-n0wc.1). Always present.
     o["archived"] = json!(v.archived.iter().collect::<Vec<_>>());
     // The native adapter replaces this with a live observation.
+    o["gates"] = gates_json(&v.seed, None);
     o["external_blockers"] = json!({"status":"not_observed","blockers":[]});
     o
+}
+
+/// Human and decision gates, separate from prerequisite dependencies.
+pub fn gates_json(seed: &Seed, now: Option<&str>) -> Json {
+    match crate::blockers::load(seed) {
+        Ok(ledger) => json!({"status":"exact", "gates":ledger.gates.iter().map(|gate| {
+            json!({"who":gate.who,"reason":gate.reason,"recheck_at":gate.recheck_at,
+                "actor":gate.actor,"created_at":gate.created_at,
+                "state":match now {
+                    Some(now) if crate::blockers::gate_lapsed(gate, now) => "lapsed",
+                    Some(_) => "active",
+                    None => "unknown",
+                }})
+        }).collect::<Vec<_>>()}),
+        Err(_) => json!({"status":"unknown","gates":[]}),
+    }
 }
 
 /// `list --json`: br's paged envelope.

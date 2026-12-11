@@ -210,6 +210,7 @@ fn every_verb_prints_its_documented_keys() {
                 "dependencies",
                 "dependents",
                 "external_blockers",
+                "gates",
                 "archived"
             ]
         ),

@@ -87,6 +87,24 @@ fn local_hidden_counts_preserve_model_without_reading_comments() {
             .unwrap();
         }
     }
+    // Closed asks/ops accumulate without bound. A default listing or readiness
+    // count can never include them, so they must not be hydrated for it.
+    for _ in 0..30 {
+        let closed = engine::create(
+            &mut b,
+            &c,
+            &CreateReq {
+                title: "closed history".into(),
+                issue_type: Some("ops".into()),
+                labels: vec!["selected".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .0
+        .id;
+        engine::close(&mut b, &c, &[closed], Some("history"), false).unwrap();
+    }
     engine::dep_add(&mut b, &c, &ids[1], &ids[6], "blocks").unwrap();
     engine::dep_add(&mut b, &c, &ids[5], &ids[0], "parent-child").unwrap();
     // A hidden child below a visible intermediate parent must remain counted.
@@ -220,9 +238,15 @@ fn local_hidden_counts_preserve_model_without_reading_comments() {
             expected,
             "{request:?}"
         );
+        // Requests that may count closed items (--all, --status closed) still
+        // read them; every other request reads only eligible statuses.
+        let bound = match request {
+            HiddenKindReq::List(r) if r.all || r.filter.status.is_some() => 160,
+            _ => 40,
+        };
         assert!(
-            FACT_READS.with(Cell::get) < 40,
-            "footer hydrated visible history: {request:?}"
+            FACT_READS.with(Cell::get) < bound,
+            "footer hydrated visible or closed history: {request:?}"
         );
     }
     assert_eq!(

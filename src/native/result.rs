@@ -10,6 +10,17 @@ thread_local! {
     static PHASE: Cell<&'static str> = const { Cell::new("PREPARE") };
     static SUBMITTED: Cell<bool> = const { Cell::new(false) };
     static GRAPH: RefCell<Option<String>> = const { RefCell::new(None) };
+    static ROUTED_HISTORY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A routed server admitted owner-qualified history for this command.
+pub(super) fn admit_routed_history() {
+    ROUTED_HISTORY.with(|r| r.set(true));
+}
+
+/// Whether owner-qualified history was admitted, clearing the mark.
+pub(super) fn take_routed_history() -> bool {
+    ROUTED_HISTORY.with(|r| r.replace(false))
 }
 
 pub(super) fn record_graph(graph: &str) {

@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- *(history)* Read owner-qualified history on routed projects when the server admits it; keep the explicit refusal otherwise
+
 ## [0.38.5] - 2026-12-11
 
 ### Added

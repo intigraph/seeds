@@ -125,9 +125,12 @@ remaining filters and claim checks retain their existing semantics.
 
 ### Current state and comment history
 
-On a routed project (`SEEDS_GRAPH_SET_PROFILE`), `sd history ID` exits 2 with
-`history_unsupported_routed`. Pre-cutover versions remain in the legacy store.
-The refusal includes a shell command with the item ID filled in, also available
+On a routed project (`SEEDS_GRAPH_SET_PROFILE`), `sd history ID` lists the
+versions written on the routed owner when its server admits owner-qualified
+history (see [the graph-set client](graph-set-client.md)); each `tx` is the
+owner's `local_tx`. A server that does not admit it makes `sd history` exit 2
+with `history_unsupported_routed`. Pre-cutover versions remain in the legacy
+store either way. The refusal includes a shell command with the item ID filled in, also available
 as `error.details.legacy_command` in JSON. Set `SEEDS_LEGACY_QUIPU_URL` and
 `SEEDS_LEGACY_GRAPH` to the operator-configured legacy server and graph, then run
 that command. It uses the existing read-only `sd --quipu URL --graph IRI history ID`

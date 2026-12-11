@@ -4,7 +4,7 @@ use base64::Engine as _;
 use std::io::Read;
 use std::time::Duration;
 
-fn body(response: ureq::Response) -> Result<String> {
+pub(super) fn body(response: ureq::Response) -> Result<String> {
     let mut bytes = Vec::new();
     response
         .into_reader()
@@ -16,7 +16,7 @@ fn body(response: ureq::Response) -> Result<String> {
     }
     String::from_utf8(bytes).map_err(|_| invalid("response is not UTF-8"))
 }
-fn http_error(error: ureq::Error) -> SdError {
+pub(super) fn http_error(error: ureq::Error) -> SdError {
     match error {
         ureq::Error::Status(code, _) => {
             invalid("authenticated request refused").with_details(json!({"http_status":code}))
@@ -28,7 +28,7 @@ fn http_error(error: ureq::Error) -> SdError {
     }
 }
 impl Mode {
-    fn request(&self, remote: &RemoteBackend, path: &str, read: bool) -> ureq::Request {
+    pub(super) fn request(&self, remote: &RemoteBackend, path: &str, read: bool) -> ureq::Request {
         crate::native::result::request_phase(!read);
         let request = remote.agent.post(&format!("{}{path}", self.profile.base));
         let request = if read {
@@ -94,6 +94,9 @@ impl Mode {
         remote: &RemoteBackend,
         original: &str,
     ) -> Result<String> {
+        if let Some((query, local_tx)) = super::history::historical_input(original)? {
+            return self.historical_query(remote, &query, local_tx);
+        }
         self.query_with_cut(remote, original, None)
             .map(|(body, _)| body)
     }

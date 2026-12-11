@@ -185,6 +185,10 @@ pub fn target(name: &str) -> Option<Json> {
         ]),
         "issue-details" => seed_with(&[
             (
+                "gates",
+                json!({"type":"object","required":["status","gates"],"properties":{"status":{"type":"string"},"gates":{"type":"array"}}}),
+            ),
+            (
                 "external_blockers",
                 json!({"type":"object","required":["status","blockers"],"properties":{"status":{"type":"string"},"blockers":{"type":"array"}}}),
             ),

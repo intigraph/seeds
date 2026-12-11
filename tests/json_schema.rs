@@ -210,6 +210,7 @@ fn every_verb_prints_its_documented_keys() {
                 "dependencies",
                 "dependents",
                 "external_blockers",
+                "gates",
                 "archived"
             ]
         ),
@@ -471,4 +472,50 @@ fn structured_revision_conflict_conforms_without_loosening_error_envelope() {
         .unwrap()
         .insert("unexpected".into(), Value::Bool(true));
     assert!(conforms(&invalid, &schema, "closed envelope").is_err());
+}
+
+#[test]
+fn show_exposes_gates_separately_from_prerequisites() {
+    let st = Store::new("show-gates");
+    let id = st.json(&["create", "awaits approval"])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        st.json(&["show", &id])[0]["gates"],
+        serde_json::json!({"status":"exact","gates":[]})
+    );
+    st.json(&[
+        "blockers",
+        "gate",
+        &id,
+        "--who",
+        "reviewer",
+        "--reason",
+        "approval",
+        "--recheck-at",
+        "2099-01-01",
+    ]);
+    let show = st.json(&["show", &id]);
+    let row = &show[0];
+    assert_eq!(row["gates"]["status"], "exact");
+    assert_eq!(row["gates"]["gates"][0]["who"], "reviewer");
+    assert_eq!(row["gates"]["gates"][0]["reason"], "approval");
+    assert_eq!(row["gates"]["gates"][0]["state"], "active");
+    assert!(row["dependencies"].as_array().unwrap().is_empty());
+    assert!(row["external_blockers"]["blockers"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let text = st.run(&["show", &id]);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    for field in ["gates:", "reviewer", "approval", "2099-01-01", "active"] {
+        assert!(text.contains(field), "missing {field}: {text}");
+    }
+    st.json(&["blockers", "ungate", &id]);
+    assert!(st.json(&["show", &id])[0]["gates"]["gates"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }

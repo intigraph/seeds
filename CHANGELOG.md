@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.38.4] - 2026-12-11
+
+### Testing
+
+- *(list)* Cover recursive footer counts through visible parents (#454) ([1f1d629](https://github.com/scbrown/seeds/commit/1f1d629ffc72162d85746fc9332079ce08f5127e))
+
 ## [0.38.3] - 2026-12-11
 
 ### Testing

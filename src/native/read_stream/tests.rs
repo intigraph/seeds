@@ -309,7 +309,9 @@ fn large_signed_replica_read_latency() {
         ("ready", "text"),
     ] {
         let args = ["sd", "--format", format, command, "--limit", "5"];
-        let request = f.request(&args);
+        let mut request = f.request(&args);
+        request.json = format == "json";
+        request.format = Some(format.into());
         let challenges_before = f.challenge_calls;
         let started = Instant::now();
         let capture = super::super::list_spans::ReaderCapture::new();

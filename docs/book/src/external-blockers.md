@@ -116,3 +116,12 @@ read is refused and nothing is written.
 `sd blocked` reads only seeds that are not closed, and what they depend on,
 when the backend takes scoped reads, so it answers on a large shared board
 instead of reading every closed seed first.
+
+
+`sd show` presents decision gates separately from prerequisite dependencies and
+external condition blockers. Its JSON `gates` object always contains `status`
+(`exact` or `unknown`) and a `gates` array. Each gate includes `who`, `reason`,
+`recheck_at`, `actor`, `created_at`, and a computed `state` (`active` or
+`lapsed`). Text shows the same details. Lapsed gates remain visible until
+removed or replaced; they no longer hold readiness. Historical reads retain
+the selected revision's gates, judged against the caller's current time.

@@ -473,6 +473,31 @@ impl QuipuBackend {
     }
 }
 
+/// The statuses a hidden asks/ops count can include, as a selection superset
+/// (`None`: any status). A default listing never counts closed items, nor
+/// deferred ones unless asked; readiness counts only open, lapsed-blocked and
+/// deferred items. An explicit status filter or `--all` keeps every status.
+fn hidden_kind_statuses(req: &crate::engine::HiddenKindReq) -> (Option<BTreeSet<String>>, bool) {
+    match req {
+        crate::engine::HiddenKindReq::List(r) if r.filter.status.is_none() && !r.all => (
+            Some(
+                crate::model::STATUSES
+                    .iter()
+                    .filter(|s| **s != "closed" && (r.deferred || **s != "deferred"))
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            ),
+            // Statuses outside the known set are neither closed nor deferred.
+            true,
+        ),
+        crate::engine::HiddenKindReq::List(_) => (None, false),
+        crate::engine::HiddenKindReq::Ready(..) => (
+            Some(["open", "blocked", "deferred"].map(String::from).into()),
+            false,
+        ),
+    }
+}
+
 impl Backend for QuipuBackend {
     fn message_send(
         &mut self,
@@ -847,10 +872,20 @@ impl Backend for QuipuBackend {
         // Select only hidden kinds through bound patterns in both graphs.
         // Hydrate the union after selection so ephemeral overlays retain the
         // same precedence as a whole snapshot, including changed kinds.
+        //
+        // Narrow by status where the count cannot include a status: closed
+        // asks/ops accumulate without bound, and hydrating every one of them
+        // to print a footer dominated `sd list` on a large board. Each graph
+        // matches on its own status fact, so an item whose effective status
+        // is eligible is still selected from whichever graph supplies it; the
+        // oracle below reapplies every filter to the hydrated union.
+        let (statuses, other_statuses) = hidden_kind_statuses(req);
         let mut subjects = BTreeSet::new();
         for kind in ["ask", "ops"] {
             let query = crate::backend::SeedQuery {
                 issue_type: Some(kind.into()),
+                statuses: statuses.clone(),
+                other_statuses,
                 ..Default::default()
             };
             let pattern = vocab::seed_query_pattern(&query)

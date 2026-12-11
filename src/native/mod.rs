@@ -3147,7 +3147,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             };
             if !json && cli.format.as_deref() != Some("csv") && req.filter.issue_type.is_none() {
                 // The footer is advisory: a failed count warns and never fails the listing.
-                match engine::hidden_kind_count(b, &engine::HiddenKindReq::List(req.clone()), at) {
+                match engine::hidden_kind_count(&measured, &engine::HiddenKindReq::List(req.clone()), at) {
                     Ok(n) if n > 0 => text.push_str(&format!("\n{n} asks/ops hidden (-t ask to show)")),
                     Ok(_) => {}
                     Err(e) => warnings.push(format!("hidden asks/ops count unavailable: {e}")),

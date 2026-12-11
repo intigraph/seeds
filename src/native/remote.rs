@@ -5040,6 +5040,119 @@ mod tests {
     }
 
     #[test]
+    fn search_membership_preserves_identifier_and_shadow_validation() {
+        use quipu::sparql::{query_temporal, TemporalContext};
+        use quipu::store::Datum;
+        use quipu::types::{Op, Value};
+
+        let (base, _) = recording_server_with_replies(Some("v6"), vec![]);
+        let backend = RemoteBackend::connect(&base, "urn:search", None, None, &[]).unwrap();
+        let mut store = quipu::Store::open_in_memory().unwrap();
+        let main = store.graph_create("urn:search").unwrap();
+        let ephemeral = vocab::ephemeral_graph("urn:search");
+        let eph = store.graph_create(&ephemeral).unwrap();
+        let mut facts = Vec::new();
+        let mut add = |subject: &str, predicate: String, object: Obj| {
+            let value = match object {
+                Obj::Iri(iri) => Value::Ref(store.intern(&iri).unwrap()),
+                Obj::Str(value) => Value::Str(value),
+                Obj::Lang { lexical, lang } => Value::Lang { lexical, lang },
+                _ => unreachable!(),
+            };
+            facts.push(Datum {
+                entity: store.intern(subject).unwrap(),
+                attribute: store.intern(&predicate).unwrap(),
+                value,
+                valid_from: "2026-01-01T00:00:00Z".into(),
+                valid_to: None,
+                op: Op::Assert,
+            });
+        };
+        for subject in [
+            "urn:plain",
+            "urn:missing",
+            "urn:lang",
+            "urn:shadowed",
+            "urn:multiple",
+            "urn:label",
+            "urn:fallback-blocked",
+        ] {
+            add(subject, vocab::RDF_TYPE.into(), Obj::Iri(term::work_item()));
+            if subject != "urn:label" {
+                add(
+                    subject,
+                    term::name(),
+                    Obj::Str(
+                        if subject == "urn:fallback-blocked" {
+                            "other"
+                        } else {
+                            "needle"
+                        }
+                        .into(),
+                    ),
+                );
+            }
+            if subject != "urn:missing" {
+                add(
+                    subject,
+                    term::identifier(),
+                    if subject == "urn:lang" {
+                        Obj::Lang {
+                            lexical: subject.into(),
+                            lang: "en".into(),
+                        }
+                    } else {
+                        Obj::Str(subject.into())
+                    },
+                );
+            }
+        }
+        add(
+            "urn:multiple",
+            term::identifier(),
+            Obj::Str("unshadowed".into()),
+        );
+        for subject in ["urn:label", "urn:fallback-blocked"] {
+            add(subject, vocab::RDFS_LABEL.into(), Obj::Str("needle".into()));
+        }
+        store
+            .transact_graph_batches(&[(main, facts)], "2026-01-01T00:00:00Z", None, None)
+            .unwrap();
+        let mut shadows = Vec::new();
+        for (subject, id) in [("urn:e1", "urn:shadowed"), ("urn:e2", "urn:multiple")] {
+            for (predicate, value) in [
+                (
+                    vocab::RDF_TYPE.to_string(),
+                    Value::Ref(store.intern(&term::work_item()).unwrap()),
+                ),
+                (term::identifier(), Value::Str(id.into())),
+            ] {
+                shadows.push(Datum {
+                    entity: store.intern(subject).unwrap(),
+                    attribute: store.intern(&predicate).unwrap(),
+                    value,
+                    valid_from: "2026-01-01T00:00:00Z".into(),
+                    valid_to: None,
+                    op: Op::Assert,
+                });
+            }
+        }
+        store
+            .transact_graph_batches(&[(eph, shadows)], "2026-01-01T00:00:00Z", None, None)
+            .unwrap();
+        for full in [false, true] {
+            let branches = backend
+                .search_branches("\"needle\"", full, "urn:search")
+                .join(" UNION ");
+            let query =
+                format!("SELECT DISTINCT ?s WHERE {{ GRAPH <urn:search> {{ {branches} }} }}");
+            let result = query_temporal(&store, &query, &TemporalContext::default()).unwrap();
+            // Plain identity, one unshadowed identifier, and label fallback.
+            assert_eq!(result.rows().len(), 3, "{result:?}");
+        }
+    }
+
+    #[test]
     fn bounded_search_has_one_identity_request_and_refuses_more() {
         for full in [false, true] {
             let (base, seen) = recording_server_with_replies(

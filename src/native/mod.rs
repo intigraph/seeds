@@ -1406,14 +1406,42 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
 }
 
 /// Routed history this server did not admit: name the legacy read instead.
-fn routed_history_refusal(id: &str, capability: Option<&SdError>) -> SdError {
-    // An explicit legacy read, never a fallback after a routed failure.
-    // Require both coordinates so an unset variable cannot select a
-    // default store or the routed project's graph by accident.
-    let command = format!(
+/// An explicit legacy read, never a fallback after a routed failure.
+/// Require both coordinates so an unset variable cannot select a
+/// default store or the routed project's graph by accident.
+fn legacy_history_command(id: &str) -> String {
+    format!(
         "env -u SEEDS_GRAPH_SET_PROFILE sd --quipu \"${{SEEDS_LEGACY_QUIPU_URL:?set the legacy Quipu URL}}\" --graph \"${{SEEDS_LEGACY_GRAPH:?set the legacy graph IRI}}\" history -- {}",
         attest::sh_quote(id),
-    );
+    )
+}
+
+/// Admitted routed history whose earliest owner version is above revision 1:
+/// the seed was migrated at cutover and its earlier versions are only in the
+/// legacy store. Refuse explicitly (never print the routed part as every
+/// version); any other history failure is returned unchanged.
+fn routed_precutover_refusal(id: &str, e: SdError) -> SdError {
+    let Some(earliest) = e
+        .details
+        .as_ref()
+        .filter(|d| d["code"] == "history_earliest_version_not_initial")
+        .and_then(|d| d["earliest_revision"].as_u64())
+    else {
+        return e;
+    };
+    let command = legacy_history_command(id);
+    SdError::usage(format!(
+        "{id} was migrated to this routed owner at revision {earliest}; its earlier versions are only in the pre-cutover legacy store. Read them with: {command}"
+    ))
+    .with_details(serde_json::json!({
+        "code": "history_precutover_routed",
+        "earliest_routed_revision": earliest,
+        "legacy_command": command,
+    }))
+}
+
+fn routed_history_refusal(id: &str, capability: Option<&SdError>) -> SdError {
+    let command = legacy_history_command(id);
     let mut details = serde_json::json!({
         "code": "history_unsupported_routed",
         "legacy_command": command,
@@ -3343,7 +3371,10 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             }
             // A routed project's transactions are local to its owner.
             let owner = b.routed_history_owner()?;
-            let entries = engine::history(b, id)?;
+            let entries = match engine::history(b, id) {
+                Err(e) if owner.is_some() => return Err(routed_precutover_refusal(id, e)),
+                other => other?,
+            };
             // wu's triage ruling: history NAMES its meaning, because br's verb of
             // the same name manages local backup files.
             let meaning = "transaction history: every version of the seed in quipu, \

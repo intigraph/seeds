@@ -281,6 +281,219 @@ def run_fixture(mode, size):
 
 run_fixture("routed-legacy", 1)
 
+
+# Routed (graph-set) owner-qualified history against a mock owner server.
+# Every row is offline; bearers are synthetic. A row that is not admitted, or
+# whose pinned read quipu refuses, must exit 2 with no versions and never
+# contact any legacy server.
+RG = "urn:fixture:routed"
+OWNER = {"store_id": "fixture-owner", "log_epoch": "fixture-epoch"}
+READ_GRAPHS = [RG] + [RG + suffix for suffix in [
+    "#seeds-ephemeral", "#seeds-archive", "#operations-log",
+    "#operations-log-seeds-ephemeral", "#operations-log-seeds-archive", "#seeds-provenance"]]
+RS = "https://seeds.local/item/sd-routed"
+
+
+def routed_cut(head):
+    import base64
+    members = {
+        g: {"generation": 1, "local_tx": head, "log_epoch": OWNER["log_epoch"],
+            "policy": "fixture-policy", "store_id": OWNER["store_id"]}
+        for g in READ_GRAPHS
+    }
+    raw = json.dumps({"catalog_revision": 1, "members": members, "version": 1},
+                     sort_keys=True, separators=(",", ":")).encode()
+    return "qcut1." + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def run_routed(mode):
+    # The seed is written at owner local_tx 10, 20 and 30; the head is 30.
+    # "precutover": it arrived at cutover already at revision 4.
+    first = 4 if mode == "precutover" else 1
+    requests = []
+    pinned = []
+
+    def revision(tx):
+        return None if tx is not None and tx < 10 else first + (2 if tx is None or tx >= 30 else 1 if tx >= 20 else 0)
+
+    def facts(tx):
+        r = revision(tx)
+        if r is None:
+            return []
+        return [
+            (SC + "identifier", term("sd-routed")),
+            ("http://www.w3.org/1999/02/22-rdf-syntax-ns#type", term(SC + "Action", "uri")),
+            (SC + "name", term(f"version {r}")),
+            (ON + "status", term("open")),
+            (ON + "priority", term(0, "integer")),
+            (SC + "version", term(r, "integer")),
+        ]
+
+    class Owner(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def reply(self, d, status=200, cut=None):
+            b = json.dumps(d).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            if cut:
+                self.send_header("quipu-composition-cut", cut)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def answer(self, q, tx):
+            if q.lstrip().startswith("ASK"):
+                return {"boolean": True}
+            if 'BIND("complete" AS ?probe)' in q:
+                # The vocabulary/presence preflight: complete, nothing legacy.
+                return {"head": {"vars": ["probe"]},
+                        "results": {"bindings": [{"probe": term("complete")}]}, "truncated": False}
+            rows = []
+            if "<" + RS + ">" in q and "?p" in q and "?o" in q and "GRAPH <" + RG + ">" in q:
+                rows = [{"s": term(RS, "uri"), "p": term(p, "uri"), "o": o} for p, o in facts(tx)]
+            return {"head": {"vars": list(rows[0]) if rows else []},
+                    "results": {"bindings": rows}, "truncated": False}
+
+        def do_GET(self):
+            path = urlsplit(self.path)
+            requests.append(("GET", path.path, path.query))
+            if path.path == "/version":
+                self.reply({"routed_update_completion": {
+                    "operation": "/update", "enabled": True,
+                    "request_contract": "quipu.knot-completion/v2",
+                    "status_contract": "quipu.update-completion/v1",
+                    "status": "/update/status", "seal": "/update/seal"}})
+                return
+            if path.path == "/transactions":
+                assert parse_qs(path.query) == {"qualified": ["true"], "limit": ["1"]}, path
+                if mode == "legacy-shape":
+                    self.reply({"count": 1, "transactions": [{"id": 1}]})
+                    return
+                owner = dict(OWNER)
+                if mode == "stale-epoch":
+                    owner["log_epoch"] = "fixture-epoch-retired"
+                if mode == "foreign-owner":
+                    owner["store_id"] = "fixture-other-owner"
+                self.reply({"transactions": [], "next_cursor": [{**owner, "local_tx": 1}]})
+                return
+            self.reply({"status": "ok"})
+
+        def do_POST(self):
+            b = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(("POST", self.path, b))
+            if self.path == "/graph-sets/query":
+                if b["graphs"] == ["urn:fixture:denied"]:
+                    self.reply({"error": "composed read denied"}, 403)
+                    return
+                assert b["graphs"] == READ_GRAPHS, b
+                self.reply(self.answer(b["query"], None), cut=routed_cut(30))
+                return
+            if self.path == "/query":
+                tx = b["tx"]
+                assert set(tx) == {"store_id", "log_epoch", "local_tx"}, tx
+                assert {k: tx[k] for k in OWNER} == OWNER, tx
+                # Single-owner historical read: an explicit dataset of this
+                # owner's read graphs only, so quipu never adds ROOT.
+                named = re.findall(r"FROM (?:NAMED )?<([^>]+)>", b["query"])
+                assert named and set(named) <= set(READ_GRAPHS), b["query"]
+                pinned.append(tx["local_tx"])
+                if mode == "pinned-400":
+                    self.reply({"error": "historical read spans more than one owner"}, 400)
+                    return
+                self.reply(self.answer(b["query"], tx["local_tx"]))
+                return
+            self.send_error(404)
+
+    legacy_requests = []
+
+    class Legacy(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            legacy_requests.append(self.path)
+            self.send_error(500)
+
+        do_POST = do_GET
+
+    owner = ThreadingHTTPServer(("127.0.0.1", 0), Owner)
+    legacy = ThreadingHTTPServer(("127.0.0.1", 0), Legacy)
+    for srv in (owner, legacy):
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{owner.server_port}"
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        (root / "seeds").mkdir()
+        token = root / "read-token"
+        token.write_text("synthetic-fixture-reader\n")
+        token.chmod(0o600)
+        (root / "seeds/config.toml").write_text(
+            f'[quipu]\ntoken_file = "{token}"\nread_token_file = "{token}"\n'
+            'trusted_hosts = ["127.0.0.1"]\n')
+        profile = root / "profile.json"
+        profile.write_text(json.dumps({
+            "base": base, "project": RG, **OWNER,
+            "principal": "fixture-principal", "credential_id": "fixture-credential",
+            "denied_control_graph": "urn:fixture:denied", "read_graphs": READ_GRAPHS}))
+        profile.chmod(0o600)
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("SEEDS_", "QUIPU_"))}
+        env.update(HOME=td, XDG_CONFIG_HOME=td, QUIPU_AGENT="history-wire-fixture",
+                   SEEDS_AGENT_NAME="history-wire-fixture",
+                   SEEDS_GRAPH_SET_PROFILE=str(profile),
+                   SEEDS_LEGACY_QUIPU_URL=f"http://127.0.0.1:{legacy.server_port}",
+                   SEEDS_LEGACY_GRAPH=G)
+        binary = pathlib.Path(os.environ.get("HISTORY_SD", "target/debug/sd")).resolve()
+        proc = subprocess.run(
+            [str(binary), "--quipu", base, "--graph", RG, "--json", "history", "sd-routed"],
+            env=env, capture_output=True, text=True, timeout=60)
+    owner.shutdown()
+    legacy.shutdown()
+    out = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    assert not legacy_requests, (mode, legacy_requests)
+    return {"mode": mode, "exit": proc.returncode, "out": out, "stderr": proc.stderr,
+            "pinned": pinned, "requests": requests}
+
+
+routed = {m: run_routed(m) for m in
+          ["admitted", "legacy-shape", "stale-epoch", "foreign-owner", "pinned-400", "precutover"]}
+r = routed["admitted"]
+assert r["exit"] == 0, r
+versions = r["out"]["versions"]
+assert [v["revision"] for v in versions] == [1, 2, 3], versions
+assert [v["title"] for v in versions] == ["version 1", "version 2", "version 3"], versions
+assert [v["tx"] for v in versions] == [10, 20, 30], versions
+assert r["out"]["owner"] == OWNER, r["out"]
+assert r["pinned"] and max(r["pinned"]) <= 30, r["pinned"]
+for mode in ["legacy-shape", "stale-epoch", "foreign-owner"]:
+    r = routed[mode]
+    assert r["exit"] == 2, r
+    details = r["out"]["error"]["details"]
+    assert details["code"] == "history_unsupported_routed", r
+    assert details["capability"], r
+    assert details["legacy_command"].endswith("history -- sd-routed"), r
+    assert "versions" not in r["out"] and not r["pinned"], r
+r = routed["pinned-400"]
+assert r["exit"] == 2, r
+details = r["out"]["error"]["details"]
+assert details["code"] == "history_owner_refused" and details["http_status"] == 400, r
+assert details["pin"]["store_id"] == OWNER["store_id"], r
+assert "spans more than one owner" in details["refusal"], r
+assert "versions" not in r["out"], r
+r = routed["precutover"]
+assert r["exit"] == 2, r
+details = r["out"]["error"]["details"]
+assert details["code"] == "history_precutover_routed", r
+assert details["earliest_routed_revision"] == 4, r
+assert details["legacy_command"].endswith("history -- sd-routed"), r
+assert "versions" not in r["out"], r
+print(json.dumps({m: {"exit": r["exit"], "pinned": len(r["pinned"]),
+                      "code": (r["out"].get("error") or {}).get("details", {}).get("code")}
+                  for m, r in routed.items()}))
+print("PASS: routed owner-qualified history: admitted parity, three admission refusals, pinned 400, pre-cutover")
+
 results = [
     run_fixture(mode, size)
     for mode in ["refused", "versions", "gapped", "truncated", "missing", "recreated", "bad-feed", "wide-feed", "feed-error", "empty-feed", "truncated-feed", "oversized-feed", "future"]

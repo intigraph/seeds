@@ -2124,6 +2124,20 @@ pub fn history(b: &dyn Backend, id: &str) -> Result<Vec<HistoryEntry>> {
     // A disappearance/recreation can break the monotonic revision assumption
     // used by galloping. Refuse an observed gap or a stale terminal version
     // instead of publishing a partial history as every version.
+    //
+    // An earliest readable version above revision 1 is named in the details:
+    // on a routed owner it is a seed migrated at cutover, whose earlier
+    // versions are in the legacy store, and the caller refuses accordingly.
+    if let Some(first) = out.first().filter(|entry| entry.seed.revision > 1) {
+        return Err(SdError::failed(
+            "history cannot prove continuous version coverage; revision gap or stale terminal version",
+        )
+        .with_details(serde_json::json!({
+            "code": "history_earliest_version_not_initial",
+            "earliest_revision": first.seed.revision,
+            "earliest_tx": first.tx,
+        })));
+    }
     if out.first().is_none_or(|entry| entry.seed.revision != 1)
         || out
             .windows(2)

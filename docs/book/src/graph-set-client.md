@@ -66,8 +66,12 @@ stale epoch or an absent owner) keeps the explicit refusal: exit 2,
 `error.details.code = "history_unsupported_routed"`, the legacy read command,
 and `error.details.capability` naming why. A pinned read that quipu refuses
 after admission (a stale epoch, a cross-owner pin) exits 2 with
-`error.details.code = "history_owner_refused"`. Neither prints partial
-history, and neither falls back to legacy history. `--retained-facts` still
+`error.details.code = "history_owner_refused"`. A seed migrated to the
+owner at cutover has its earliest owner version above revision 1; its earlier
+versions are only in the legacy store, so it exits 2 with
+`error.details.code = "history_precutover_routed"`,
+`earliest_routed_revision` and the legacy read command. None of these prints
+partial history, and none falls back to legacy history. `--retained-facts` still
 refuses before any request. `sd show --at` remains refused in this mode.
 Legacy projects retain transaction history.
 

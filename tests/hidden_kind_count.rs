@@ -55,6 +55,7 @@ fn local_hidden_counts_preserve_model_without_reading_comments() {
         ("ask", "open", true, "selected"),
         ("ops", "open", false, "other"),
         ("task", "open", false, "selected"),
+        ("task", "open", false, "selected"),
     ] {
         ids.push(
             engine::create(
@@ -89,7 +90,8 @@ fn local_hidden_counts_preserve_model_without_reading_comments() {
     engine::dep_add(&mut b, &c, &ids[1], &ids[6], "blocks").unwrap();
     engine::dep_add(&mut b, &c, &ids[5], &ids[0], "parent-child").unwrap();
     // A hidden child below a visible intermediate parent must remain counted.
-    engine::dep_add(&mut b, &c, &ids[0], &ids[6], "parent-child").unwrap();
+    engine::dep_add(&mut b, &c, &ids[0], &ids[7], "parent-child").unwrap();
+    engine::dep_add(&mut b, &c, &ids[7], &ids[6], "parent-child").unwrap();
     let historical = b.snapshot(None).unwrap().tx;
     // Large visible history must not increase footer hydration.
     let graph = b.store().lookup("urn:test:hidden-count").unwrap().unwrap();
@@ -208,6 +210,7 @@ fn local_hidden_counts_preserve_model_without_reading_comments() {
         .iter()
         .map(|r| engine::hidden_kind_count(&Whole(&b), r, None).unwrap())
         .collect();
+    assert_eq!(expected[0], 4, "default list hides four asks/ops");
     WHOLE_READS.with(|n| n.set(0));
     b.set_read_observer(Some(observe));
     for (request, expected) in requests.iter().zip(expected) {

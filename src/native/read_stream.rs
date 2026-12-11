@@ -499,7 +499,8 @@ fn read_diagnostic(
 
 /// The answer's staleness when the client has it: the reader's bound at its
 /// reported cut plus the part of the round trip the reader did not hold.
-/// Unparked replies report the pre-render bound; parked replies include render. Time a read spent parked is not staleness of the cut it was given.
+/// Unparked replies report the pre-render bound; parked replies include render.
+/// Time a read spent parked is not staleness of the cut it was given.
 fn end_to_end_ms(bound_ms: u64, held_ms: u64, elapsed: u64) -> u64 {
     bound_ms.saturating_add(elapsed.saturating_sub(held_ms))
 }

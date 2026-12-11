@@ -2934,11 +2934,26 @@ impl Backend for RemoteBackend {
         Ok((seeds, comments, tx))
     }
 
+    fn routed_history_owner(&self) -> Result<Option<Json>> {
+        #[cfg(unix)]
+        if let Some(mode) = &self.graph_sets {
+            let owner = mode.history_admit(self)?;
+            super::result::admit_routed_history();
+            return Ok(Some(owner));
+        }
+        Ok(None)
+    }
+
     fn history_transaction_at_or_after(&self, probe: u64) -> Result<Option<u64>> {
         use std::io::Read as _;
         let since = probe.saturating_sub(1);
         if probe == 0 || probe > i64::MAX as u64 {
             return Err(SdError::failed("invalid history transaction probe"));
+        }
+        // A routed owner numbers its own transactions; never the legacy log.
+        #[cfg(unix)]
+        if let Some(mode) = &self.graph_sets {
+            return mode.history_tx_at_or_after(self, probe);
         }
         let path = format!("/transactions?since={since}&limit=1");
         let response = retry_read(|| {

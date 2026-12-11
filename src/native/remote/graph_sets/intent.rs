@@ -141,6 +141,8 @@ impl RemoteBackend {
                 | "blocked"
                 | "search"
                 | "count"
+                // Owner-qualified, admitted per server; refuses otherwise.
+                | "history"
         ) {
             return Err(invalid(
                 "operation is outside the explicit pilot command set",

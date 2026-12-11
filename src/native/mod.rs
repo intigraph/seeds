@@ -1278,25 +1278,31 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
         return ask_native::run(cli, cfg, args);
     }
     // Route selection is configuration, not a conclusion drawn from an HTTP
-    // error. Refuse before connecting, retained-fact access or local fallback.
-    if let Command::History { id, .. } = &cli.command {
-        if std::env::var_os("SEEDS_GRAPH_SET_PROFILE").is_some() {
-            // An explicit legacy read, never a fallback after a routed failure.
-            // Require both coordinates so an unset variable cannot select a
-            // default store or the routed project's graph by accident.
-            let command = format!(
-                "env -u SEEDS_GRAPH_SET_PROFILE sd --quipu \"${{SEEDS_LEGACY_QUIPU_URL:?set the legacy Quipu URL}}\" --graph \"${{SEEDS_LEGACY_GRAPH:?set the legacy graph IRI}}\" history -- {}",
-                attest::sh_quote(id),
-            );
-            return Err(SdError::usage(format!(
-                "history is not available on routed projects yet; read pre-cutover history from the legacy store with: {command}"
-            ))
-            .with_details(serde_json::json!({
-                "code": "history_unsupported_routed",
-                "legacy_command": command,
-            })));
+    // error: a routed project never falls back to legacy history. Its server
+    // must admit owner-qualified history; anything short of that admission
+    // (unreachable, legacy-only, wrong owner) keeps the explicit refusal.
+    let routed_history = match &cli.command {
+        Command::History {
+            id, retained_facts, ..
+        } if std::env::var_os("SEEDS_GRAPH_SET_PROFILE").is_some() => {
+            if *retained_facts || !matches!(cfg.location, Location::Url(_)) {
+                return Err(routed_history_refusal(id, None));
+            }
+            // A profile this user cannot read can never be admitted: refuse
+            // before any request rather than contacting the routed server.
+            let profile = std::env::var_os("SEEDS_GRAPH_SET_PROFILE").unwrap_or_default();
+            let readable = std::fs::read(&profile)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .is_some_and(|v| v.is_object());
+            if !readable {
+                return Err(routed_history_refusal(id, None));
+            }
+            result::take_routed_history();
+            Some(id.clone())
         }
-    }
+        _ => None,
+    };
     transfer::validate_selection(&cli.command)?;
     retained_history_cli::validate(cli, cfg)?;
     // Admit before opening the backend: even connection/provenance reads
@@ -1389,8 +1395,36 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
             ))
         }
         Location::Store(path) => run_local(cli, cfg, &ctx, path),
-    }?;
+    };
+    let o = match routed_history {
+        Some(id) if !result::take_routed_history() => {
+            o.map_err(|e| routed_history_refusal(&id, Some(&e)))?
+        }
+        _ => o?,
+    };
     Ok(with_notes(o, note.into_iter().collect()))
+}
+
+/// Routed history this server did not admit: name the legacy read instead.
+fn routed_history_refusal(id: &str, capability: Option<&SdError>) -> SdError {
+    // An explicit legacy read, never a fallback after a routed failure.
+    // Require both coordinates so an unset variable cannot select a
+    // default store or the routed project's graph by accident.
+    let command = format!(
+        "env -u SEEDS_GRAPH_SET_PROFILE sd --quipu \"${{SEEDS_LEGACY_QUIPU_URL:?set the legacy Quipu URL}}\" --graph \"${{SEEDS_LEGACY_GRAPH:?set the legacy graph IRI}}\" history -- {}",
+        attest::sh_quote(id),
+    );
+    let mut details = serde_json::json!({
+        "code": "history_unsupported_routed",
+        "legacy_command": command,
+    });
+    if let Some(e) = capability {
+        details["capability"] = serde_json::json!(e.to_string());
+    }
+    SdError::usage(format!(
+        "history is not available on routed projects yet; read pre-cutover history from the legacy store with: {command}"
+    ))
+    .with_details(details)
 }
 
 /// The bearer for writes to `url`, if one is configured AND may go there: a
@@ -3307,13 +3341,15 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             if at.is_some() {
                 return Err(SdError::usage("history lists every version; it takes no --at"));
             }
+            // A routed project's transactions are local to its owner.
+            let owner = b.routed_history_owner()?;
             let entries = engine::history(b, id)?;
             // wu's triage ruling: history NAMES its meaning, because br's verb of
             // the same name manages local backup files.
             let meaning = "transaction history: every version of the seed in quipu, \
                            with the tx that wrote it (read any one with --at <tx>); \
                            not br's local backup files";
-            let value = serde_json::json!({
+            let mut value = serde_json::json!({
                 "meaning": meaning,
                 "id": id,
                 "versions": entries.iter().map(|e| {
@@ -3332,6 +3368,10 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                     o
                 }).collect::<Vec<_>>(),
             });
+            if let Some(owner) = owner {
+                // Each version's tx is this owner's local_tx.
+                value["owner"] = owner;
+            }
             let mut lines = vec![format!("{id}: {meaning}")];
             for e in &entries {
                 lines.push(format!(

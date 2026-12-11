@@ -182,8 +182,9 @@ def run_fixture(mode, size):
         ]:
             env.pop(k, None)
         if mode == "routed-legacy":
-            # A separate routed endpoint must receive no requests: the refusal
-            # precedes connection, and its command selects only the legacy one.
+            # A separate routed endpoint must receive no requests: a profile
+            # that cannot be read refuses before connection, and the refusal's
+            # command selects only the legacy one.
             routed_requests = []
 
             class RoutedHandler(BaseHTTPRequestHandler):

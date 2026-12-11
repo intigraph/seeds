@@ -1340,7 +1340,7 @@ fn a_mapped_verb_honours_a_trailing_json_flag() {
 
 #[cfg(unix)]
 #[test]
-fn routed_history_refuses_before_connection_in_text_and_json() {
+fn routed_history_refuses_unless_the_server_admits_it_in_text_and_json() {
     let sb = Sandbox::new("routed-history");
     let project = "urn:fixture:project";
     let profile = sb.root.join("owner-profile.json");
@@ -1365,8 +1365,10 @@ fn routed_history_refuses_before_connection_in_text_and_json() {
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o600)).unwrap();
-    // This explicit route selection must refuse even when its owner cannot
-    // answer. No response (failed or successful) determines routed mode.
+    // Routed history needs a server that admits owner-qualified history. An
+    // owner that cannot answer is not admitted: the explicit refusal stands,
+    // and no failure falls back to legacy history (--retained-facts refuses
+    // before any request).
     for flags in [vec![], vec!["--json"], vec!["--retained-facts", "--json"]] {
         let mut args = vec![
             "--quipu",
@@ -1395,6 +1397,12 @@ fn routed_history_refuses_before_connection_in_text_and_json() {
                 "history_unsupported_routed"
             );
             assert!(value.get("versions").is_none());
+            // An unreachable owner names why it was not admitted; the
+            // pre-request --retained-facts refusal has nothing to name.
+            assert_eq!(
+                value["error"]["details"]["capability"].is_string(),
+                !args.contains(&"--retained-facts")
+            );
             assert!(value["error"]["details"]["legacy_command"]
                 .as_str()
                 .unwrap()

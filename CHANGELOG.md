@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.38.6] - 2026-12-11
+
+### Added
+
+- *(history)* Read owner-qualified history on routed projects (#459) ([7b48b5f](https://github.com/scbrown/seeds/commit/7b48b5f34469752747c8e8f300385027801d71fc))
+
+### Fixed
+
+- *(list)* Account the hidden-kind footer inside the list span (#461) ([9f00122](https://github.com/scbrown/seeds/commit/9f00122811cca7e820f5dccf73e4de56c21aafe5))
+- *(history)* Test the routed admission gate and refuse pre-cutover seeds (#462) ([fa631ef](https://github.com/scbrown/seeds/commit/fa631efb924f17c399c76c0deb25ad19910b27b2))
+
 ### Added
 
 - *(history)* Read owner-qualified history on routed projects when the server admits it; keep the explicit refusal otherwise

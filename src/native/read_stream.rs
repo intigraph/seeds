@@ -317,8 +317,8 @@ struct Reply {
     /// Time the reader held a parked request, accept to reply (parked plus
     /// render). The client charges only the rest of its round trip on top of
     /// `bound_ms`, which covers the render for parked replies. An unparked
-    /// reply reports its bound at render start and 0 held time and the field is not sent, so an older client (whose `Reply`
-    /// denies unknown fields) still decodes it; an older reader sends none.
+    /// reply reports its bound at render start and omits this field, so an
+    /// older client still decodes it; an older reader sends none.
     /// 0 charges the whole round trip, as before (aegis-az3d.2).
     #[serde(default, skip_serializing_if = "is_zero")]
     held_ms: u64,

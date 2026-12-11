@@ -9,9 +9,13 @@ use std::cell::Cell;
 
 thread_local! {
     static WHOLE_READS: Cell<usize> = const { Cell::new(0) };
+    static FACT_READS: Cell<usize> = const { Cell::new(0) };
 }
 
 fn observe(phase: ReadPhase, begin: bool) {
+    if begin && matches!(phase, ReadPhase::FactsRead) {
+        FACT_READS.with(|n| n.set(n.get() + 1));
+    }
     if begin && matches!(phase, ReadPhase::WholeQuery) {
         WHOLE_READS.with(|n| n.set(n.get() + 1));
     }
@@ -84,7 +88,46 @@ fn local_hidden_counts_preserve_model_without_reading_comments() {
     }
     engine::dep_add(&mut b, &c, &ids[1], &ids[6], "blocks").unwrap();
     engine::dep_add(&mut b, &c, &ids[5], &ids[0], "parent-child").unwrap();
+    // A hidden child below a visible intermediate parent must remain counted.
+    engine::dep_add(&mut b, &c, &ids[0], &ids[6], "parent-child").unwrap();
     let historical = b.snapshot(None).unwrap().tx;
+    // Large visible history must not increase footer hydration.
+    let graph = b.store().lookup("urn:test:hidden-count").unwrap().unwrap();
+    let facts: Vec<_> = (0..1000)
+        .flat_map(|n| {
+            let entity = b
+                .store()
+                .intern(&seeds::vocab::item_iri(&format!("sd-history-{n}")))
+                .unwrap();
+            [
+                (
+                    seeds::vocab::RDF_TYPE.to_string(),
+                    quipu::Value::Ref(b.store().intern(&seeds::vocab::term::work_item()).unwrap()),
+                ),
+                (
+                    seeds::vocab::term::identifier(),
+                    quipu::Value::Str(format!("sd-history-{n}")),
+                ),
+                (
+                    seeds::vocab::term::status(),
+                    quipu::Value::Str("closed".into()),
+                ),
+            ]
+            .into_iter()
+            .map(|(p, value)| quipu::Datum {
+                entity,
+                attribute: b.store().intern(&p).unwrap(),
+                value,
+                valid_from: c.now.clone(),
+                valid_to: None,
+                op: quipu::Op::Assert,
+            })
+            .collect::<Vec<_>>()
+        })
+        .collect();
+    b.store_mut()
+        .transact_to_graph(&facts, &c.now, None, None, graph)
+        .unwrap();
     let comments = (1..=128)
         .map(|index| Comment {
             seed: ids[0].clone(),
@@ -143,6 +186,17 @@ fn local_hidden_counts_preserve_model_without_reading_comments() {
         },
         c.now.clone(),
     ));
+    requests.push(HiddenKindReq::Ready(
+        ReadyReq {
+            filter: Filter {
+                parent: Some(ids[6].clone()),
+                ..Default::default()
+            },
+            recursive: true,
+            ..Default::default()
+        },
+        c.now.clone(),
+    ));
     requests.push(HiddenKindReq::List(ListReq {
         filter: Filter {
             status: Some("closed".into()),
@@ -157,10 +211,15 @@ fn local_hidden_counts_preserve_model_without_reading_comments() {
     WHOLE_READS.with(|n| n.set(0));
     b.set_read_observer(Some(observe));
     for (request, expected) in requests.iter().zip(expected) {
+        FACT_READS.with(|n| n.set(0));
         assert_eq!(
             engine::hidden_kind_count(&b, request, None).unwrap(),
             expected,
             "{request:?}"
+        );
+        assert!(
+            FACT_READS.with(Cell::get) < 40,
+            "footer hydrated visible history: {request:?}"
         );
     }
     assert_eq!(

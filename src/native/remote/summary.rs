@@ -75,13 +75,18 @@ impl RemoteBackend {
         Ok(page)
     }
 
-    fn search_branches(&self, needle: &str, full: bool, source_graph: &str) -> Vec<String> {
-        // OPTIONAL followed by the binding guard has mandatory-join semantics.
-        // Its projected right relation uses the keyed left-join evaluator even
-        // when a broad match exceeds the subject bind-join work bound. A plain
-        // Join would then fall back to comparing every pair of rows.
+    pub(super) fn search_branches(
+        &self,
+        needle: &str,
+        full: bool,
+        source_graph: &str,
+    ) -> Vec<String> {
+        // Only membership is needed: validate each matching subject inside a
+        // correlated existence check instead of materializing identifiers for
+        // the whole graph. Keeping the identifier and shadow check together
+        // also preserves subjects with several identifiers.
         let valid_id = format!(
-            "OPTIONAL {{ {{ SELECT ?s ?id WHERE {{ ?s <{}> ?id }} }} }} FILTER(isLiteral(?id) && sameTerm(?id, STR(?id)))",
+            "?s <{}> ?id . FILTER(isLiteral(?id) && sameTerm(?id, STR(?id)))",
             term::identifier()
         );
         let eph = vocab::ephemeral_graph(&self.graph);
@@ -110,7 +115,7 @@ impl RemoteBackend {
                 // Project matching subjects before joining their metadata. Keeping
                 // the text binding out of those joins avoids retaining every
                 // description through type/status/shadow evaluation.
-                format!("{{ {{ SELECT ?s WHERE {{ ?s <{p}> ?text . FILTER(isLiteral(?text) && sameTerm(?text, STR(?text)) && CONTAINS(LCASE(STR(?text)), {needle})) }} }} {valid_id} FILTER EXISTS {{ ?s a <{}> . {fallback} {shadow} }} }}", term::work_item())
+                format!("{{ {{ SELECT ?s WHERE {{ ?s <{p}> ?text . FILTER(isLiteral(?text) && sameTerm(?text, STR(?text)) && CONTAINS(LCASE(STR(?text)), {needle})) }} }} FILTER EXISTS {{ {valid_id} ?s a <{}> . {fallback} {shadow} }} }}", term::work_item())
             }
         }).collect::<Vec<_>>();
         if full {
@@ -119,7 +124,7 @@ impl RemoteBackend {
             // shadowing into every comment match repeats that work and loses
             // inherited comments when the parent's effective graph differs.
             // Project each validation relation once and use the same keyed
-            // OPTIONAL + binding-guard form as the identifier lookup above.
+            // OPTIONAL + binding-guard form to avoid a broad pairwise join.
             branches.push(format!("{{ {{ SELECT DISTINCT ?s WHERE {{ {{ SELECT ?comment WHERE {{ ?comment <{}> ?text . FILTER(isLiteral(?text) && sameTerm(?text, STR(?text)) && CONTAINS(LCASE(STR(?text)), {needle})) }} }} OPTIONAL {{ {{ SELECT ?comment ?s WHERE {{ ?comment <{}> ?s }} }} }} OPTIONAL {{ {{ SELECT ?comment ?valid_comment WHERE {{ ?comment a <{}> . BIND(\"valid\" AS ?valid_comment) }} }} }} OPTIONAL {{ {{ SELECT ?comment ?index WHERE {{ ?comment <{}> ?index }} }} }} FILTER(isIRI(?s) && STRSTARTS(STR(?s), {}) && ?valid_comment = \"valid\" && ({})) }} }} }}",term::text(),term::comment_on(),term::comment(),term::comment_index(),literal(&format!("{}item/",vocab::SEEDS_BASE)),nonnegative_integer_guard("?index")));
         }
 

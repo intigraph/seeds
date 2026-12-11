@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.38.3] - 2026-12-11
+
+### Testing
+
+- *(show)* Verify isolated decision gate presentation (#452) ([9cdf039](https://github.com/scbrown/seeds/commit/9cdf039b35a66da4831cc0c32dbbe75d87c4c96f))
+
 ## [0.38.2] - 2026-12-11
 
 ### Perf

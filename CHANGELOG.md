@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.38.2] - 2026-12-11
+
+### Perf
+
+- *(search)* Validate text matches with correlated existence checks (#450) ([7fb45e0](https://github.com/scbrown/seeds/commit/7fb45e03b566dc58b3cefd9669c3af86ff4929fc))
+
 ## [0.38.1] - 2026-12-10
 
 ### Perf

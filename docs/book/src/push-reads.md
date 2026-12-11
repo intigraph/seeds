@@ -113,7 +113,10 @@ the client charges its bound plus only the rest of its round trip against
 `max_freshness_ms` (aegis-az3d.2). The hold is timed from when the reader
 accepts the connection, so work the reader did earlier in the same pass is
 never counted. A read that did not park reports no hold and is charged its
-whole round trip, as before.
+whole round trip. Its reported bound is measured at render start, so the
+client charges rendering exactly once. The reader still checks the bound after
+rendering against the same cap before sending a successful reply. Older readers
+that report a post-render bound without a hold remain conservatively charged.
 
 The reader waits a caller's `read_park_ms` only up to its own. A caller that
 sends none waits the default, so a reader configured longer cannot outlast
@@ -248,6 +251,13 @@ scoped label joins without broadening beyond the same owner/status matches.
 Other filters and attached stores keep their existing plans; missing-status
 probes, transaction-cut retries and the outer proof limit remain unchanged.
 Synthetic timing is not an installed freshness acceptance result.
+
+The text listing's hidden-kind footer selects only ask/ops candidates in both
+project graphs. It hydrates those candidates and, for readiness, their blocker
+targets and any parent chains needed by recursive filtering. Counts retain the
+model's exact filters and ephemeral precedence without hydrating visible board
+history or comments. Historical counts retain the temporal snapshot path.
+
 
 Current local selections constrained only by status read the type and status
 attribute indexes together instead of evaluating a SPARQL join. Missing and

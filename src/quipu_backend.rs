@@ -844,10 +844,42 @@ impl Backend for QuipuBackend {
     }
 
     fn hidden_kind_count(&self, req: &crate::engine::HiddenKindReq) -> Result<Option<usize>> {
-        // Counts need seed metadata and dependency targets, never comments.
-        // Keep every seed so readiness, recursive parents and ephemeral
-        // overlays use exactly the same model as a whole snapshot.
-        let snap = self.snapshot_where(&crate::backend::SeedQuery::default())?;
+        // Select only hidden kinds through bound patterns in both graphs.
+        // Hydrate the union after selection so ephemeral overlays retain the
+        // same precedence as a whole snapshot, including changed kinds.
+        let mut subjects = BTreeSet::new();
+        for kind in ["ask", "ops"] {
+            let query = crate::backend::SeedQuery {
+                issue_type: Some(kind.into()),
+                ..Default::default()
+            };
+            let pattern = vocab::seed_query_pattern(&query)
+                .ok_or_else(|| SdError::failed("hidden kind has no query pattern"))?;
+            for graph in [&self.graph_iri, &vocab::ephemeral_graph(&self.graph_iri)] {
+                subjects.extend(self.subjects_matching(graph, &pattern)?);
+            }
+        }
+        let mut snap = self.snapshot_of(&subjects)?;
+        if let crate::engine::HiddenKindReq::Ready(ready, _) = req {
+            crate::engine::with_blocker_targets(self, &mut snap, &["open", "blocked", "deferred"])?;
+            if ready.recursive && ready.filter.parent.is_some() {
+                // Only ancestors of candidates can connect them to the root.
+                // Track attempted ids too: missing parents and cycles terminate.
+                let mut seen: BTreeSet<String> = snap.seeds.keys().cloned().collect();
+                loop {
+                    let parents: Vec<String> = snap
+                        .seeds
+                        .values()
+                        .filter_map(|s| s.parent.clone())
+                        .filter(|id| seen.insert(id.clone()))
+                        .collect();
+                    if parents.is_empty() {
+                        break;
+                    }
+                    crate::backend::merge_snapshots(&mut snap, self.snapshot_seeds(&parents)?);
+                }
+            }
+        }
         crate::engine::hidden_kind_count_in(self, req, &snap, None).map(Some)
     }
 

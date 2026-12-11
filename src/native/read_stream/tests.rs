@@ -297,9 +297,21 @@ fn large_signed_replica_read_latency() {
         .transact_to_graph(&facts, &context().now, None, None, graph)
         .unwrap();
     f.prove(1, 3);
-    for command in ["list", "ready", "list", "ready", "list", "ready"] {
-        let args = ["sd", "--json", command, "--limit", "5"];
-        let request = f.request(&args);
+    for (command, format) in [
+        ("list", "json"),
+        ("ready", "json"),
+        ("ready", "text"),
+        ("list", "json"),
+        ("ready", "json"),
+        ("ready", "text"),
+        ("list", "json"),
+        ("ready", "json"),
+        ("ready", "text"),
+    ] {
+        let args = ["sd", "--format", format, command, "--limit", "5"];
+        let mut request = f.request(&args);
+        request.json = format == "json";
+        request.format = Some(format.into());
         let challenges_before = f.challenge_calls;
         let started = Instant::now();
         let capture = super::super::list_spans::ReaderCapture::new();
@@ -316,7 +328,7 @@ fn large_signed_replica_read_latency() {
         assert_eq!(got.result.stdout, expected.stdout);
         assert_eq!(f.challenge_calls - challenges_before, 0);
         eprintln!(
-            "synthetic signed replica {command}: {} ms; warm_read_challenges=0",
+            "synthetic signed replica {command} {format}: {} ms; warm_read_challenges=0",
             elapsed.as_millis()
         );
     }
@@ -1732,4 +1744,58 @@ fn projected_list_uses_scoped_reads_at_the_proven_cut() {
         let line = span.line();
         assert!(line.contains("whole_query_calls=0"), "{line}");
     }
+}
+
+#[test]
+fn render_accounting_preserves_budget_and_legacy_wire_shape() {
+    let mut f = Fixture::new();
+    f.prove(1, 3);
+    for parked in [false, true] {
+        let req = f.request(&["sd", "list"]);
+        let mut reply = render(&mut f.board, &f.config, &f.cfg, req, 4).unwrap();
+        reply.bound_ms = 1000;
+        account_render(&mut reply, 2500, 3500, parked, 5000, false).unwrap();
+        assert_eq!(
+            end_to_end_ms(
+                reply.bound_ms,
+                reply.held_ms,
+                if parked { 3520 } else { 2520 }
+            ),
+            3520
+        );
+        if !parked {
+            let old: OldReply = decode(&encode(&reply).unwrap()).unwrap();
+            assert_eq!(old.bound_ms, 1000);
+        }
+        reply.bound_ms = 3000;
+        assert!(account_render(&mut reply, 2500, 3500, parked, 5000, false).is_err());
+        reply.bound_ms = 0;
+        assert!(account_render(&mut reply, 0, 0, parked, 5000, true).is_err());
+    }
+}
+
+#[test]
+fn single_slow_unparked_render_does_not_retry() {
+    let mut f = Fixture::new();
+    f.prove(1, 3);
+    let mut config: Value = serde_json::from_slice(&fs::read(&f.config_path).unwrap()).unwrap();
+    config["max_freshness_ms"] = json!(500);
+    fs::write(&f.config_path, encode(&config).unwrap()).unwrap();
+    let req = f.request(&["sd", "list"]);
+    let mut reply = render(&mut f.board, &f.config, &f.cfg, req, 4).unwrap();
+    reply.bound_ms = 50;
+    account_render(&mut reply, 300, 300, false, 500, false).unwrap();
+    let listener = UnixListener::bind(&f.config.socket).unwrap();
+    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _: Request = receive(&mut stream, MAX_REQUEST).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        send(&mut stream, &Ok::<_, String>(reply), MAX_REPLY).unwrap();
+        // Closing the listener makes any unexpected retry fail immediately.
+    });
+    let cli = Cli::try_parse_from(["sd", "list"]).unwrap();
+    let result = read_diagnostic(&cli, &f.cfg, &context(), &f.config_path, false).unwrap();
+    server.join().unwrap();
+    assert!(!result.stderr.contains("retrying"), "{}", result.stderr);
 }

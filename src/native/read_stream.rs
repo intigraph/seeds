@@ -316,9 +316,9 @@ struct Reply {
     bound_ms: u64,
     /// Time the reader held a parked request, accept to reply (parked plus
     /// render). The client charges only the rest of its round trip on top of
-    /// `bound_ms`, which already covers the render. A read that did not park
-    /// reports 0 and the field is not sent, so an older client (whose `Reply`
-    /// denies unknown fields) still decodes it; an older reader sends none.
+    /// `bound_ms`, which covers the render for parked replies. An unparked
+    /// reply reports its bound at render start and omits this field, so an
+    /// older client still decodes it; an older reader sends none.
     /// 0 charges the whole round trip, as before (aegis-az3d.2).
     #[serde(default, skip_serializing_if = "is_zero")]
     held_ms: u64,
@@ -498,8 +498,9 @@ fn read_diagnostic(
 }
 
 /// The answer's staleness when the client has it: the reader's bound at its
-/// reply (render included) plus the part of the round trip the reader did not
-/// hold. Time a read spent parked is not staleness of the cut it was given.
+/// reported cut plus the part of the round trip the reader did not hold.
+/// Unparked replies report the pre-render bound; parked replies include render.
+/// Time a read spent parked is not staleness of the cut it was given.
 fn end_to_end_ms(bound_ms: u64, held_ms: u64, elapsed: u64) -> u64 {
     bound_ms.saturating_add(elapsed.saturating_sub(held_ms))
 }
@@ -617,6 +618,30 @@ fn render(
         held_ms: 0,
         result,
     })
+}
+
+/// Account for rendering once while retaining the legacy reply shape.
+fn account_render(
+    reply: &mut Reply,
+    render_ms: u64,
+    hold_ms: u64,
+    parked: bool,
+    budget: u64,
+    changed: bool,
+) -> Result<()> {
+    let rendered_bound = reply.bound_ms.saturating_add(render_ms);
+    // Unparked clients add the whole round trip, including rendering.
+    // Parked clients exclude the hold, so their bound includes rendering.
+    if parked {
+        reply.bound_ms = rendered_bound;
+        reply.held_ms = hold_ms;
+    }
+    if changed || rendered_bound > budget {
+        return Err(unknown(&format!(
+            "read exceeded proof budget (bound {rendered_bound} ms, cap {budget} ms)"
+        )));
+    }
+    Ok(())
 }
 
 /// Bounded SSE envelope reader only; all payload/transaction/signature semantics
@@ -1364,21 +1389,14 @@ fn answer(
     let phases = bound.and_then(|b| refusals.freshness.phases(after, b));
     let result = result
         .and_then(|mut r| {
-            r.bound_ms = r.bound_ms.saturating_add(after.saturating_sub(now));
-            // Only a parked read reports its hold: an unparked one is charged
-            // the whole round trip, as before, and its reply stays decodable
-            // by an older client.
-            r.held_ms = if waited > 0 {
-                after.saturating_sub(since)
-            } else {
-                0
-            };
-            if changed || r.bound_ms > budget {
-                return Err(unknown(&format!(
-                    "read exceeded proof budget (bound {} ms, cap {budget} ms)",
-                    r.bound_ms
-                )));
-            }
+            account_render(
+                &mut r,
+                after.saturating_sub(now),
+                after.saturating_sub(since),
+                waited > 0,
+                budget,
+                changed,
+            )?;
             Ok(r)
         })
         .map_err(|e| {

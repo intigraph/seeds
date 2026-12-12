@@ -94,6 +94,9 @@ impl StreamBoard {
         // The manifest admits exactly the board graphs (checked above), so
         // typed Directive links are outside this store.
         backend.set_board_scope_only(true);
+        // Reads between two applied frames see one unchanged replica; memo
+        // its store-level answers (frames clear it through store_mut).
+        backend.set_read_memo(true);
         Ok(Self {
             backend,
             applier,
@@ -290,6 +293,7 @@ impl StreamBoard {
         } else {
             self.progress(now_ms, max_ms)?
         };
+        self.backend.sync_read_memo()?;
         let value = render(&mut self.backend, progress.local_tx)?;
         Ok((value, progress, bound))
     }
@@ -300,6 +304,7 @@ impl StreamBoard {
         // No applier write can interleave this borrow. The proven committed
         // cut is the head, so scoped current-state reads preserve that cut
         // without loading comment history through a temporal snapshot.
+        self.backend.sync_read_memo()?;
         let value = engine::list(&self.backend, request, None)?;
         Ok(Projected {
             value,
@@ -317,6 +322,7 @@ impl StreamBoard {
         max_ms: u64,
     ) -> Result<Projected<Page>> {
         let (progress, bound) = self.progress(now_ms, max_ms)?;
+        self.backend.sync_read_memo()?;
         let value = engine::ready(&self.backend, ctx, request, Some(progress.local_tx))?;
         Ok(Projected {
             value,

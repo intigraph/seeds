@@ -38,6 +38,8 @@ pub struct QuipuBackend {
     /// The store holds only the board graphs (a push projection), so typed
     /// Directive links are out of scope: UNKNOWN, never an empty answer.
     board_scope_only: bool,
+    /// A client's typed Directive side-read for the current board-only read.
+    typed_directive: Option<(BTreeSet<String>, u64)>,
 }
 
 // Mini handles expose only immutable Store access. Mutation is dispatched below.
@@ -97,6 +99,7 @@ impl QuipuBackend {
             lane_caps: Default::default(),
             read_observer: None,
             board_scope_only: false,
+            typed_directive: None,
         }
     }
 
@@ -118,6 +121,12 @@ impl QuipuBackend {
     /// Advisory reads that need other graphs then report UNKNOWN for that part.
     pub fn set_board_scope_only(&mut self, board_only: bool) {
         self.board_scope_only = board_only;
+    }
+
+    /// Typed Directive targets a client read from the primary, with their age
+    /// in seconds, for board-only reads. `None` leaves them UNKNOWN.
+    pub fn set_typed_directive(&mut self, typed: Option<(BTreeSet<String>, u64)>) {
+        self.typed_directive = typed;
     }
 
     fn phase(&self, phase: ReadPhase) -> read_phases::Guard {
@@ -149,6 +158,7 @@ impl QuipuBackend {
             lane_caps: Default::default(),
             read_observer: None,
             board_scope_only: false,
+            typed_directive: None,
         })
     }
 
@@ -168,6 +178,7 @@ impl QuipuBackend {
             lane_caps: Default::default(),
             read_observer: None,
             board_scope_only: false,
+            typed_directive: None,
         })
     }
 
@@ -180,6 +191,7 @@ impl QuipuBackend {
             lane_caps: Default::default(),
             read_observer: None,
             board_scope_only: false,
+            typed_directive: None,
         }
     }
 
@@ -1140,43 +1152,48 @@ impl Backend for QuipuBackend {
     }
 
     fn directive_rank_evidence(&self) -> Result<Option<crate::directive_rank::Evidence>> {
-        let query = if self.board_scope_only {
-            crate::directive_rank::board_query(&self.graph_iri)
-        } else {
-            crate::directive_rank::query(&self.graph_iri)
+        use crate::directive_rank::{MAX_ROWS, MAX_TYPED};
+        let ctx = Self::ctx(None)?;
+        let string = |row: &quipu::sparql::Bindings, key: &str| match row.get(key) {
+            Some(Value::Str(v)) => Some(v.clone()),
+            _ => None,
         };
-        let result = query_temporal(&self.store, &query, &Self::ctx(None)?)?;
-        let rows = result.rows();
-        if rows.len() > crate::directive_rank::MAX_ROWS {
+        let mut evidence = crate::directive_rank::Evidence::default();
+        let board = query_temporal(
+            &self.store,
+            &crate::directive_rank::board_query(&self.graph_iri),
+            &ctx,
+        )?;
+        if board.rows().len() > MAX_ROWS {
             return Err(SdError::failed("directive rank row bound"));
         }
-        let mut evidence = crate::directive_rank::Evidence::default();
-        for row in rows {
-            let string = |key| match row.get(key) {
-                Some(Value::Str(v)) => Some(v.as_str()),
-                _ => None,
-            };
-            let (Some(kind), Some(source), Some(target)) =
-                (string("kind"), string("source"), string("target"))
-            else {
-                return Err(SdError::failed("directive rank malformed row"));
-            };
-            let Some(target) = crate::directive_rank::item_id(target) else {
-                continue;
-            };
-            match kind {
-                "signal" => {
-                    evidence.targets.insert(target);
-                }
-                "parent" => {
-                    if let Some(child) = crate::directive_rank::item_id(source) {
-                        evidence.parents.entry(child).or_default().insert(target);
-                    }
-                }
-                _ => return Err(SdError::failed("directive rank malformed kind")),
-            }
+        for row in board.rows() {
+            let packed =
+                string(row, "e").ok_or_else(|| SdError::failed("directive rank malformed row"))?;
+            evidence.add_board(&packed)?;
         }
-        evidence.typed_unknown = self.board_scope_only;
+        if self.board_scope_only {
+            // Typed links live outside a board projection: a client's bounded
+            // side-read, or UNKNOWN. Never an empty answer.
+            match &self.typed_directive {
+                Some((targets, age_s)) => {
+                    evidence.targets.extend(targets.iter().cloned());
+                    evidence.typed_age_s = Some(*age_s);
+                }
+                None => evidence.typed_unknown = true,
+            }
+            return Ok(Some(evidence));
+        }
+        let typed = query_temporal(&self.store, &crate::directive_rank::typed_query(), &ctx)?;
+        if typed.rows().len() > MAX_TYPED {
+            evidence.typed_unknown = true;
+            return Ok(Some(evidence));
+        }
+        for row in typed.rows() {
+            let target = string(row, "target")
+                .ok_or_else(|| SdError::failed("directive rank malformed row"))?;
+            evidence.add_typed(&target);
+        }
         Ok(Some(evidence))
     }
 

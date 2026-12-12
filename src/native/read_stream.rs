@@ -33,6 +33,7 @@ mod query_scope;
 mod refusals;
 mod spans;
 mod transport;
+mod typed_side;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -297,6 +298,11 @@ struct Request {
     park_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     debug_phases: bool,
+    /// The client's typed Directive side-read for a default-ordered ready.
+    /// Absent is typed UNKNOWN. An older reader refuses the field, and the
+    /// client then resends without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    typed_directive: Option<typed_side::Typed>,
     #[serde(skip)]
     diagnostic: Option<debug_phases::Pending>,
 }
@@ -396,9 +402,15 @@ fn read_diagnostic(
         return Err(unknown("socket is not private to its admitted UID"));
     }
     // Only a valid, bound reply above the client freshness cap is retried.
-    // Reuse decoded arguments (including stdin queries), never poll the primary.
+    // Reuse decoded arguments (including stdin queries), never poll the
+    // primary for board state. The one primary read is the bounded, cached
+    // typed Directive side-read (typed_side), and only for a default ready.
+    let mut typed = typed_side::wanted(cli)
+        .then(|| typed_side::load(cfg, &c))
+        .flatten();
     let mut warnings = Vec::new();
-    for attempt in 0..2 {
+    let mut attempt = 0;
+    loop {
         let started = Instant::now();
         let mut span = spans::Client::new(cli.command.name(), started);
         let mut stream = io(UnixStream::connect(&c.socket))?;
@@ -423,6 +435,7 @@ fn read_diagnostic(
                 diagnostic: None,
                 park_ms: (cfg.read_park_ms != super::config::DEFAULT_READ_PARK_MS)
                     .then_some(cfg.read_park_ms),
+                typed_directive: typed.clone(),
             },
             MAX_REQUEST,
         )?;
@@ -483,8 +496,19 @@ fn read_diagnostic(
         if result.is_ok() {
             span.succeeded();
         }
+        // An older reader refuses the unknown typed field as invalid input.
+        // Resend once without it: typed is then UNKNOWN and the page partial.
+        if typed.is_some()
+            && result
+                .as_ref()
+                .is_err_and(|e| e.message.contains("invalid bounded protocol input"))
+        {
+            typed = None;
+            continue;
+        }
         let mut result = result?;
         if over_cap && attempt == 0 {
+            attempt += 1;
             continue;
         }
         diagnostic.succeeded();
@@ -494,7 +518,6 @@ fn read_diagnostic(
         }
         return Ok(result);
     }
-    unreachable!("the second admitted read returns or fails")
 }
 
 /// The answer's staleness when the client has it: the reader's bound at its
@@ -575,7 +598,14 @@ fn render(
         prefix: cfg.prefix.clone(),
         claims: Claims::default(),
     };
+    // Only a ready read consumes a client's typed side-read; anything else,
+    // or an inadmissible hand-off, leaves typed links UNKNOWN.
+    let typed = matches!(cli.command, Command::Ready(_))
+        .then_some(request.typed_directive)
+        .flatten()
+        .and_then(typed_side::Typed::admitted);
     let (result, p, bound) = board.read(now, request.max_ms, |backend, local_tx| {
+        backend.set_typed_directive(typed);
         // The applier writes this store only on this thread, so the cut
         // progress() just read IS the head: a current-state read answers the
         // same as one pinned at local_tx, and only a current-state read takes
@@ -587,7 +617,11 @@ fn render(
             .ok()
             .and_then(|h| u64::try_from(h).ok());
         cli.at = (head != Some(local_tx)).then_some(local_tx);
-        match super::dispatch(&cli, cfg, &ctx, backend) {
+        let dispatched = super::dispatch(&cli, cfg, &ctx, backend);
+        // The backend outlives this request: never let one client's typed
+        // links answer another's read.
+        backend.set_typed_directive(None);
+        match dispatched {
             Ok(outcome) => Ok(outcome),
             // Fresh, complete coverage can prove a caller's missing ID or bad
             // selector. Preserve the ordinary CLI contract; projection/store

@@ -1854,3 +1854,95 @@ fn a_typed_hand_off_completes_projection_ready_for_that_read_only() {
         assert!(got.result.stderr.contains("PARTIAL"));
     }
 }
+
+#[test]
+fn a_restart_resumes_the_snapshot_and_falls_back_to_the_pinned_bootstrap() {
+    let mut fx = Fixture::new();
+    let path = fx._dir.path().join("replica.snapshot");
+    fx.config.snapshot = Some(path.clone());
+    let start = |c: &Config| {
+        let (board, origin) = c.startup_board().unwrap();
+        (board.applied_source_tx(), origin)
+    };
+    let pinned = fx.board.applied_source_tx();
+    // First start: no image yet. Replay the cut, then write a private image.
+    assert!(matches!(start(&fx.config), (tx, snapshot::Origin::Bootstrap) if tx == pinned));
+    let meta = fs::symlink_metadata(&path).unwrap();
+    assert!(meta.is_file() && meta.mode() & 0o777 == 0o600);
+    // A restart resumes it.
+    assert!(matches!(start(&fx.config), (tx, snapshot::Origin::Snapshot) if tx == pinned));
+    // A damaged image falls back to the cut and is replaced by a good one.
+    fs::write(&path, b"not a store").unwrap();
+    assert!(matches!(
+        start(&fx.config),
+        (_, snapshot::Origin::Bootstrap)
+    ));
+    assert!(matches!(start(&fx.config), (_, snapshot::Origin::Snapshot)));
+    // An image readable by others is not trusted.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(
+        start(&fx.config),
+        (_, snapshot::Origin::Bootstrap)
+    ));
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    // A symlinked image is never followed; the write replaces the link itself.
+    let elsewhere = fx._dir.path().join("elsewhere");
+    fs::rename(&path, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    assert!(matches!(
+        start(&fx.config),
+        (_, snapshot::Origin::Bootstrap)
+    ));
+    assert!(fs::symlink_metadata(&path).unwrap().is_file());
+    // A stream that ends the lineage deletes the image: the next start replays.
+    snapshot::discard(&path);
+    assert!(fs::symlink_metadata(&path).is_err());
+    assert!(matches!(
+        start(&fx.config),
+        (_, snapshot::Origin::Bootstrap)
+    ));
+    // Without a snapshot configured, every start replays the cut.
+    fx.config.snapshot = None;
+    assert!(matches!(
+        start(&fx.config),
+        (_, snapshot::Origin::Bootstrap)
+    ));
+}
+
+#[test]
+fn a_snapshot_path_must_be_absolute_in_a_private_directory() {
+    let fx = Fixture::new();
+    let mut packet: Value = serde_json::from_slice(&fs::read(&fx.config_path).unwrap()).unwrap();
+    let load = |packet: &Value| {
+        fs::write(&fx.config_path, encode(packet).unwrap()).unwrap();
+        Config::load(&fx.config_path, &fx.cfg)
+    };
+    packet["snapshot"] = json!(fx._dir.path().join("replica.snapshot"));
+    assert!(load(&packet).unwrap().snapshot.is_some());
+    packet["snapshot"] = json!("relative.snapshot");
+    assert!(load(&packet).is_err());
+    let open = fx._dir.path().join("open");
+    fs::create_dir(&open).unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+    packet["snapshot"] = json!(open.join("replica.snapshot"));
+    assert!(load(&packet).is_err());
+}
+
+#[test]
+fn snapshot_refresh_waits_for_applied_frames_and_the_interval() {
+    let mut refresh = snapshot::Refresh::new(0);
+    assert!(
+        !refresh.due(snapshot::REFRESH_EVERY_MS * 2),
+        "nothing applied"
+    );
+    refresh.applied();
+    assert!(!refresh.due(snapshot::REFRESH_EVERY_MS - 1));
+    assert!(refresh.due(snapshot::REFRESH_EVERY_MS));
+    refresh.written(snapshot::REFRESH_EVERY_MS);
+    assert!(
+        !refresh.due(snapshot::REFRESH_EVERY_MS * 3),
+        "clean after a write"
+    );
+    use quipu::applier::Outcome as O;
+    assert!(!snapshot::ends_lineage(&O::Buffered { source_tx: 1 }));
+}

@@ -31,6 +31,7 @@ pub(super) mod debug_phases;
 mod freshness_metrics;
 mod query_scope;
 mod refusals;
+mod snapshot;
 mod spans;
 mod transport;
 mod typed_side;
@@ -148,15 +149,20 @@ fn private_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 fn socket_parent(path: &Path) -> Result<()> {
+    private_parent(path, "socket")
+}
+fn private_parent(path: &Path, what: &str) -> Result<()> {
     if !path.is_absolute() {
-        return Err(unknown("absolute local socket required"));
+        return Err(unknown(&format!("absolute local {what} required")));
     }
-    let meta = io(fs::symlink_metadata(
-        path.parent()
-            .ok_or_else(|| unknown("socket parent missing"))?,
-    ))?;
+    let meta =
+        io(fs::symlink_metadata(path.parent().ok_or_else(|| {
+            unknown(&format!("{what} parent missing"))
+        })?))?;
     if !meta.is_dir() || meta.uid() != uid() || meta.mode() & 0o077 != 0 {
-        return Err(unknown("socket parent must be private to this UID"));
+        return Err(unknown(&format!(
+            "{what} parent must be private to this UID"
+        )));
     }
     Ok(())
 }
@@ -180,6 +186,11 @@ pub struct Config {
     pub bootstrap: PathBuf,
     pub socket: PathBuf,
     pub max_freshness_ms: u64,
+    /// Private file the reader keeps its committed replica image in, so a
+    /// restart resumes it instead of replaying the bootstrap (snapshot.rs).
+    /// Absent: every start replays the pinned bootstrap.
+    #[serde(default)]
+    pub snapshot: Option<PathBuf>,
 }
 impl Config {
     pub fn load(path: &Path, cfg: &Resolved) -> Result<Self> {
@@ -205,6 +216,9 @@ impl Config {
             ));
         }
         socket_parent(&c.socket)?;
+        if let Some(snapshot) = &c.snapshot {
+            private_parent(snapshot, "snapshot")?;
+        }
         Ok(c)
     }
     fn binding(&self) -> SourceBinding {
@@ -988,8 +1002,8 @@ fn open_stream(
 
 pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
     let c = Config::load(path, cfg)?;
-    let mut board = c.bootstrap()?;
     if check {
+        c.bootstrap()?;
         return Ok(super::ok(
             true,
             json!({"checked":true,"network":false,"socket":false,"readiness":"not activated"}),
@@ -997,6 +1011,19 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
             vec![],
         ));
     }
+    let loading = Instant::now();
+    let (mut board, origin) = c.startup_board()?;
+    eprintln!(
+        "sd read-stream: replay_load source={} ms={} source_tx={}",
+        match origin {
+            snapshot::Origin::Snapshot => "snapshot",
+            snapshot::Origin::Bootstrap => "bootstrap",
+        },
+        loading.elapsed().as_millis(),
+        board
+            .applied_source_tx()
+            .map_or_else(|| "UNKNOWN".into(), |t| t.to_string()),
+    );
     // Dedicated replication credential only; no writer key, ordinary bearer,
     // /identity request, enrollment or fallback. Principal/source admission is
     // supplied by the reviewed pinned operator packet, not inferred here.
@@ -1027,6 +1054,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
     let mut parked_total: u64 = 0;
     let mut stats_at: u64 = 0;
     let mut refusals = refusals::Refusals::default();
+    let mut refresh = snapshot::Refresh::new(0);
     loop {
         let (now, changed) = clock.sample();
         if changed {
@@ -1051,6 +1079,12 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                 match stream.try_recv() {
                     Ok(Ok((event, data, received))) => {
                         if let Ok(outcome) = board.apply_frame(&event, &data, now) {
+                            if let Some(path) = &c.snapshot {
+                                if snapshot::ends_lineage(&outcome) {
+                                    snapshot::discard(path);
+                                }
+                            }
+                            refresh.applied();
                             if let quipu::applier::Outcome::ProofAccepted { t_send_ms } = outcome {
                                 if let Some(elapsed) = received.checked_duration_since(clock.origin)
                                 {
@@ -1146,6 +1180,21 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                     live.on_demand_sent(now);
                 }
             }
+        }
+        if let Some(path) = c.snapshot.as_ref().filter(|_| refresh.due(now)) {
+            let started = Instant::now();
+            match snapshot::write(&board, path) {
+                Ok(()) => eprintln!(
+                    "sd read-stream: snapshot written ms={}",
+                    started.elapsed().as_millis()
+                ),
+                Err(e) => eprintln!(
+                    "sd read-stream: snapshot not written: {}",
+                    refusal_reason(&e.message)
+                ),
+            }
+            // A failed write retries at the next interval, not every pass.
+            refresh.written(now);
         }
         if now.saturating_sub(stats_at) >= STATS_EVERY_MS {
             stats_at = now;

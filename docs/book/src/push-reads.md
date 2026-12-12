@@ -31,6 +31,7 @@ permissions. Its JSON fields are:
 | `bootstrap` | Absolute path to the private bootstrap SSE frames |
 | `socket` | Absolute Unix socket path in a UID-owned private directory |
 | `max_freshness_ms` | Required bound, from 1 through 5000 milliseconds |
+| `snapshot` | Optional absolute path, in a UID-owned private directory, for the replica's restart image (see below) |
 
 These trust inputs must come from the reviewed upstream admission process.
 They are not learned from an untrusted response. The manifest must cover the
@@ -49,6 +50,45 @@ without applying facts or advancing the cursor.
 Run `sd read-stream --config /absolute/private/reader.json --check` first. It
 validates the pinned local inputs without opening a socket or network connection.
 This check does not prove live authorization or freshness.
+
+## Restart from a snapshot
+
+Replaying the bootstrap cut writes every fact through the shared applier's
+guarded write path. That runs at about 10,000 facts per second, so a board of
+about 2.1 million facts takes minutes to replay. The socket does not exist
+until the replay finishes, so each reader restart is a read outage of that
+length. Measured on a synthetic cut of real seed facts:
+
+| Board | Replay the cut | Resume from a snapshot |
+|---|---|---|
+| 200,000 facts | 12 s | — |
+| 1,000,000 facts | 88–98 s | 0.43 s (540 MB image, written in 1.3 s) |
+
+With `snapshot` set, the reader writes its committed replica to that file once
+the bootstrap completes. While it runs, it rewrites the file at most every 15
+minutes, and only after it has applied frames. Each write goes to a new private
+file that is synced and then renamed over the old one. A restart opens that
+image and resumes the signed stream from the image's own cursor. It replays the
+cut only when there is no usable image. Reads stay refused until a fresh signed
+proof arrives, just as after a bootstrap. The startup log line
+`sd read-stream: replay_load source=snapshot|bootstrap ms=… source_tx=…`
+says which path ran and how long it took.
+
+The image has the same trust as the packet. It must be a private regular file
+owned by this UID, and symlinks are never followed. It resumes only under the
+exact pin it was written under: stream key, source, epoch, scope, policy and
+manifest hash, all checked against the applier's persisted admission. It also
+needs a committed bootstrap at or past the pinned watermark. If any of these
+checks fail, the reader logs the reason, replays the pinned cut and writes a
+fresh image. A signed rebootstrap, revocation or epoch end on the stream
+deletes the image, so a restart never resumes a lineage the source has ended.
+Pinning a new cut therefore never needs the old image removed by hand. A
+chunked source transaction is buffered outside the store until its commit
+barrier, so no image holds part of one; the resumed stream replays it from the
+image's cursor. Loading an image briefly holds it twice in memory, once as file
+bytes and once as the store.
+
+`--check` always validates the pinned bootstrap and ignores the snapshot.
 
 ## Read-only projection queries
 

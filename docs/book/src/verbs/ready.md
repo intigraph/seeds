@@ -61,3 +61,10 @@ Native remote reads have a two-second timeout, a 512 KiB response bound and
 no retries. A partial, malformed, unsupported, over-bound or failed read
 preserves ordinary ordering and successful readiness. Historical reads and
 explicit alternate sorts do not request current directive evidence.
+
+A push-read projection holds only the board and its ephemeral graph, so it
+cannot see typed operator Directive links. There the typed part is UNKNOWN,
+never an empty answer: label and parent evidence, which the projection holds
+completely, still orders the page, and typed-only work keeps ordinary order.
+Such a page is marked: each `--json` row carries `"directive_ordering":
+"partial"`, and a warning says the ordering is partial.

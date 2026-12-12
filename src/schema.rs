@@ -177,7 +177,13 @@ pub fn target(name: &str) -> Option<Json> {
     let comment = object(COMMENT, &[]);
     let dependent_count = ("dependent_count", kind(Kind::Int));
     Some(match name {
-        "issue" | "ready-issue" | "stale-issue" => seed_with(&[]),
+        "ready-issue" => {
+            let mut row = seed_with(&[]);
+            // Present only when typed Directive evidence was UNKNOWN.
+            row["properties"]["directive_ordering"] = json!({"enum": ["partial"]});
+            row
+        }
+        "issue" | "stale-issue" => seed_with(&[]),
         "issue-with-counts" => seed_with(&[dependent_count]),
         "search-issue" => seed_with(&[
             ("dependency_count", kind(Kind::OptInt)),

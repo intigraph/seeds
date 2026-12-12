@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- *(ready)* On a push-read projection, typed operator Directive links are UNKNOWN instead of silently empty. Label evidence still orders the page, typed-only work keeps ordinary order, and the page is marked partial (`"directive_ordering": "partial"` on each `--json` row, plus a warning)
+
 ### Added
 
 - *(comments)* `sd comments add` warns on stderr once a seed has 20 or more comments or 20,000 or more comment characters, naming the split step; it never refuses. Thresholds are configurable under `[comments]`, and `--quiet-fence` silences it

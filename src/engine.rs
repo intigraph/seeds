@@ -1115,6 +1115,9 @@ pub struct Page {
     /// For each seed on the page, how many seeds declare any dependency on it
     /// (br's `dependent_count`: blocks, parent-child, related, discovered-from).
     pub dependent_counts: BTreeMap<String, usize>,
+    /// The directive tiebreak used label and parent evidence only, because
+    /// typed operator Directive links were UNKNOWN. Ready only.
+    pub directive_partial: bool,
 }
 
 /// `sd list`, as of `at`.
@@ -1248,6 +1251,7 @@ fn page_at_counted(
         limit,
         offset,
         dependent_counts,
+        directive_partial: false,
     }
 }
 
@@ -2625,9 +2629,13 @@ pub fn ready(b: &dyn Backend, ctx: &Ctx, req: &ReadyReq, at: Option<u64>) -> Res
         "oldest" => sort_seeds(&mut seeds, Some("created"))?,
         _ => sort_seeds(&mut seeds, Some(sort))?,
     }
+    let mut directive_partial = false;
     if at.is_none() && sort == "priority,rank" {
         // One advisory read before pagination. Any error preserves ordinary order.
         if let Ok(Some(evidence)) = b.directive_rank_evidence() {
+            // Known label evidence is never dropped; typed-only seeds keep
+            // ordinary order, and the page says the ordering is partial.
+            directive_partial = evidence.typed_unknown;
             let linked: BTreeSet<String> = seeds
                 .iter()
                 .filter(|s| evidence.linked(&s.id, &snap))
@@ -2660,6 +2668,7 @@ pub fn ready(b: &dyn Backend, ctx: &Ctx, req: &ReadyReq, at: Option<u64>) -> Res
     if let Some(counts) = counts {
         page.dependent_counts = counts;
     }
+    page.directive_partial = directive_partial;
     Ok(page)
 }
 

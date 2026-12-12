@@ -790,6 +790,74 @@ impl RemoteBackend {
     }
 
     /// All requests, including identity and signed writes, share these roots.
+    /// Typed operator Directive targets, read with this client's own read
+    /// principal. Bounded; an overflow or failure is an error, never empty.
+    pub(crate) fn directive_typed_targets(&self) -> Result<std::collections::BTreeSet<String>> {
+        use crate::directive_rank::{typed_query, Evidence, MAX_TYPED};
+        #[cfg(unix)]
+        if self.graph_sets.is_some() {
+            return Err(SdError::refused(
+                "directive typed read outside a composed board",
+            ));
+        }
+        let mut evidence = Evidence::default();
+        for target in self.directive_column(&typed_query(), "target", MAX_TYPED)? {
+            evidence.add_typed(&target);
+        }
+        Ok(evidence.targets)
+    }
+
+    /// One advisory SELECT of a single string column: 2 s, no retries or
+    /// fallback query, and byte and row bounds that refuse rather than truncate.
+    fn directive_column(&self, query: &str, column: &str, max_rows: usize) -> Result<Vec<String>> {
+        use crate::directive_rank::MAX_BYTES;
+        use std::io::Read;
+        use std::time::Duration;
+        let body = json!({"query": query}).to_string();
+        let request = if let Some(token) = self.read_token.as_deref() {
+            quipu_read_request(
+                self.agent.post(&format!("{}/query", self.base)),
+                "directive-rank",
+            )
+            .set("Authorization", &format!("Bearer {token}"))
+        } else if self.signer.is_some() {
+            super::provenance::apply_signed_read(
+                self.signed_request("POST", "/query", "application/json", body.as_bytes())?,
+                "directive-rank",
+            )
+        } else {
+            quipu_read_request(
+                self.agent.post(&format!("{}/query", self.base)),
+                "directive-rank",
+            )
+        };
+        let response = request
+            .timeout(Duration::from_secs(2))
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/sparql-results+json")
+            .send_string(&body)
+            .map_err(|_| SdError::failed("directive rank read UNKNOWN"))?;
+        let mut text = String::new();
+        response
+            .into_reader()
+            .take(MAX_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|_| SdError::failed("directive rank response UNKNOWN"))?;
+        if text.len() as u64 > MAX_BYTES {
+            return Err(SdError::failed("directive rank byte bound"));
+        }
+        let (rows, truncated) = decode_select_general(&text)?;
+        if truncated || rows.len() > max_rows {
+            return Err(SdError::failed("directive rank row bound"));
+        }
+        rows.iter()
+            .map(|row| match row.get(column) {
+                Some(Obj::Str(v)) => Ok(v.clone()),
+                _ => Err(SdError::failed("directive rank malformed row")),
+            })
+            .collect()
+    }
+
     pub fn connect_with_ca(
         base: &str,
         graph: &str,
@@ -2666,78 +2734,21 @@ impl Backend for RemoteBackend {
     }
 
     fn directive_rank_evidence(&self) -> Result<Option<crate::directive_rank::Evidence>> {
-        use crate::directive_rank::{Evidence, MAX_BYTES, MAX_ROWS};
-        use std::io::Read;
-        use std::time::Duration;
+        use crate::directive_rank::{board_query, Evidence, MAX_ROWS};
         // A composed/pilot board cannot silently escape its declared dataset.
         #[cfg(unix)]
         if self.graph_sets.is_some() {
             return Ok(None);
         }
-        let body = json!({"query": crate::directive_rank::query(&self.graph)}).to_string();
-        let bearer = self.read_token.as_deref();
-        let request = if let Some(token) = bearer {
-            quipu_read_request(
-                self.agent.post(&format!("{}/query", self.base)),
-                "directive-rank",
-            )
-            .set("Authorization", &format!("Bearer {token}"))
-        } else if self.signer.is_some() {
-            super::provenance::apply_signed_read(
-                self.signed_request("POST", "/query", "application/json", body.as_bytes())?,
-                "directive-rank",
-            )
-        } else {
-            quipu_read_request(
-                self.agent.post(&format!("{}/query", self.base)),
-                "directive-rank",
-            )
-        };
-        // No retries, unbounded error bodies, or fallback query.
-        let response = request
-            .timeout(Duration::from_secs(2))
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/sparql-results+json")
-            .send_string(&body)
-            .map_err(|_| SdError::failed("directive rank read UNKNOWN"))?;
-        let mut text = String::new();
-        response
-            .into_reader()
-            .take(MAX_BYTES + 1)
-            .read_to_string(&mut text)
-            .map_err(|_| SdError::failed("directive rank response UNKNOWN"))?;
-        if text.len() as u64 > MAX_BYTES {
-            return Err(SdError::failed("directive rank byte bound"));
-        }
-        let (rows, truncated) = decode_select_general(&text)?;
-        if truncated || rows.len() > MAX_ROWS {
-            return Err(SdError::failed("directive rank row bound"));
-        }
+        // Two reads with separate bounds. Label and parent evidence failing
+        // is UNKNOWN for the whole signal; typed failing leaves it partial.
         let mut evidence = Evidence::default();
-        for row in rows {
-            let string = |key| match row.get(key) {
-                Some(Obj::Str(v)) => Some(v.as_str()),
-                _ => None,
-            };
-            let (Some(kind), Some(source), Some(target)) =
-                (string("kind"), string("source"), string("target"))
-            else {
-                return Err(SdError::failed("directive rank malformed row"));
-            };
-            let Some(target) = crate::directive_rank::item_id(target) else {
-                continue;
-            };
-            match kind {
-                "signal" => {
-                    evidence.targets.insert(target);
-                }
-                "parent" => {
-                    if let Some(child) = crate::directive_rank::item_id(source) {
-                        evidence.parents.entry(child).or_default().insert(target);
-                    }
-                }
-                _ => return Err(SdError::failed("directive rank malformed kind")),
-            }
+        for row in self.directive_column(&board_query(&self.graph), "e", MAX_ROWS)? {
+            evidence.add_board(&row)?;
+        }
+        match self.directive_typed_targets() {
+            Ok(targets) => evidence.targets.extend(targets),
+            Err(_) => evidence.typed_unknown = true,
         }
         Ok(Some(evidence))
     }

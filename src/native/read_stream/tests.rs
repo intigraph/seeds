@@ -167,6 +167,7 @@ impl Fixture {
             now: context().now,
             max_ms: 5000,
             park_ms: None,
+            typed_directive: None,
             debug_phases: false,
             diagnostic: None,
         }
@@ -529,6 +530,7 @@ fn projection_query_preserves_rows_and_refuses_uncovered_scope() {
         now: context().now,
         max_ms: 5000,
         park_ms: None,
+        typed_directive: None,
         debug_phases: false,
         diagnostic: None,
     };
@@ -1816,4 +1818,36 @@ fn single_slow_unparked_render_does_not_retry() {
     let result = read_diagnostic(&cli, &f.cfg, &context(), &f.config_path, false).unwrap();
     server.join().unwrap();
     assert!(!result.stderr.contains("retrying"), "{}", result.stderr);
+}
+
+#[test]
+fn a_typed_hand_off_completes_projection_ready_for_that_read_only() {
+    let mut f = Fixture::new();
+    f.prove(1, 3);
+    let args = ["sd", "--json", "ready"];
+    let cli = Cli::try_parse_from(args).unwrap();
+    let expected = super::super::dispatch(&cli, &f.cfg, &context(), &mut f.source).unwrap();
+    let mut request = f.request(&args);
+    request.typed_directive = Some(typed_side::Typed {
+        targets: vec!["sd-elsewhere".into()],
+        age_s: 12,
+    });
+    let got = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+    // Typed evidence known: the same rows as a store holding every graph.
+    assert_eq!(got.result.stdout, expected.stdout);
+    assert!(got.result.stderr.contains("cached side-read 12 s old"));
+    // A stale hand-off is not admitted, and none leaks into the next read.
+    for typed in [
+        Some(typed_side::Typed {
+            targets: vec![],
+            age_s: typed_side::TTL_S + 1,
+        }),
+        None,
+    ] {
+        let mut request = f.request(&args);
+        request.typed_directive = typed;
+        let got = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+        assert_eq!(unmark_partial(&cli, &got.result.stdout), expected.stdout);
+        assert!(got.result.stderr.contains("PARTIAL"));
+    }
 }

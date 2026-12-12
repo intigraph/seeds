@@ -116,7 +116,11 @@ fails the error says so. The output reports `replay_ms`, `write_ms`, `bytes`
 and `source_tx`. If the image was published and verified but its temporary
 file could not be removed, the command exits 1 with `"published": true` and
 `temp_left` naming the file and the error: the image is usable, and the
-leftover file is removed by hand.
+leftover file is removed by hand. Its error code is
+`SNAPSHOT_PUBLISHED_CLEANUP_FAILED` with category `PARTIAL`. A run that failed
+before publication and also left its temporary file behind exits non-zero with
+`SNAPSHOT_UNPUBLISHED_CLEANUP_FAILED`. With `--result-json`, which carries no
+paths or OS text, those codes are how automation tells the two apart.
 
 Writes never remove a file they did not create, so a crash (of the reader's
 own refresh or of `--write-snapshot`) can leave a temporary file next to the

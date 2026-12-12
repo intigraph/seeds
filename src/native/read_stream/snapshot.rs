@@ -85,8 +85,10 @@ impl Config {
     /// command reads or the reader serves from. The image goes to a temporary
     /// file this call creates exclusively; it is resumed from there under the
     /// same pin, and only then published to `staged` with `link()`, which
-    /// never replaces an existing file. The temporary file is always removed,
-    /// and nothing else is: on any error `staged` was never created.
+    /// never replaces an existing file. Removal of the temporary file is always
+    /// attempted, and nothing else is ever removed; a removal that fails is
+    /// reported (see [`Self::write_offline_snapshot_using`]). On any error
+    /// `staged` was never created.
     pub(super) fn write_offline_snapshot_with(
         &self,
         staged: &Path,
@@ -162,6 +164,7 @@ impl Config {
                         e.message,
                         temp.display()
                     );
+                    e.details = Some(json!({"snapshot_cleanup": "failed", "published": false}));
                 }
                 return Err(e);
             }

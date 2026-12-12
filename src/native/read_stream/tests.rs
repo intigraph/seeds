@@ -2231,6 +2231,85 @@ fn a_failed_temp_cleanup_is_reported_with_the_published_state() {
 }
 
 #[test]
+fn the_result_envelope_says_whether_a_cleanup_failure_published() {
+    let fx = Fixture::new();
+    let dir = staging(&fx);
+    let envelope = |staged: &Path, outcome: Outcome| {
+        let cli = Cli::try_parse_from([
+            "sd",
+            "--result-json",
+            "read-stream",
+            "--config",
+            fx.config_path.to_str().unwrap(),
+            "--write-snapshot",
+            staged.to_str().unwrap(),
+        ])
+        .unwrap();
+        let out = super::super::result::capture(&cli, None, || outcome);
+        // A failure envelope is body-free: no path and no OS text leaves it.
+        if out.code != 0 {
+            for leak in [staged.to_str().unwrap(), dir.to_str().unwrap(), "injected"] {
+                assert!(
+                    !out.stdout.contains(leak) && !out.stderr.contains(leak),
+                    "{leak} leaked"
+                );
+            }
+        }
+        (
+            out.code,
+            serde_json::from_str::<Value>(&out.stdout).unwrap(),
+        )
+    };
+    // Published and verified, then the temporary file's removal failed.
+    let staged = dir.join("published.snapshot");
+    let written = fx.config.write_offline_snapshot_using(
+        &staged,
+        |board, file| io(board.snapshot(|image| file.write_all(image))?),
+        |_| Err(std::io::Error::other("injected unlink failure")),
+    );
+    let temp = written.as_ref().unwrap().temp_left.clone().unwrap().0;
+    let (code, env) = envelope(&staged, offline_result(written).unwrap());
+    assert_eq!(code, 1);
+    assert_eq!(env["ok"], json!(false));
+    assert_eq!(env["error"]["code"], json!(PUBLISHED_CLEANUP_FAILED));
+    assert_eq!(env["error"]["category"], json!("PARTIAL"));
+    assert!(staged.exists());
+    fs::remove_file(&temp).unwrap();
+    // Not published (the image did not resume), and the removal failed too.
+    let failed = dir.join("failed.snapshot");
+    let written = fx
+        .config
+        .write_offline_snapshot_using(&failed, not_a_store, |_| {
+            Err(std::io::Error::other("injected unlink failure"))
+        });
+    let outcome = offline_result(written).unwrap();
+    assert_ne!(outcome.code, 0);
+    let (code, env) = envelope(&failed, outcome);
+    assert_ne!(code, 0);
+    assert_eq!(env["error"]["code"], json!(UNPUBLISHED_CLEANUP_FAILED));
+    assert_ne!(env["error"]["category"], json!("PARTIAL"));
+    assert!(!failed.exists());
+    // A failure whose cleanup succeeded keeps its ordinary error.
+    let plain = dir.join("plain.snapshot");
+    let e = offline_result(fx.config.write_offline_snapshot_with(&plain, not_a_store)).unwrap_err();
+    assert!(e.message.contains("not a store image"), "{}", e.message);
+    // And success is exit 0 with its data intact.
+    let ok = dir.join("ok.snapshot");
+    let (code, env) = envelope(
+        &ok,
+        offline_result(fx.config.write_offline_snapshot(&ok)).unwrap(),
+    );
+    assert_eq!((code, &env["ok"]), (0, &json!(true)));
+    assert_eq!(env["data"]["published"], json!(true));
+    for entry in fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".tmp") {
+            fs::remove_file(entry.path()).unwrap();
+        }
+    }
+}
+
+#[test]
 fn write_snapshot_excludes_check_and_needs_a_staged_path() {
     let base = ["sd", "read-stream", "--config", "/p/reader.json"];
     assert!(

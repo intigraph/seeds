@@ -1013,7 +1013,35 @@ pub fn write_snapshot(cfg: &Resolved, path: &Path, staged: &Path) -> Result<Outc
             "--write-snapshot refuses a staged path that names the packet",
         ));
     }
-    Ok(offline_outcome(&c.write_offline_snapshot(staged)?))
+    offline_result(c.write_offline_snapshot(staged))
+}
+
+/// Stable result codes for a temporary file left behind, so the body-free
+/// `--result-json` envelope still says whether the image was published.
+pub(super) const PUBLISHED_CLEANUP_FAILED: &str = "SNAPSHOT_PUBLISHED_CLEANUP_FAILED";
+pub(super) const UNPUBLISHED_CLEANUP_FAILED: &str = "SNAPSHOT_UNPUBLISHED_CLEANUP_FAILED";
+
+/// The command's outcome: a published image (see [`offline_outcome`]), a
+/// failure whose temporary file was also left behind (its own code, nothing
+/// published), or any other error unchanged.
+fn offline_result(written: Result<snapshot::Offline>) -> Result<Outcome> {
+    match written {
+        Ok(written) => Ok(offline_outcome(&written)),
+        Err(e)
+            if e.details
+                .as_ref()
+                .is_some_and(|d| d["snapshot_cleanup"] == "failed") =>
+        {
+            let mut value = super::output::error_json(UNPUBLISHED_CLEANUP_FAILED, &e.message);
+            value["error"]["details"] = json!({"published": false});
+            Ok(Outcome {
+                code: e.exit_code(),
+                stdout: value.to_string(),
+                stderr: format!("sd: {}", e.message),
+            })
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The command's result for a published image: exit 0, or exit 1 when the
@@ -1038,6 +1066,13 @@ fn offline_outcome(written: &snapshot::Offline) -> Outcome {
     // and exit non-zero so an unattended run does not miss the leftover.
     if let Some((temp, error)) = &written.temp_left {
         value["temp_left"] = json!({"path": temp, "error": error});
+        // The result envelope keeps only the code and category of a failure:
+        // PARTIAL with this code says the image IS published and verified.
+        value["error"] = json!({
+            "code": PUBLISHED_CLEANUP_FAILED,
+            "message": "snapshot published and verified; a temporary file was not removed",
+            "details": {"category": "PARTIAL", "published": true},
+        });
         return Outcome {
             code: 1,
             stdout: value.to_string(),

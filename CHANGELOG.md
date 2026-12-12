@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- *(ready)* Directive evidence is two separately bounded reads, board and typed, and board rows are packed. Before, the single response passed its 512 KiB bound on a large board, so `sd ready` against a remote primary applied no directive ordering at all
+- *(ready)* A push-read client reads typed operator Directive links with its own read principal, caches them for five minutes, and hands them to the reader, so projection pages are complete again. A failed or stale read leaves the page marked partial
 - *(ready)* On a push-read projection, typed operator Directive links are UNKNOWN instead of silently empty. Label evidence still orders the page, typed-only work keeps ordinary order, and the page is marked partial (`"directive_ordering": "partial"` on each `--json` row, plus a warning)
 
 ## [0.39.0] - 2026-12-12

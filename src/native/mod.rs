@@ -1819,6 +1819,29 @@ fn identity_outcome(json: bool, cfg: &Resolved) -> Result<Outcome> {
     }
 }
 
+/// The read-stream client's typed Directive side-read: this caller's own
+/// remote read principal and bounds, never a board read.
+#[cfg(unix)]
+pub(super) fn directive_typed_side_read(
+    cfg: &Resolved,
+    url: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    remote::RemoteBackend::connect_with_ca(
+        url,
+        cfg.graph(),
+        token(cfg, url, cfg.location_from_project)?,
+        signer(cfg, url, cfg.location_from_project)?,
+        &cfg.allow_plain_http_hosts,
+        cfg.ca_file.as_deref(),
+        cfg.ca_sha256.as_deref(),
+    )?
+    .with_read_token(
+        read_token(cfg, url, cfg.location_from_project)?,
+        &cfg.allow_plain_http_hosts,
+    )?
+    .directive_typed_targets()
+}
+
 fn run_remote(cli: &Cli, cfg: &Resolved, ctx: &Ctx, url: &str) -> Result<Outcome> {
     // pendant_of currently assembles an unpinned snapshot in a local scratch
     // store. Do not silently turn a historical export into a current one.
@@ -3243,6 +3266,10 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                 for row in rows.as_array_mut().into_iter().flatten() {
                     row["directive_ordering"] = serde_json::json!("partial");
                 }
+            } else if let Some(age) = p.directive_typed_age_s {
+                warnings.push(format!(
+                    "ready: typed operator Directive links are from a cached side-read {age} s old"
+                ));
             }
             Ok(ok(json, rows, text, warnings))
         }

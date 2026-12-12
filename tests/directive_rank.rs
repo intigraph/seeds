@@ -210,3 +210,49 @@ fn an_alternate_sort_is_never_marked_partial() {
             .directive_partial
     );
 }
+
+#[test]
+fn a_board_projection_ranks_typed_links_a_client_hands_it() {
+    let mut b = QuipuBackend::in_memory(GRAPH).unwrap();
+    let old = create(&mut b, 1, false, false);
+    let labelled = create(&mut b, 2, true, false);
+    let typed = create(&mut b, 3, false, false);
+    b.set_board_scope_only(true);
+    b.set_typed_directive(Some(([typed.clone()].into_iter().collect(), 42)));
+    let page = engine::ready(&b, &ctx(4), &ReadyReq::default(), None).unwrap();
+    assert_eq!(
+        ids(&page),
+        vec![labelled.clone(), typed.clone(), old.clone()]
+    );
+    assert!(!page.directive_partial);
+    assert_eq!(page.directive_typed_age_s, Some(42));
+    // Cleared again, typed is UNKNOWN: label-only and partial.
+    b.set_typed_directive(None);
+    let page = engine::ready(&b, &ctx(4), &ReadyReq::default(), None).unwrap();
+    assert_eq!(ids(&page), vec![labelled, old, typed]);
+    assert!(page.directive_partial);
+    assert_eq!(page.directive_typed_age_s, None);
+}
+
+#[test]
+fn packed_board_rows_decode_exact_items_only() {
+    let mut e = seeds::directive_rank::Evidence::default();
+    e.add_board("l sd-1").unwrap();
+    e.add_board("l a%20b").unwrap();
+    e.add_board("l ").unwrap(); // a target outside the item namespace
+    e.add_board("p sd-1.2 sd-1").unwrap();
+    e.add_board("p  sd-1").unwrap();
+    assert_eq!(
+        e.targets.iter().cloned().collect::<Vec<_>>(),
+        vec!["a b".to_string(), "sd-1".to_string()]
+    );
+    assert_eq!(e.parents.len(), 1);
+    assert!(e.parents["sd-1.2"].contains("sd-1"));
+    for bad in ["", "x sd-1", "l a b", "p a", "p a b c"] {
+        assert!(e.add_board(bad).is_err(), "{bad:?}");
+    }
+    e.add_typed("http://aegis.gastown.local/ontology/aegis-7vw8");
+    e.add_typed("http://example.org/not-an-item");
+    assert!(e.targets.contains("aegis-7vw8"));
+    assert_eq!(e.targets.len(), 3);
+}

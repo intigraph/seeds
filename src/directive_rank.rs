@@ -2,10 +2,15 @@
 use crate::{model::Snapshot, vocab};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// An overflow is UNKNOWN, never a partial rank signal.
-pub const MAX_ROWS: usize = 4096;
-/// Hard response bound for the native advisory read.
+/// An overflow is UNKNOWN, never a partial rank signal. Each of the two
+/// evidence reads has its own row and byte bound.
+pub const MAX_ROWS: usize = 8192;
+/// Hard response bound for each advisory read.
 pub const MAX_BYTES: u64 = 512 * 1024;
+/// Typed targets a client may hand a push reader: about 19 bytes each on the
+/// wire, so the cap stays under half the 64 KiB request bound. A production
+/// board has about 350.
+pub const MAX_TYPED: usize = 1024;
 
 /// Direct directive/label targets and explicit child-to-parent edges.
 #[derive(Default)]
@@ -17,21 +22,13 @@ pub struct Evidence {
     /// The typed operator Directive links could not be read. Label and parent
     /// evidence above is still complete, so ordering uses it and is partial.
     pub typed_unknown: bool,
+    /// Age of typed links that came from a cached side-read, in seconds.
+    pub typed_age_s: Option<u64>,
 }
 
-/// Fixed-size query. It never joins an item to recursive RDF ancestry.
-pub fn query(graph: &str) -> String {
-    query_with(graph, true)
-}
-
-/// The label and parent branches only: every pattern names a board graph, so
-/// a store holding just those graphs answers them completely. Typed Directive
-/// links live outside the board and are omitted, never read as empty.
-pub fn board_query(graph: &str) -> String {
-    query_with(graph, false)
-}
-
-fn query_with(graph: &str, typed: bool) -> String {
+/// Typed operator Directive links. No GRAPH clause: Directive nodes live
+/// outside the board, so only a store holding them can answer this.
+pub fn typed_query() -> String {
     let q = "https://w3id.org/intigraph/quechua/ns#";
     let onto = vocab::AEGIS;
     let mut direct = Vec::new();
@@ -48,11 +45,21 @@ fn query_with(graph: &str, typed: bool) -> String {
             direct.push(format!("{{ ?d a <{class}> ; <{relation}> ?t . }}"));
         }
     }
-    let mut branches = Vec::new();
-    if typed {
-        branches.push(format!("{{ {{ {} }} FILTER(STRSTARTS(STR(?d), \"{onto}stiwi-directive-\") || STRSTARTS(STR(?d), \"{onto}om-\")) BIND(\"signal\" AS ?kind) BIND(STR(?d) AS ?source) }}", direct.join(" UNION ")));
-    }
+    format!(
+        "SELECT DISTINCT (STR(?t) AS ?target) WHERE {{ {{ {} }} FILTER(STRSTARTS(STR(?d), \"{onto}stiwi-directive-\") || STRSTARTS(STR(?d), \"{onto}om-\")) }} LIMIT {}",
+        direct.join(" UNION "),
+        MAX_TYPED + 1
+    )
+}
+
+/// Label and parent evidence. Every pattern names a board graph, so a store
+/// holding just those graphs answers it completely. Each row is one packed
+/// string, `l <item>` or `p <child> <parent>`, of encoded item identifiers:
+/// a third of the bytes of IRI columns.
+pub fn board_query(graph: &str) -> String {
+    let item = format!("{}item/", vocab::SEEDS_BASE);
     let ephemeral = format!("{graph}#seeds-ephemeral");
+    let mut branches = Vec::new();
     for g in [graph.to_string(), ephemeral.clone()] {
         let shadow = if g == graph {
             format!(
@@ -62,12 +69,12 @@ fn query_with(graph: &str, typed: bool) -> String {
         } else {
             String::new()
         };
-        branches.push(format!("{{ GRAPH <{g}> {{ ?t <{}keywords> \"stiwi-directive\" }} {shadow} BIND(\"signal\" AS ?kind) BIND(\"label\" AS ?source) }}", vocab::SCHEMA));
+        branches.push(format!("{{ GRAPH <{g}> {{ ?t <{}keywords> \"stiwi-directive\" }} {shadow} BIND(CONCAT(\"l \", STRAFTER(STR(?t), \"{item}\")) AS ?e) }}", vocab::SCHEMA));
         let shadow = shadow.replace("?t ", "?child ");
-        branches.push(format!("{{ GRAPH <{g}> {{ ?child <{}isPartOf> ?t }} {shadow} BIND(\"parent\" AS ?kind) BIND(STR(?child) AS ?source) }}", vocab::SCHEMA));
+        branches.push(format!("{{ GRAPH <{g}> {{ ?child <{}isPartOf> ?t }} {shadow} BIND(CONCAT(\"p \", STRAFTER(STR(?child), \"{item}\"), \" \", STRAFTER(STR(?t), \"{item}\")) AS ?e) }}", vocab::SCHEMA));
     }
     format!(
-        "SELECT DISTINCT ?kind ?source (STR(?t) AS ?target) WHERE {{ {} }} LIMIT {}",
+        "SELECT DISTINCT ?e WHERE {{ {} }} LIMIT {}",
         branches.join(" UNION "),
         MAX_ROWS + 1
     )
@@ -79,6 +86,38 @@ pub fn item_id(value: &str) -> Option<String> {
 }
 
 impl Evidence {
+    /// One typed row: the target IRI. Unrecognized targets are not items.
+    pub fn add_typed(&mut self, target: &str) {
+        if let Some(id) = item_id(target) {
+            self.targets.insert(id);
+        }
+    }
+
+    /// One packed board row from [`board_query`]. A target outside the item
+    /// namespace packs as empty and carries no signal.
+    pub fn add_board(&mut self, row: &str) -> crate::error::Result<()> {
+        let id = |s: &str| (!s.is_empty() && !s.contains('/')).then(|| vocab::decode(s));
+        let mut parts = row.split(' ');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some("l"), Some(target), None, None) => {
+                if let Some(target) = id(target) {
+                    self.targets.insert(target);
+                }
+            }
+            (Some("p"), Some(child), Some(parent), None) => {
+                if let (Some(child), Some(parent)) = (id(child), id(parent)) {
+                    self.parents.entry(child).or_default().insert(parent);
+                }
+            }
+            _ => {
+                return Err(crate::error::SdError::failed(
+                    "directive rank malformed row",
+                ))
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve a candidate from flat evidence and the already-loaded snapshot.
     /// Bounded/cycle-safe; a bound exhaustion yields no signal.
     pub fn linked(&self, id: &str, snapshot: &Snapshot) -> bool {

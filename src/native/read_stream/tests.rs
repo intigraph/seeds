@@ -2173,6 +2173,64 @@ fn a_failed_offline_write_publishes_nothing_and_removes_only_its_temp() {
 }
 
 #[test]
+fn a_failed_temp_cleanup_is_reported_with_the_published_state() {
+    let fx = Fixture::new();
+    let dir = staging(&fx);
+    let staged = dir.join("replica.snapshot");
+    let injected = || std::io::Error::other("injected unlink failure");
+    // After publication: the image stays published and verified, and the
+    // leftover temporary file is named, never silently ignored.
+    let written = fx
+        .config
+        .write_offline_snapshot_using(
+            &staged,
+            |board, file| io(board.snapshot(|image| file.write_all(image))?),
+            |_| Err(injected()),
+        )
+        .unwrap();
+    let (temp, error) = written.temp_left.clone().expect("cleanup failure reported");
+    assert!(error.contains("injected"), "{error}");
+    assert!(temp.exists() && temp.parent() == staged.parent());
+    assert_eq!(written.bytes, fs::metadata(&staged).unwrap().len());
+    assert_eq!(
+        fx.config.verify_image(&staged, written.source_tx).unwrap(),
+        written.source_tx
+    );
+    let out = offline_outcome(&written);
+    assert_eq!(out.code, 1, "an unattended run must see the leftover");
+    let data: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(data["published"], json!(true));
+    assert_eq!(data["temp_left"]["path"], json!(temp));
+    assert!(out.stderr.contains("not removed"), "{}", out.stderr);
+    fs::remove_file(&temp).unwrap();
+    // A clean run reports exit 0 and no leftover.
+    let clean = dir.join("clean.snapshot");
+    let written = fx.config.write_offline_snapshot(&clean).unwrap();
+    assert!(written.temp_left.is_none());
+    let out = offline_outcome(&written);
+    assert_eq!(out.code, 0);
+    assert!(serde_json::from_str::<Value>(&out.stdout)
+        .unwrap()
+        .get("temp_left")
+        .is_none());
+    no_temps(&dir, "clean");
+    // Before publication: the run fails, nothing is published, and the
+    // error names the temporary file that was not removed.
+    let failed = dir.join("failed.snapshot");
+    let e = fx
+        .config
+        .write_offline_snapshot_using(&failed, not_a_store, |_| Err(injected()))
+        .unwrap_err();
+    assert!(e.message.contains("not a store image"), "{}", e.message);
+    assert!(
+        e.message.contains("was not removed: injected"),
+        "{}",
+        e.message
+    );
+    assert!(!failed.exists());
+}
+
+#[test]
 fn write_snapshot_excludes_check_and_needs_a_staged_path() {
     let base = ["sd", "read-stream", "--config", "/p/reader.json"];
     assert!(

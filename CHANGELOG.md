@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-12
+
+### Added
+
+- *(read-stream)* Stage a restart image offline with --write-snapshot (#473) ([37a0fc3](https://github.com/scbrown/seeds/commit/37a0fc3c6c97fe615812c30dab478692a9c218b2))
+
+### Documentation
+
+- *(troubleshooting)* Point slow push reads at the phase timer (#474) ([c35e3f1](https://github.com/scbrown/seeds/commit/c35e3f105dfcf5f7a39f764a9cdb023a0ee1c7e2))
+
+### Perf
+
+- *(read-stream)* Resume a restarted reader from its replica snapshot (#470) ([024198a](https://github.com/scbrown/seeds/commit/024198a555da68a6dd447892f47f2b959d1dfcb8))
+- *(remote)* Read certified project summaries for info and stats (#472) ([4ba5e87](https://github.com/scbrown/seeds/commit/4ba5e87fb603e100c850dcf93128d716ac566ba8))
+
 ## [0.40.1] - 2026-12-12
 
 ### Perf

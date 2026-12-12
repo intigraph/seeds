@@ -2021,7 +2021,7 @@ fn a_failed_offline_write_is_an_error_and_leaves_no_image() {
     let partials: Vec<_> = fs::read_dir(fx._dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().contains("staged.snapshot."))
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
         .collect();
     assert!(partials.is_empty(), "no partial left: {partials:?}");
     // A staged path outside a private directory is refused before any replay.
@@ -2055,6 +2055,107 @@ fn an_offline_write_refuses_the_active_image_path() {
     fs::hard_link(&active, &link).unwrap();
     assert!(live.write_offline_snapshot(&link).is_err());
     assert_eq!(fs::read(&active).unwrap(), b"live image");
+}
+
+/// Private sentinel files at `paths`; `check` asserts every one is intact and
+/// that no temporary file was left in the directory.
+fn sentinels(dir: &Path, paths: &[PathBuf]) -> impl Fn(&str) {
+    for p in paths {
+        fs::write(p, format!("sentinel {}", p.display())).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let (dir, paths) = (dir.to_path_buf(), paths.to_vec());
+    move |case: &str| {
+        for p in &paths {
+            assert_eq!(
+                fs::read_to_string(p).unwrap_or_default(),
+                format!("sentinel {}", p.display()),
+                "{case}: {} was touched",
+                p.display()
+            );
+        }
+        let temps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(temps.is_empty(), "{case}: temporary left: {temps:?}");
+    }
+}
+
+#[test]
+fn the_active_image_and_a_preexisting_partial_survive_every_offline_path() {
+    let fx = Fixture::new();
+    let dir = fx._dir.path();
+    // The active image is named exactly what the old writer derived as the
+    // staged path's partial ("<staged>.partial"), and a foreign partial sits
+    // beside it: neither may be removed or replaced on any path.
+    let staged = dir.join("replica.snapshot");
+    let active = dir.join("replica.snapshot.partial");
+    let foreign = dir.join("other.snapshot.partial");
+    let live = packet_with(&fx, "live.json", |p| p["snapshot"] = json!(active));
+    let intact = sentinels(dir, &[active.clone(), foreign.clone()]);
+
+    let tx = live.write_offline_snapshot(&staged).unwrap().source_tx;
+    intact("success");
+    assert!(live.resume(&staged).is_ok());
+
+    // A second success over an existing staged image.
+    live.write_offline_snapshot(&staged).unwrap();
+    intact("overwrite");
+
+    // A written image that does not resume.
+    fs::remove_file(&staged).unwrap();
+    let e = live
+        .write_offline_snapshot_with(&staged, |_, path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .and_then(|mut f| f.write_all(b"not a store"))
+                .map_err(|e| SdError::refused(e.to_string()))
+        })
+        .unwrap_err();
+    assert!(e.message.contains("not a store image"), "{}", e.message);
+    intact("verify failure");
+    assert!(!staged.exists());
+
+    // A write error: the staged path is a directory.
+    fs::create_dir(&staged).unwrap();
+    assert!(live.write_offline_snapshot(&staged).is_err());
+    intact("write error");
+    fs::remove_dir(&staged).unwrap();
+
+    // The active path itself, a symlink to it, and a bootstrap failure.
+    assert!(live.write_offline_snapshot(&active).is_err());
+    intact("active path");
+    let link = dir.join("link.snapshot");
+    std::os::unix::fs::symlink(&active, &link).unwrap();
+    let e = live.write_offline_snapshot(&link).unwrap_err();
+    assert!(e.message.contains("symlinked staged path"), "{}", e.message);
+    intact("symlink to active");
+    fs::remove_file(&link).unwrap();
+    // Dangling: it names an active path that does not exist yet.
+    let unborn = dir.join("unborn.snapshot");
+    let ahead = packet_with(&fx, "ahead.json", |p| p["snapshot"] = json!(unborn));
+    std::os::unix::fs::symlink(&unborn, &link).unwrap();
+    let e = ahead.write_offline_snapshot(&link).unwrap_err();
+    assert!(e.message.contains("symlinked staged path"), "{}", e.message);
+    assert!(!unborn.exists());
+    fs::remove_file(&link).unwrap();
+    let broken = packet_with(&fx, "broken.json", |p| {
+        p["snapshot"] = json!(active);
+        p["manifest_sha256"] = json!("00".repeat(32));
+    });
+    assert!(broken.write_offline_snapshot(&staged).is_err());
+    intact("bootstrap failure");
+
+    // The serving writer (startup and periodic refresh) keeps the same rule.
+    let board = live.bootstrap().unwrap();
+    snapshot::write(&board, &dir.join("other.snapshot")).unwrap();
+    intact("serving write");
+    assert_eq!(board.applied_source_tx(), Some(tx));
 }
 
 #[test]

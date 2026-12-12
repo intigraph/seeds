@@ -67,7 +67,9 @@ length. Measured on a synthetic cut of real seed facts:
 With `snapshot` set, the reader writes its committed replica to that file once
 the bootstrap completes. While it runs, it rewrites the file at most every 15
 minutes, and only after it has applied frames. Each write goes to a new private
-file that is synced and then renamed over the old one. A restart opens that
+file with a unique temporary name, created exclusively, synced and then renamed
+over the old one. A failed write removes only that temporary file; no other
+file next to the image is ever removed. A restart opens that
 image and resumes the signed stream from the image's own cursor. It replays the
 cut only when there is no usable image. Reads stay refused until a fresh signed
 proof arrives, just as after a bootstrap. The startup log line
@@ -109,8 +111,10 @@ checks that its cursor equals the bootstrap's. An image that fails that check
 is removed, and the command exits non-zero, as it does for any write error.
 The output reports `replay_ms`, `write_ms`, `bytes` and `source_tx`.
 
-The staged path must be absolute, in a directory private to this UID, and must
-not be the packet's active `snapshot` path, however it is spelled. It cannot
+The staged path must be absolute, in a directory private to this UID, must not
+be a symlink, and must not be the packet's active `snapshot` path however it is
+spelled (the same resolved directory and name, or the same file through a hard
+link). The active image is never written, replaced or removed. It cannot
 be combined with `--check`. To use the image, install it at the packet's
 `snapshot` path (a private 0600 file owned by the reader's UID) before the
 reader starts. That start logs `replay_load source=snapshot`.

@@ -71,7 +71,10 @@ impl Config {
     /// strictly under this pin; the cursor must equal the bootstrap's. A staged
     /// image that fails that check is removed, so it can never be installed.
     pub(super) fn write_offline_snapshot(&self, staged: &Path) -> Result<Offline> {
-        self.write_offline_snapshot_with(staged, write)
+        let active = self.snapshot.clone();
+        self.write_offline_snapshot_with(staged, move |board, path| {
+            write_guarded(board, path, active.as_deref())
+        })
     }
 
     pub(super) fn write_offline_snapshot_with(
@@ -80,6 +83,13 @@ impl Config {
         write: impl FnOnce(&StreamBoard, &Path) -> Result<()>,
     ) -> Result<Offline> {
         private_parent(staged, "staged snapshot")?;
+        // A symlink is refused even when it dangles: it could name the active
+        // image before that image exists.
+        if fs::symlink_metadata(staged).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(SdError::refused(
+                "--write-snapshot refuses a symlinked staged path",
+            ));
+        }
         if let Some(active) = &self.snapshot {
             if same_image_path(active, staged) {
                 return Err(SdError::refused(
@@ -147,8 +157,8 @@ impl Config {
     }
 }
 
-/// One image path, however spelled: same name in the same directory, or the
-/// same file (a hard link).
+/// One image path, however spelled: same name in the same resolved directory,
+/// or the same file after symlinks (a symlink or hard link to it).
 fn same_image_path(active: &Path, staged: &Path) -> bool {
     let dir = |p: &Path| p.parent().and_then(|d| fs::canonicalize(d).ok());
     if active == staged
@@ -158,7 +168,7 @@ fn same_image_path(active: &Path, staged: &Path) -> bool {
     {
         return true;
     }
-    match (fs::symlink_metadata(active), fs::symlink_metadata(staged)) {
+    match (fs::metadata(active), fs::metadata(staged)) {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
         _ => false,
     }
@@ -171,23 +181,58 @@ fn path_exists(path: &Path) -> bool {
 /// Write the committed replica to `path` atomically: a new private file next
 /// to it, synced, then renamed over the old image.
 pub(super) fn write(board: &StreamBoard, path: &Path) -> Result<()> {
-    let partial = partial_path(path)?;
-    // A partial left by a crash is ours; never follow or adopt it.
-    let _ = fs::remove_file(&partial);
-    let mut file = io(OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&partial))?;
+    write_guarded(board, path, None)
+}
+
+/// [`write`], refusing a temporary file that is (after symlinks) `active`.
+///
+/// The temporary name is unique to this process and call, never derived from a
+/// caller-chosen name alone, and it is created exclusively (`O_EXCL`, no
+/// symlink follow). Only the file this call created is ever removed: a
+/// pre-existing file next to the image, whatever its name, is never touched.
+pub(super) fn write_guarded(board: &StreamBoard, path: &Path, active: Option<&Path>) -> Result<()> {
+    let (temp, mut file) = create_temp(path, active)?;
     let written = board.snapshot(|image| file.write_all(image).and_then(|()| file.sync_all()));
+    drop(file);
     let result = written
         .and_then(io)
-        .and_then(|()| io(fs::rename(&partial, path)));
+        .and_then(|()| io(fs::rename(&temp, path)));
     if result.is_err() {
-        let _ = fs::remove_file(&partial);
+        let _ = fs::remove_file(&temp);
     }
     result
+}
+
+fn create_temp(path: &Path, active: Option<&Path>) -> Result<(PathBuf, fs::File)> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .ok_or_else(|| unknown("snapshot path has no file name"))?;
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for _ in 0..8 {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut temp = std::ffi::OsString::from(".");
+        temp.push(name);
+        temp.push(format!(".{}.{nanos}.{n}.tmp", std::process::id()));
+        let temp = path.with_file_name(temp);
+        if active.is_some_and(|a| same_image_path(a, &temp)) {
+            continue;
+        }
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temp)
+        {
+            Ok(file) => return Ok((temp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return io(Err(e)),
+        }
+    }
+    Err(unknown("no unique snapshot temporary name"))
 }
 
 /// Delete the image: the stream ended the lineage it was written under.
@@ -195,15 +240,6 @@ pub(super) fn discard(path: &Path) {
     if fs::remove_file(path).is_ok() {
         eprintln!("sd read-stream: snapshot discarded: the stream ended its lineage");
     }
-}
-
-fn partial_path(path: &Path) -> Result<PathBuf> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| unknown("snapshot path has no file name"))?;
-    let mut partial = name.to_os_string();
-    partial.push(".partial");
-    Ok(path.with_file_name(partial))
 }
 
 /// Whether an applied frame's outcome ends the lineage a snapshot holds.

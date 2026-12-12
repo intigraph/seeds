@@ -1000,6 +1000,40 @@ fn open_stream(
     Ok(incoming)
 }
 
+/// `--write-snapshot STAGED`: replay the pinned cut once and write its restart
+/// image to a staged path, then resume that image under the same pin and check
+/// its cursor before exiting 0. No transport, socket, stream or credential
+/// read, so it can run beside a serving reader on a copy of the pinned cut;
+/// the operator then installs the image at the packet's `snapshot` path and
+/// the next start resumes in seconds instead of replaying.
+pub fn write_snapshot(cfg: &Resolved, path: &Path, staged: &Path) -> Result<Outcome> {
+    let c = Config::load(path, cfg)?;
+    if snapshot::same_image_path(path, staged) {
+        return Err(SdError::refused(
+            "--write-snapshot refuses a staged path that names the packet",
+        ));
+    }
+    let written = c.write_offline_snapshot(staged)?;
+    Ok(super::ok(
+        true,
+        json!({
+            "snapshot": written.path,
+            "replay_ms": written.replay_ms,
+            "write_ms": written.write_ms,
+            "bytes": written.bytes,
+            "source_tx": written.source_tx,
+            "verified": "resumed",
+            "network": false,
+            "socket": false,
+        }),
+        format!(
+            "snapshot written and resumed: {} bytes at source_tx {} (replay {} ms, write {} ms)",
+            written.bytes, written.source_tx, written.replay_ms, written.write_ms
+        ),
+        vec![],
+    ))
+}
+
 pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
     let c = Config::load(path, cfg)?;
     if check {

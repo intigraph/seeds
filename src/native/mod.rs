@@ -1377,7 +1377,15 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
         ..cfg.clone()
     };
     #[cfg(unix)]
-    if let Command::ReadStream { config, check } = &cli.command {
+    if let Command::ReadStream {
+        config,
+        check,
+        write_snapshot,
+    } = &cli.command
+    {
+        if let Some(staged) = write_snapshot {
+            return read_stream::write_snapshot(cfg, config, staged);
+        }
         return read_stream::run(cfg, config, *check);
     }
     #[cfg(unix)]

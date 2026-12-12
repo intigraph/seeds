@@ -112,6 +112,11 @@ pub enum Command {
         /// Validate the pinned input packet without network or socket activity
         #[arg(long)]
         check: bool,
+        /// Replay the pinned cut once, write its restart image to this staged
+        /// path (never the packet's active `snapshot`), verify it resumes, then
+        /// exit: no network, socket, stream or credential read
+        #[arg(long, value_name = "STAGED_IMAGE", conflicts_with = "check")]
+        write_snapshot: Option<std::path::PathBuf>,
     },
     /// Execute a bounded SELECT/ASK from JSON stdin on the admitted push projection
     #[cfg(unix)]

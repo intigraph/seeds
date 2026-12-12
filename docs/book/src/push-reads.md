@@ -67,7 +67,9 @@ length. Measured on a synthetic cut of real seed facts:
 With `snapshot` set, the reader writes its committed replica to that file once
 the bootstrap completes. While it runs, it rewrites the file at most every 15
 minutes, and only after it has applied frames. Each write goes to a new private
-file that is synced and then renamed over the old one. A restart opens that
+file with a unique temporary name, created exclusively, synced and then renamed
+over the old one. A failed write removes only that temporary file; no other
+file next to the image is ever removed. A restart opens that
 image and resumes the signed stream from the image's own cursor. It replays the
 cut only when there is no usable image. Reads stay refused until a fresh signed
 proof arrives, just as after a bootstrap. The startup log line
@@ -89,6 +91,37 @@ image's cursor. Loading an image briefly holds it twice in memory, once as file
 bytes and once as the store.
 
 `--check` always validates the pinned bootstrap and ignores the snapshot.
+
+### Stage the image offline
+
+The first start with `snapshot` set still replays the whole cut, and a cut that
+replays close to the readiness ceiling can fail that start. To avoid that,
+build the image beside the serving reader instead:
+
+```text
+sd read-stream --config /absolute/private/reader.json --write-snapshot /absolute/private/staging/replica.snapshot
+```
+
+`--write-snapshot` loads the packet, replays the pinned cut in full (it never
+reads an existing image) and writes the image to a temporary file it creates
+exclusively in the staged directory. It drops the replica, resumes that image
+under the same pin and checks that its cursor equals the bootstrap's. Only then
+does it publish the image to the staged path with `link()`, which never
+replaces an existing file. It opens no stream, socket or network connection and
+reads no credential, so it can run on a copy of the same pinned cut while the
+reader serves. On any error (a write error, an image that does not resume, or a
+file that appeared at the staged path meanwhile) it exits non-zero and nothing
+is published; only its own temporary file is removed. The output reports
+`replay_ms`, `write_ms`, `bytes` and `source_tx`.
+
+The staged path must be absolute, in a directory private to this UID, and must
+not exist yet (no file, directory or symlink, even dangling). It must not name
+any input the command reads or the reader serves from: the packet, manifest,
+bootstrap, credential file, socket or the active `snapshot` image, however the
+path is spelled. It cannot be combined with `--check`.
+
+To use the image, install it at the packet's `snapshot` path (a private 0600
+file owned by the reader's UID) before the reader starts. That start logs `replay_load source=snapshot`.
 
 ## Read-only projection queries
 

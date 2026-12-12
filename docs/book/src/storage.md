@@ -362,6 +362,19 @@ optimization. Missing certificates and incompatible data retain the normalized
 read paths. Stats goes directly to its existing status aggregate when it cannot
 use the certificate, without adding a board-sized compatibility discovery.
 
-This does not precompute every stats field or exact comment count. Ready work,
-lead time, breakdowns and activity keep their existing definitions and reads.
+When the server advertises the `summary` action on `/projections`, Seeds can
+read `board_items` alone. Its key must be the status predicate and its
+`identifier` column must contain the actual identifier. Optional scalar columns
+`type`, `priority` and `assignee` map to the issue type, priority and agent
+predicates. Requested breakdowns share the status snapshot when the columns
+match and the graph has no tombstones. If `board` carries more requested
+columns, Seeds reads its summary and validates the identifier certificate
+on `board_items` at the same transaction and row count. A truncated or inconsistent answer
+cannot supply partial counts.
+
+The open count gives the ready count only in the absence of dependency and
+deferral facts. Otherwise Seeds still checks blocker status and time. Labels,
+lead time and activity retain their own queries. The snapshot guarantee covers
+the projected counts, not every field of the command. The server reads the
+selected graph's projection rows and the response size depends on group count.
 Certificates are checked per call; Seeds maintains no client-side summary cache.

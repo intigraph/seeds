@@ -301,7 +301,12 @@ fn healthy_remote_summary_uses_only_read_endpoints_and_the_configured_graph() {
                         assert!(request.starts_with("POST /query "), "{request}");
                         let body: Value = serde_json::from_slice(&body).unwrap();
                         let query = body["query"].as_str().unwrap();
-                        assert!(query.contains(GRAPH), "{query}");
+                        // The one read outside the board graph is the
+                        // advisory typed-Directive read, exactly that query.
+                        assert!(
+                            query.contains(GRAPH) || query == seeds::directive_rank::typed_query(),
+                            "{query}"
+                        );
                         let bindings = if query.starts_with("SELECT ?probe") {
                             serde_json::json!([{"probe":{"type":"literal","value":"complete"}}])
                         } else if query.contains("COUNT(") {

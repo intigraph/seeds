@@ -1,5 +1,6 @@
 //! The push reader's read memo never serves an answer older than the store.
-#![allow(clippy::unwrap_used)]
+// Two handles on one store file stand in for the reader and a writer.
+#![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use quipu::store::Store;
 use seeds::backend::Ctx;

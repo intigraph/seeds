@@ -183,28 +183,38 @@ pub fn target(name: &str) -> Option<Json> {
             ("dependency_count", kind(Kind::OptInt)),
             ("dependent_count", kind(Kind::OptInt)),
         ]),
-        "issue-details" => seed_with(&[
-            (
-                "gates",
-                json!({"type":"object","required":["status","gates"],"properties":{"status":{"type":"string"},"gates":{"type":"array"}}}),
-            ),
-            (
-                "external_blockers",
-                json!({"type":"object","required":["status","blockers"],"properties":{"status":{"type":"string"},"blockers":{"type":"array"}}}),
-            ),
-            (
-                "dependencies",
-                json!({"type": "array", "items": edge.clone()}),
-            ),
-            ("dependents", json!({"type": "array", "items": edge})),
-            ("comments", json!({"type": "array", "items": comment})),
-            ("comments_total", kind(Kind::Int)),
-            ("comments_folded", kind(Kind::Int)),
-            (
-                "archived",
-                json!({"type": "array", "items": {"type": "string"}}),
-            ),
-        ]),
+        "issue-details" => {
+            let mut details = seed_with(&[
+                (
+                    "gates",
+                    json!({"type":"object","required":["status","gates"],"properties":{"status":{"type":"string"},"gates":{"type":"array"}}}),
+                ),
+                (
+                    "external_blockers",
+                    json!({"type":"object","required":["status","blockers"],"properties":{"status":{"type":"string"},"blockers":{"type":"array"}}}),
+                ),
+                (
+                    "dependencies",
+                    json!({"type": "array", "items": edge.clone()}),
+                ),
+                ("dependents", json!({"type": "array", "items": edge})),
+                ("comments", json!({"type": "array", "items": comment})),
+                ("comments_total", kind(Kind::Int)),
+                ("comments_folded", kind(Kind::Int)),
+                (
+                    "archived",
+                    json!({"type": "array", "items": {"type": "string"}}),
+                ),
+            ]);
+            // Absent only in legacy --all-comments output.
+            details["properties"]["comments_omitted"] = json!({
+                "type": "object", "required": ["count", "chars"],
+                "additionalProperties": false,
+                "properties": {"count": {"type": "integer", "minimum": 0},
+                               "chars": {"type": "integer", "minimum": 0}}
+            });
+            details
+        }
         "blocked-issue" => seed_with(&[
             dependent_count,
             ("blocked_by", kind(Kind::Strs)),

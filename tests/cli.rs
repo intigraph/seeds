@@ -4018,18 +4018,21 @@ fn show_folds_old_comments_but_explicit_history_and_snapshot_remain_complete() {
     }
     let recent = s.json(&["show", id]);
     assert_eq!(recent[0]["comments_total"], 7);
-    assert_eq!(recent[0]["comments_folded"], 0);
-    assert_eq!(recent[0]["comments"].as_array().unwrap().len(), 7);
-    assert_eq!(recent[0]["comments"][0]["id"], 1);
-    assert_eq!(recent[0]["comments"][6]["text"], "evidence-7");
-    // Existing dedup/disposition readers must still see the oldest evidence.
-    assert_eq!(recent[0]["comments"], s.json(&["comments", "list", id]));
+    assert_eq!(recent[0]["comments_folded"], 2);
+    assert_eq!(
+        recent[0]["comments_omitted"],
+        serde_json::json!({"count": 2, "chars": 20})
+    );
+    assert_eq!(recent[0]["comments"].as_array().unwrap().len(), 5);
+    assert_eq!(recent[0]["comments"][0]["id"], 3);
+    assert_eq!(recent[0]["comments"][4]["text"], "evidence-7");
     let text = s.ok(&["show", id]);
     assert!(text.contains("CURRENT STATE:"));
     assert!(!text.contains("evidence-1"));
-    assert!(text.contains("2 older comments folded"));
+    assert!(text.contains("2 earlier comments (20 chars) omitted; use --all-comments"));
     let all = s.json(&["show", id, "--all-comments"]);
     assert_eq!(all[0]["comments_folded"], 0);
+    assert!(all[0].get("comments_omitted").is_none());
     assert_eq!(all[0]["comments"].as_array().unwrap().len(), 7);
     assert_eq!(s.json(&["comments", "list", id]), all[0]["comments"]);
     let two = s.json(&["show", id, "--comments-limit", "2"]);
@@ -4441,6 +4444,70 @@ fn hidden_kind_footer_matches_other_filters_and_stays_out_of_machine_output() {
     assert!(sb
         .ok(&["list", "--limit", "1"])
         .contains("3 asks/ops hidden"));
+}
+
+#[test]
+fn comment_fence_warns_at_existing_count_and_can_be_silenced() {
+    let s = Sandbox::new("comment-fence-count");
+    s.ok(&["init"]);
+    let created = s.json(&["create", "Small seed"]);
+    let id = created["id"].as_str().unwrap();
+    for _ in 0..19 {
+        s.ok(&["comments", "add", id, "a"]);
+    }
+    let at_19 = s.run(&["comments", "add", id, "twentieth", "--json"]);
+    assert!(at_19.status.success());
+    assert!(at_19.stderr.is_empty());
+    let at_20 = s.run(&["comments", "add", id, "twenty-first", "--json"]);
+    assert!(at_20.status.success());
+    let warning = String::from_utf8(at_20.stderr).unwrap();
+    assert!(warning.contains("20 comments (28 chars)"), "{warning}");
+    assert!(
+        warning.contains(&format!("sd create --parent {id}")),
+        "{warning}"
+    );
+    assert!(warning.contains("sd dep add"));
+    let added: Value = serde_json::from_slice(&at_20.stdout).unwrap();
+    assert_eq!(added["text"], "twenty-first");
+    let quiet = s.run(&["comments", "add", id, "after split", "--quiet-fence"]);
+    assert!(quiet.status.success());
+    assert!(quiet.stderr.is_empty());
+    assert_eq!(
+        s.json(&["comments", "list", id]).as_array().unwrap().len(),
+        22
+    );
+}
+
+#[test]
+fn comment_fence_counts_unicode_characters_and_honors_config() {
+    let s = Sandbox::new("comment-fence-chars");
+    s.ok(&["init"]);
+    let created = s.json(&["create", "Character threshold"]);
+    let id = created["id"].as_str().unwrap();
+    // 39,998 UTF-8 bytes, but just under the 20,000-character default.
+    s.ok(&["comments", "add", id, &"é".repeat(19_999)]);
+    let under = s.run(&["comments", "add", id, "x"]);
+    assert!(under.status.success());
+    assert!(under.stderr.is_empty());
+    let at = s.run(&["comments", "add", id, "y"]);
+    assert!(at.status.success());
+    assert!(String::from_utf8_lossy(&at.stderr).contains("2 comments (20000 chars)"));
+    std::fs::write(
+        s.work().join(".seeds/config.toml"),
+        "[comments]\nwarn_count = 50\nwarn_chars = 30000\n",
+    )
+    .unwrap();
+    let raised = s.run(&["comments", "add", id, "z"]);
+    assert!(raised.status.success());
+    assert!(raised.stderr.is_empty());
+    std::fs::write(
+        s.work().join(".seeds/config.toml"),
+        "[comments]\nwarn_count = 4\nwarn_chars = 30000\n",
+    )
+    .unwrap();
+    let lowered = s.run(&["comments", "add", id, "again"]);
+    assert!(lowered.status.success());
+    assert!(String::from_utf8_lossy(&lowered.stderr).contains("4 comments (20002 chars)"));
 }
 
 #[test]

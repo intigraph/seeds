@@ -24,7 +24,7 @@
       "source": "src/native/cli.rs",
       "subject": "http://aegis.gastown.local/ontology/code/seeds/src%2Fnative%2Fcli.rs",
       "summary": "The sd CLI provides beads-compatible work-item verbs and JSON contracts, including overseer Asks with linked work, declared fallback and expiry. Native argument parsing selects storage without changing the wasm-clean core.",
-      "source_sha256": "56203bab631bb770bbd68e52bea2f109a225bfa12e6159e0a40f53b2b24715d4",
+      "source_sha256": "9c4489752cb5d06e731b59dea5d8a4286e6bebd6d8a207f475e22b742f5b8ded",
       "properties": {
         "interfaceKind": "CLI",
         "publicName": "sd"
@@ -38,7 +38,7 @@
       "source": "src/native/config.rs",
       "subject": "http://aegis.gastown.local/ontology/code/seeds/src%2Fnative%2Fconfig.rs",
       "summary": "Storage configuration resolves explicit flags before environment, project configuration and user configuration. Conflicting or unreadable routing refuses rather than choosing a different store.",
-      "source_sha256": "8212d5bb5aeaac845c7a1d23e3931f75740d980649a744b4136d100e53b7a532",
+      "source_sha256": "667237c814e1839a39e39cd18bc67ecbfe542a55feb8020a6d0816a50082bdd7",
       "properties": {
         "interfaceKind": "config",
         "publicName": "--store, --quipu, --graph; SEEDS_QUIPU_STORE, SEEDS_QUIPU_URL, SEEDS_GRAPH; .seeds/config.toml"
@@ -101,7 +101,7 @@
       "source": "docs/book/src/reference.md",
       "subject": "http://aegis.gastown.local/ontology/doc/seeds/docs%2Fbook%2Fsrc%2Freference.md",
       "summary": "Read the sd global options, verbs, JSON and exit-code contracts before changing a caller-facing behavior.",
-      "source_sha256": "232ef1eb20f32d5d16631359cac1fa601d2a03f98d829e888e439c51ae8f56fe",
+      "source_sha256": "5d156c9f0ffbf5a241baab6fd415fcd22ef5bc0934594304168c1efd24d8a3d3",
       "properties": {
         "startHereOrder": 2
       }

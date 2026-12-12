@@ -90,6 +90,31 @@ bytes and once as the store.
 
 `--check` always validates the pinned bootstrap and ignores the snapshot.
 
+### Stage the image offline
+
+The first start with `snapshot` set still replays the whole cut, and a cut that
+replays close to the readiness ceiling can fail that start. To avoid that,
+build the image beside the serving reader instead:
+
+```text
+sd read-stream --config /absolute/private/reader.json --write-snapshot /absolute/private/staging/replica.snapshot
+```
+
+`--write-snapshot` loads the packet, replays the pinned cut in full (it never
+reads an existing image), writes the image to the staged path and exits. It
+opens no stream, socket or network connection and reads no credential, so it
+can run on a copy of the same pinned cut while the reader serves. Before it
+exits 0, it drops the replica, resumes the written image under the same pin and
+checks that its cursor equals the bootstrap's. An image that fails that check
+is removed, and the command exits non-zero, as it does for any write error.
+The output reports `replay_ms`, `write_ms`, `bytes` and `source_tx`.
+
+The staged path must be absolute, in a directory private to this UID, and must
+not be the packet's active `snapshot` path, however it is spelled. It cannot
+be combined with `--check`. To use the image, install it at the packet's
+`snapshot` path (a private 0600 file owned by the reader's UID) before the
+reader starts. That start logs `replay_load source=snapshot`.
+
 ## Read-only projection queries
 
 `sd read-stream-query` accepts a JSON object with one `query` string on stdin

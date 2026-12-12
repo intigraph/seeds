@@ -1909,6 +1909,166 @@ fn a_restart_resumes_the_snapshot_and_falls_back_to_the_pinned_bootstrap() {
     ));
 }
 
+/// A packet copy with one field changed, loaded through the normal path.
+fn packet_with(fx: &Fixture, name: &str, change: impl FnOnce(&mut Value)) -> Config {
+    let mut packet: Value = serde_json::from_slice(&fs::read(&fx.config_path).unwrap()).unwrap();
+    change(&mut packet);
+    let path = fx._dir.path().join(name);
+    fs::write(&path, encode(&packet).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    Config::load(&path, &fx.cfg).unwrap()
+}
+
+#[test]
+fn an_offline_image_resumes_at_the_bootstrap_cursor_without_network_or_socket() {
+    let fx = Fixture::new();
+    let staged_dir = fx._dir.path().join("staged");
+    fs::create_dir(&staged_dir).unwrap();
+    fs::set_permissions(&staged_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let staged = staged_dir.join("replica.snapshot");
+    // A stale file at the staged path is replaced, never resumed.
+    fs::write(&staged, b"stale").unwrap();
+    let active = fx._dir.path().join("replica.snapshot");
+    let live = packet_with(&fx, "live.json", |p| p["snapshot"] = json!(active));
+    // The fixture's credential file does not exist and its URL is closed: any
+    // credential read or network call would fail this.
+    let out = write_snapshot(&fx.cfg, &fx._dir.path().join("live.json"), &staged).unwrap();
+    let pinned = fx.config.bootstrap().unwrap().applied_source_tx().unwrap();
+    assert_eq!(out.code, 0);
+    let data: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(data["source_tx"], json!(pinned));
+    assert_eq!(data["verified"], json!("resumed"));
+    assert_eq!(
+        (&data["network"], &data["socket"]),
+        (&json!(false), &json!(false))
+    );
+    assert!(!fx.config.socket.exists(), "no socket is bound");
+    assert!(!fx.config.replication_credential_file.exists());
+    let meta = fs::symlink_metadata(&staged).unwrap();
+    assert!(meta.is_file() && meta.mode() & 0o777 == 0o600);
+    assert_eq!(data["bytes"], json!(meta.len()));
+    assert!(!active.exists(), "the active image path is not touched");
+    // Installed at the active path, the serving start resumes it.
+    fs::rename(&staged, &active).unwrap();
+    let (board, origin) = live.startup_board().unwrap();
+    assert!(matches!(origin, snapshot::Origin::Snapshot));
+    assert_eq!(board.applied_source_tx(), Some(pinned));
+}
+
+#[test]
+fn an_offline_image_does_not_resume_under_another_pin_or_when_damaged() {
+    let fx = Fixture::new();
+    let staged = fx._dir.path().join("staged.snapshot");
+    fx.config.write_offline_snapshot(&staged).unwrap();
+    assert!(fx.config.resume(&staged).is_ok());
+    // Another stream key is another pin.
+    let other = packet_with(&fx, "other-key.json", |p| {
+        p["stream_key"] = json!("ab".repeat(32))
+    });
+    assert!(other.resume(&staged).is_err());
+    // A manifest that no longer matches its operator pin.
+    let repinned = packet_with(&fx, "other-pin.json", |p| {
+        p["manifest_sha256"] = json!("00".repeat(32))
+    });
+    assert!(repinned.resume(&staged).is_err());
+    // Truncated, then corrupted.
+    let image = fs::read(&staged).unwrap();
+    fs::write(&staged, &image[..image.len() / 2]).unwrap();
+    assert!(fx.config.resume(&staged).is_err());
+    let mut bad = image.clone();
+    for b in bad.iter_mut().skip(100).step_by(97) {
+        *b ^= 0xff;
+    }
+    fs::write(&staged, &bad).unwrap();
+    assert!(fx.config.resume(&staged).is_err());
+    // The post-write check removes an image that does not resume, or that
+    // resumes at another cursor, so neither can be staged for install.
+    assert!(fx.config.verify_staged(&staged, 0).is_err());
+    assert!(!staged.exists());
+    let tx = fx.config.write_offline_snapshot(&staged).unwrap().source_tx;
+    assert!(fx.config.verify_staged(&staged, tx + 1).is_err());
+    assert!(!staged.exists());
+    fx.config.write_offline_snapshot(&staged).unwrap();
+    assert_eq!(fx.config.verify_staged(&staged, tx).unwrap(), tx);
+    assert!(staged.exists());
+    // An image that writes cleanly but does not resume fails the command and
+    // is removed: the post-write resume, not the write, is the acceptance.
+    fs::remove_file(&staged).unwrap();
+    let e = fx
+        .config
+        .write_offline_snapshot_with(&staged, |_, path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .and_then(|mut f| f.write_all(b"written, not a store"))
+                .map_err(|e| SdError::refused(e.to_string()))
+        })
+        .unwrap_err();
+    assert!(e.message.contains("not a store image"), "{}", e.message);
+    assert!(!staged.exists());
+}
+
+#[test]
+fn a_failed_offline_write_is_an_error_and_leaves_no_image() {
+    let fx = Fixture::new();
+    // The staged path is a directory: the rename over it fails.
+    let staged = fx._dir.path().join("staged.snapshot");
+    fs::create_dir(&staged).unwrap();
+    assert!(fx.config.write_offline_snapshot(&staged).is_err());
+    assert!(fs::symlink_metadata(&staged).unwrap().is_dir());
+    let partials: Vec<_> = fs::read_dir(fx._dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains("staged.snapshot."))
+        .collect();
+    assert!(partials.is_empty(), "no partial left: {partials:?}");
+    // A staged path outside a private directory is refused before any replay.
+    let open = fx._dir.path().join("open");
+    fs::create_dir(&open).unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(fx
+        .config
+        .write_offline_snapshot(&open.join("x.snapshot"))
+        .is_err());
+    assert!(!open.join("x.snapshot").exists());
+}
+
+#[test]
+fn an_offline_write_refuses_the_active_image_path() {
+    let fx = Fixture::new();
+    let active = fx._dir.path().join("replica.snapshot");
+    let live = packet_with(&fx, "live.json", |p| p["snapshot"] = json!(active));
+    let sub = fx._dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+    // Spelled differently: `sub/..` is the same directory only after resolution.
+    for staged in [active.clone(), sub.join("..").join("replica.snapshot")] {
+        let e = live.write_offline_snapshot(&staged).unwrap_err();
+        assert!(e.message.contains("active snapshot path"), "{}", e.message);
+    }
+    // A hard link to the active image is the same image.
+    fs::write(&active, b"live image").unwrap();
+    fs::set_permissions(&active, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = fx._dir.path().join("link.snapshot");
+    fs::hard_link(&active, &link).unwrap();
+    assert!(live.write_offline_snapshot(&link).is_err());
+    assert_eq!(fs::read(&active).unwrap(), b"live image");
+}
+
+#[test]
+fn write_snapshot_excludes_check_and_needs_a_staged_path() {
+    let base = ["sd", "read-stream", "--config", "/p/reader.json"];
+    assert!(
+        Cli::try_parse_from(base.iter().chain(&["--check", "--write-snapshot", "/s/i"])).is_err()
+    );
+    assert!(Cli::try_parse_from(base.iter().chain(&["--write-snapshot"])).is_err());
+    let cli = Cli::try_parse_from(base.iter().chain(&["--write-snapshot", "/s/i"])).unwrap();
+    assert!(matches!(cli.command,
+        Command::ReadStream { check: false, write_snapshot: Some(ref p), .. } if p == Path::new("/s/i")));
+}
+
 #[test]
 fn a_snapshot_path_must_be_absolute_in_a_private_directory() {
     let fx = Fixture::new();

@@ -22,6 +22,16 @@ use super::*;
 /// runs on the apply loop (measured 1.3 s for a 540 MB image).
 pub(super) const REFRESH_EVERY_MS: u64 = 15 * 60 * 1000;
 
+/// What `--write-snapshot` wrote.
+#[derive(Debug)]
+pub(super) struct Offline {
+    pub path: PathBuf,
+    pub replay_ms: u128,
+    pub write_ms: u128,
+    pub bytes: u64,
+    pub source_tx: i64,
+}
+
 /// Where a startup replica came from, for the startup log line.
 pub(super) enum Origin {
     Snapshot,
@@ -56,7 +66,67 @@ impl Config {
         Ok((board, Origin::Bootstrap))
     }
 
-    fn resume(&self, path: &Path) -> Result<StreamBoard> {
+    /// `--write-snapshot`: replay the pinned cut (never an existing image),
+    /// write its image to `staged`, then drop the board and resume the image
+    /// strictly under this pin; the cursor must equal the bootstrap's. A staged
+    /// image that fails that check is removed, so it can never be installed.
+    pub(super) fn write_offline_snapshot(&self, staged: &Path) -> Result<Offline> {
+        self.write_offline_snapshot_with(staged, write)
+    }
+
+    pub(super) fn write_offline_snapshot_with(
+        &self,
+        staged: &Path,
+        write: impl FnOnce(&StreamBoard, &Path) -> Result<()>,
+    ) -> Result<Offline> {
+        private_parent(staged, "staged snapshot")?;
+        if let Some(active) = &self.snapshot {
+            if same_image_path(active, staged) {
+                return Err(SdError::refused(
+                    "--write-snapshot refuses the packet's active snapshot path; stage the image elsewhere",
+                ));
+            }
+        }
+        let replaying = Instant::now();
+        let board = self.bootstrap()?;
+        let replay_ms = replaying.elapsed().as_millis();
+        let replayed_tx = board
+            .applied_source_tx()
+            .ok_or_else(|| SdError::refused("replica bootstrap has no committed cursor"))?;
+        let writing = Instant::now();
+        write(&board, staged)?;
+        let write_ms = writing.elapsed().as_millis();
+        drop(board);
+        // The reported cursor is the RESUMED image's, never the bootstrap's.
+        let source_tx = self.verify_staged(staged, replayed_tx)?;
+        let bytes = io(fs::symlink_metadata(staged))?.len();
+        Ok(Offline {
+            path: staged.to_path_buf(),
+            replay_ms,
+            write_ms,
+            bytes,
+            source_tx,
+        })
+    }
+
+    /// A staged image must resume strictly under this pin at exactly
+    /// `source_tx`; otherwise it is removed, so it can never be installed.
+    pub(super) fn verify_staged(&self, staged: &Path, source_tx: i64) -> Result<i64> {
+        let verified = self
+            .resume(staged)
+            .and_then(|resumed| match resumed.applied_source_tx() {
+                Some(tx) if tx == source_tx => Ok(tx),
+                other => Err(SdError::refused(format!(
+                    "staged snapshot resumed at source_tx {other:?}, not the bootstrap's {source_tx}"
+                ))),
+            });
+        if verified.is_err() {
+            let _ = fs::remove_file(staged);
+        }
+        verified
+    }
+
+    pub(super) fn resume(&self, path: &Path) -> Result<StreamBoard> {
         let pinned = private_file(&self.manifest, 1024 * 1024)?;
         if super::super::attest::sha256_hex(&pinned) != self.manifest_sha256 {
             return Err(unknown("bootstrap manifest differs from its operator pin"));
@@ -74,6 +144,23 @@ impl Config {
             &self.stream_key,
             &image,
         )
+    }
+}
+
+/// One image path, however spelled: same name in the same directory, or the
+/// same file (a hard link).
+fn same_image_path(active: &Path, staged: &Path) -> bool {
+    let dir = |p: &Path| p.parent().and_then(|d| fs::canonicalize(d).ok());
+    if active == staged
+        || (active.file_name() == staged.file_name()
+            && dir(active).is_some()
+            && dir(active) == dir(staged))
+    {
+        return true;
+    }
+    match (fs::symlink_metadata(active), fs::symlink_metadata(staged)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
     }
 }
 

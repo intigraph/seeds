@@ -103,21 +103,25 @@ sd read-stream --config /absolute/private/reader.json --write-snapshot /absolute
 ```
 
 `--write-snapshot` loads the packet, replays the pinned cut in full (it never
-reads an existing image), writes the image to the staged path and exits. It
-opens no stream, socket or network connection and reads no credential, so it
-can run on a copy of the same pinned cut while the reader serves. Before it
-exits 0, it drops the replica, resumes the written image under the same pin and
-checks that its cursor equals the bootstrap's. An image that fails that check
-is removed, and the command exits non-zero, as it does for any write error.
-The output reports `replay_ms`, `write_ms`, `bytes` and `source_tx`.
+reads an existing image) and writes the image to a temporary file it creates
+exclusively in the staged directory. It drops the replica, resumes that image
+under the same pin and checks that its cursor equals the bootstrap's. Only then
+does it publish the image to the staged path with `link()`, which never
+replaces an existing file. It opens no stream, socket or network connection and
+reads no credential, so it can run on a copy of the same pinned cut while the
+reader serves. On any error (a write error, an image that does not resume, or a
+file that appeared at the staged path meanwhile) it exits non-zero and nothing
+is published; only its own temporary file is removed. The output reports
+`replay_ms`, `write_ms`, `bytes` and `source_tx`.
 
-The staged path must be absolute, in a directory private to this UID, must not
-be a symlink, and must not be the packet's active `snapshot` path however it is
-spelled (the same resolved directory and name, or the same file through a hard
-link). The active image is never written, replaced or removed. It cannot
-be combined with `--check`. To use the image, install it at the packet's
-`snapshot` path (a private 0600 file owned by the reader's UID) before the
-reader starts. That start logs `replay_load source=snapshot`.
+The staged path must be absolute, in a directory private to this UID, and must
+not exist yet (no file, directory or symlink, even dangling). It must not name
+any input the command reads or the reader serves from: the packet, manifest,
+bootstrap, credential file, socket or the active `snapshot` image, however the
+path is spelled. It cannot be combined with `--check`.
+
+To use the image, install it at the packet's `snapshot` path (a private 0600
+file owned by the reader's UID) before the reader starts. That start logs `replay_load source=snapshot`.
 
 ## Read-only projection queries
 

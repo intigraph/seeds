@@ -1919,20 +1919,49 @@ fn packet_with(fx: &Fixture, name: &str, change: impl FnOnce(&mut Value)) -> Con
     Config::load(&path, &fx.cfg).unwrap()
 }
 
+/// A fresh private staging directory under the fixture.
+fn staging(fx: &Fixture) -> PathBuf {
+    let dir = fx._dir.path().join("staging");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+/// A non-empty private file with known bytes.
+fn sentinel(path: &Path) -> Vec<u8> {
+    let bytes = format!("sentinel {}", path.display()).into_bytes();
+    fs::write(path, &bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    bytes
+}
+
+/// No temporary file is left in `dir`.
+fn no_temps(dir: &Path, case: &str) {
+    let temps: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(temps.is_empty(), "{case}: temporary left: {temps:?}");
+}
+
+/// An image that writes cleanly but is not a store.
+fn not_a_store(_: &StreamBoard, file: &mut fs::File) -> Result<()> {
+    file.write_all(b"written, not a store")
+        .map_err(|e| SdError::refused(e.to_string()))
+}
+
 #[test]
 fn an_offline_image_resumes_at_the_bootstrap_cursor_without_network_or_socket() {
     let fx = Fixture::new();
-    let staged_dir = fx._dir.path().join("staged");
-    fs::create_dir(&staged_dir).unwrap();
-    fs::set_permissions(&staged_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    let staged = staged_dir.join("replica.snapshot");
-    // A stale file at the staged path is replaced, never resumed.
-    fs::write(&staged, b"stale").unwrap();
+    let staged = staging(&fx).join("replica.snapshot");
     let active = fx._dir.path().join("replica.snapshot");
-    let live = packet_with(&fx, "live.json", |p| p["snapshot"] = json!(active));
+    packet_with(&fx, "live.json", |p| p["snapshot"] = json!(active));
+    let live_path = fx._dir.path().join("live.json");
+    let live = Config::load(&live_path, &fx.cfg).unwrap();
     // The fixture's credential file does not exist and its URL is closed: any
     // credential read or network call would fail this.
-    let out = write_snapshot(&fx.cfg, &fx._dir.path().join("live.json"), &staged).unwrap();
+    let out = write_snapshot(&fx.cfg, &live_path, &staged).unwrap();
     let pinned = fx.config.bootstrap().unwrap().applied_source_tx().unwrap();
     assert_eq!(out.code, 0);
     let data: Value = serde_json::from_str(&out.stdout).unwrap();
@@ -1945,9 +1974,10 @@ fn an_offline_image_resumes_at_the_bootstrap_cursor_without_network_or_socket() 
     assert!(!fx.config.socket.exists(), "no socket is bound");
     assert!(!fx.config.replication_credential_file.exists());
     let meta = fs::symlink_metadata(&staged).unwrap();
-    assert!(meta.is_file() && meta.mode() & 0o777 == 0o600);
+    assert!(meta.is_file() && meta.mode() & 0o777 == 0o600 && meta.nlink() == 1);
     assert_eq!(data["bytes"], json!(meta.len()));
     assert!(!active.exists(), "the active image path is not touched");
+    no_temps(staged.parent().unwrap(), "success");
     // Installed at the active path, the serving start resumes it.
     fs::rename(&staged, &active).unwrap();
     let (board, origin) = live.startup_board().unwrap();
@@ -1956,11 +1986,84 @@ fn an_offline_image_resumes_at_the_bootstrap_cursor_without_network_or_socket() 
 }
 
 #[test]
+fn an_offline_write_never_replaces_or_removes_an_input() {
+    // malcolm's review fixture: each input the command reads, given as the
+    // staged path, must be refused and left byte-for-byte unchanged.
+    for name in ["packet", "manifest", "bootstrap", "credential"] {
+        let fx = Fixture::new();
+        let destination = match name {
+            "packet" => fx.config_path.clone(),
+            "manifest" => fx.config.manifest.clone(),
+            "bootstrap" => fx.config.bootstrap.clone(),
+            _ => fx.config.replication_credential_file.clone(),
+        };
+        if name == "credential" {
+            sentinel(&destination);
+        }
+        let before = fs::read(&destination).unwrap();
+        assert!(!before.is_empty());
+        let out = write_snapshot(&fx.cfg, &fx.config_path, &destination);
+        assert!(out.is_err(), "{name}: accepted as a staged path");
+        assert_eq!(fs::read(&destination).ok(), Some(before), "{name}: changed");
+        no_temps(fx._dir.path(), name);
+    }
+    // Inputs that do not exist yet are refused by name: the credential, the
+    // socket and the active image, however the path is spelled.
+    let fx = Fixture::new();
+    let active = fx._dir.path().join("replica.snapshot");
+    let live = packet_with(&fx, "live.json", |p| p["snapshot"] = json!(active));
+    let sub = staging(&fx);
+    for staged in [
+        live.replication_credential_file.clone(),
+        live.socket.clone(),
+        active.clone(),
+        sub.join("..").join("replica.snapshot"),
+    ] {
+        let e = live.write_offline_snapshot(&staged).unwrap_err();
+        assert!(e.message.contains("names a reader input"), "{}", e.message);
+        assert!(!staged.exists(), "{} was created", staged.display());
+    }
+}
+
+#[test]
+fn an_existing_staged_path_is_refused_and_left_untouched() {
+    let fx = Fixture::new();
+    let dir = staging(&fx);
+    // A file, a hard link to the active image, a directory, and symlinks
+    // (live and dangling) to the active image.
+    let active = fx._dir.path().join("replica.snapshot");
+    let live = packet_with(&fx, "live.json", |p| p["snapshot"] = json!(active));
+    let file = dir.join("stale.snapshot");
+    let stale = sentinel(&file);
+    assert!(live.write_offline_snapshot(&file).is_err());
+    assert_eq!(fs::read(&file).unwrap(), stale);
+    let unborn = dir.join("dangling.snapshot");
+    std::os::unix::fs::symlink(&active, &unborn).unwrap();
+    assert!(live.write_offline_snapshot(&unborn).is_err());
+    assert!(!active.exists(), "a dangling link was not followed");
+    let image = sentinel(&active);
+    let hard = dir.join("hard.snapshot");
+    fs::hard_link(&active, &hard).unwrap();
+    let soft = dir.join("soft.snapshot");
+    std::os::unix::fs::symlink(&active, &soft).unwrap();
+    let sub = dir.join("sub.snapshot");
+    fs::create_dir(&sub).unwrap();
+    for staged in [&hard, &soft, &sub] {
+        let e = live.write_offline_snapshot(staged).unwrap_err();
+        assert!(e.message.contains("existing staged path"), "{}", e.message);
+    }
+    assert_eq!(fs::read(&active).unwrap(), image);
+    assert!(fs::symlink_metadata(&sub).unwrap().is_dir());
+    no_temps(&dir, "existing");
+}
+
+#[test]
 fn an_offline_image_does_not_resume_under_another_pin_or_when_damaged() {
     let fx = Fixture::new();
-    let staged = fx._dir.path().join("staged.snapshot");
-    fx.config.write_offline_snapshot(&staged).unwrap();
-    assert!(fx.config.resume(&staged).is_ok());
+    let staged = staging(&fx).join("replica.snapshot");
+    let tx = fx.config.write_offline_snapshot(&staged).unwrap().source_tx;
+    assert_eq!(fx.config.verify_image(&staged, tx).unwrap(), tx);
+    assert!(fx.config.verify_image(&staged, tx + 1).is_err());
     // Another stream key is another pin.
     let other = packet_with(&fx, "other-key.json", |p| {
         p["stream_key"] = json!("ab".repeat(32))
@@ -1981,181 +2084,92 @@ fn an_offline_image_does_not_resume_under_another_pin_or_when_damaged() {
     }
     fs::write(&staged, &bad).unwrap();
     assert!(fx.config.resume(&staged).is_err());
-    // The post-write check removes an image that does not resume, or that
-    // resumes at another cursor, so neither can be staged for install.
-    assert!(fx.config.verify_staged(&staged, 0).is_err());
-    assert!(!staged.exists());
-    let tx = fx.config.write_offline_snapshot(&staged).unwrap().source_tx;
-    assert!(fx.config.verify_staged(&staged, tx + 1).is_err());
-    assert!(!staged.exists());
-    fx.config.write_offline_snapshot(&staged).unwrap();
-    assert_eq!(fx.config.verify_staged(&staged, tx).unwrap(), tx);
-    assert!(staged.exists());
-    // An image that writes cleanly but does not resume fails the command and
-    // is removed: the post-write resume, not the write, is the acceptance.
-    fs::remove_file(&staged).unwrap();
-    let e = fx
-        .config
-        .write_offline_snapshot_with(&staged, |_, path| {
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-                .and_then(|mut f| f.write_all(b"written, not a store"))
-                .map_err(|e| SdError::refused(e.to_string()))
-        })
-        .unwrap_err();
-    assert!(e.message.contains("not a store image"), "{}", e.message);
-    assert!(!staged.exists());
 }
 
 #[test]
-fn a_failed_offline_write_is_an_error_and_leaves_no_image() {
+fn a_failed_offline_write_publishes_nothing_and_removes_only_its_temp() {
     let fx = Fixture::new();
-    // The staged path is a directory: the rename over it fails.
-    let staged = fx._dir.path().join("staged.snapshot");
-    fs::create_dir(&staged).unwrap();
-    assert!(fx.config.write_offline_snapshot(&staged).is_err());
-    assert!(fs::symlink_metadata(&staged).unwrap().is_dir());
-    let partials: Vec<_> = fs::read_dir(fx._dir.path())
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-        .collect();
-    assert!(partials.is_empty(), "no partial left: {partials:?}");
-    // A staged path outside a private directory is refused before any replay.
-    let open = fx._dir.path().join("open");
-    fs::create_dir(&open).unwrap();
-    fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(fx
-        .config
-        .write_offline_snapshot(&open.join("x.snapshot"))
-        .is_err());
-    assert!(!open.join("x.snapshot").exists());
-}
-
-#[test]
-fn an_offline_write_refuses_the_active_image_path() {
-    let fx = Fixture::new();
-    let active = fx._dir.path().join("replica.snapshot");
-    let live = packet_with(&fx, "live.json", |p| p["snapshot"] = json!(active));
-    let sub = fx._dir.path().join("sub");
-    fs::create_dir(&sub).unwrap();
-    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
-    // Spelled differently: `sub/..` is the same directory only after resolution.
-    for staged in [active.clone(), sub.join("..").join("replica.snapshot")] {
-        let e = live.write_offline_snapshot(&staged).unwrap_err();
-        assert!(e.message.contains("active snapshot path"), "{}", e.message);
-    }
-    // A hard link to the active image is the same image.
-    fs::write(&active, b"live image").unwrap();
-    fs::set_permissions(&active, fs::Permissions::from_mode(0o600)).unwrap();
-    let link = fx._dir.path().join("link.snapshot");
-    fs::hard_link(&active, &link).unwrap();
-    assert!(live.write_offline_snapshot(&link).is_err());
-    assert_eq!(fs::read(&active).unwrap(), b"live image");
-}
-
-/// Private sentinel files at `paths`; `check` asserts every one is intact and
-/// that no temporary file was left in the directory.
-fn sentinels(dir: &Path, paths: &[PathBuf]) -> impl Fn(&str) {
-    for p in paths {
-        fs::write(p, format!("sentinel {}", p.display())).unwrap();
-        fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    let (dir, paths) = (dir.to_path_buf(), paths.to_vec());
-    move |case: &str| {
-        for p in &paths {
-            assert_eq!(
-                fs::read_to_string(p).unwrap_or_default(),
-                format!("sentinel {}", p.display()),
-                "{case}: {} was touched",
-                p.display()
-            );
-        }
-        let temps: Vec<_> = fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-            .collect();
-        assert!(temps.is_empty(), "{case}: temporary left: {temps:?}");
-    }
-}
-
-#[test]
-fn the_active_image_and_a_preexisting_partial_survive_every_offline_path() {
-    let fx = Fixture::new();
-    let dir = fx._dir.path();
-    // The active image is named exactly what the old writer derived as the
-    // staged path's partial ("<staged>.partial"), and a foreign partial sits
-    // beside it: neither may be removed or replaced on any path.
+    let dir = staging(&fx);
     let staged = dir.join("replica.snapshot");
+    // The active image is named what the first writer derived as the staged
+    // path's partial; a foreign partial sits beside it. Both are inputs that
+    // no path may touch.
     let active = dir.join("replica.snapshot.partial");
-    let foreign = dir.join("other.snapshot.partial");
     let live = packet_with(&fx, "live.json", |p| p["snapshot"] = json!(active));
-    let intact = sentinels(dir, &[active.clone(), foreign.clone()]);
-
-    let tx = live.write_offline_snapshot(&staged).unwrap().source_tx;
-    intact("success");
-    assert!(live.resume(&staged).is_ok());
-
-    // A second success over an existing staged image.
-    live.write_offline_snapshot(&staged).unwrap();
-    intact("overwrite");
-
-    // A written image that does not resume.
-    fs::remove_file(&staged).unwrap();
+    let foreign = dir.join("other.snapshot.partial");
+    let (active_bytes, foreign_bytes) = (sentinel(&active), sentinel(&foreign));
+    let manifest = fs::read(&live.manifest).unwrap();
+    let intact = |case: &str| {
+        assert_eq!(fs::read(&active).unwrap(), active_bytes, "{case}: active");
+        assert_eq!(
+            fs::read(&foreign).unwrap(),
+            foreign_bytes,
+            "{case}: foreign"
+        );
+        assert_eq!(
+            fs::read(&live.manifest).unwrap(),
+            manifest,
+            "{case}: manifest"
+        );
+        no_temps(&dir, case);
+    };
+    // An image that writes but does not resume: nothing is published.
     let e = live
-        .write_offline_snapshot_with(&staged, |_, path| {
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-                .and_then(|mut f| f.write_all(b"not a store"))
-                .map_err(|e| SdError::refused(e.to_string()))
-        })
+        .write_offline_snapshot_with(&staged, not_a_store)
         .unwrap_err();
     assert!(e.message.contains("not a store image"), "{}", e.message);
-    intact("verify failure");
     assert!(!staged.exists());
-
-    // A write error: the staged path is a directory.
-    fs::create_dir(&staged).unwrap();
-    assert!(live.write_offline_snapshot(&staged).is_err());
+    intact("verify failure");
+    // A write error.
+    let e = live
+        .write_offline_snapshot_with(&staged, |_, _| Err(SdError::refused("disk full")))
+        .unwrap_err();
+    assert!(e.message.contains("disk full"));
+    assert!(!staged.exists());
     intact("write error");
-    fs::remove_dir(&staged).unwrap();
-
-    // The active path itself, a symlink to it, and a bootstrap failure.
-    assert!(live.write_offline_snapshot(&active).is_err());
-    intact("active path");
-    let link = dir.join("link.snapshot");
-    std::os::unix::fs::symlink(&active, &link).unwrap();
-    let e = live.write_offline_snapshot(&link).unwrap_err();
-    assert!(e.message.contains("symlinked staged path"), "{}", e.message);
-    intact("symlink to active");
-    fs::remove_file(&link).unwrap();
-    // Dangling: it names an active path that does not exist yet.
-    let unborn = dir.join("unborn.snapshot");
-    let ahead = packet_with(&fx, "ahead.json", |p| p["snapshot"] = json!(unborn));
-    std::os::unix::fs::symlink(&unborn, &link).unwrap();
-    let e = ahead.write_offline_snapshot(&link).unwrap_err();
-    assert!(e.message.contains("symlinked staged path"), "{}", e.message);
-    assert!(!unborn.exists());
-    fs::remove_file(&link).unwrap();
+    // A bootstrap failure (the manifest no longer matches its pin).
     let broken = packet_with(&fx, "broken.json", |p| {
         p["snapshot"] = json!(active);
         p["manifest_sha256"] = json!("00".repeat(32));
     });
     assert!(broken.write_offline_snapshot(&staged).is_err());
+    assert!(!staged.exists());
     intact("bootstrap failure");
-
-    // The serving writer (startup and periodic refresh) keeps the same rule.
+    // A file that appears at the staged path after the check (a racing
+    // writer) is never replaced: publication is link(), not rename().
+    let raced = live
+        .write_offline_snapshot_with(&staged, |board, file| {
+            sentinel(&staged);
+            io(board.snapshot(|image| file.write_all(image))?)
+        })
+        .unwrap_err();
+    assert!(
+        raced.message.to_lowercase().contains("exists"),
+        "{}",
+        raced.message
+    );
+    assert_eq!(
+        fs::read(&staged).unwrap(),
+        format!("sentinel {}", staged.display()).into_bytes()
+    );
+    fs::remove_file(&staged).unwrap();
+    intact("raced destination");
+    // A staged path outside a private directory is refused before any replay.
+    let open = fx._dir.path().join("open");
+    fs::create_dir(&open).unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(live
+        .write_offline_snapshot(&open.join("x.snapshot"))
+        .is_err());
+    assert!(!open.join("x.snapshot").exists());
+    // Success, then the serving writer, which still replaces its own image.
+    live.write_offline_snapshot(&staged).unwrap();
+    intact("success");
     let board = live.bootstrap().unwrap();
-    snapshot::write(&board, &dir.join("other.snapshot")).unwrap();
+    let serving = dir.join("serving.snapshot");
+    snapshot::write(&board, &serving).unwrap();
+    snapshot::write(&board, &serving).unwrap();
     intact("serving write");
-    assert_eq!(board.applied_source_tx(), Some(tx));
 }
 
 #[test]

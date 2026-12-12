@@ -71,31 +71,45 @@ impl Config {
     /// strictly under this pin; the cursor must equal the bootstrap's. A staged
     /// image that fails that check is removed, so it can never be installed.
     pub(super) fn write_offline_snapshot(&self, staged: &Path) -> Result<Offline> {
-        let active = self.snapshot.clone();
-        self.write_offline_snapshot_with(staged, move |board, path| {
-            write_guarded(board, path, active.as_deref())
+        self.write_offline_snapshot_with(staged, |board, file| {
+            io(board.snapshot(|image| file.write_all(image).and_then(|()| file.sync_all()))?)
         })
     }
 
+    /// `--write-snapshot`, with the image bytes produced by `fill` (tests).
+    ///
+    /// The staged path must not exist and must not name any input this
+    /// command reads or the reader serves from. The image goes to a temporary
+    /// file this call creates exclusively; it is resumed from there under the
+    /// same pin, and only then published to `staged` with `link()`, which
+    /// never replaces an existing file. The temporary file is always removed,
+    /// and nothing else is: on any error `staged` was never created.
     pub(super) fn write_offline_snapshot_with(
         &self,
         staged: &Path,
-        write: impl FnOnce(&StreamBoard, &Path) -> Result<()>,
+        fill: impl FnOnce(&StreamBoard, &mut fs::File) -> Result<()>,
     ) -> Result<Offline> {
         private_parent(staged, "staged snapshot")?;
-        // A symlink is refused even when it dangles: it could name the active
-        // image before that image exists.
-        if fs::symlink_metadata(staged).is_ok_and(|m| m.file_type().is_symlink()) {
+        if fs::symlink_metadata(staged).is_ok() {
             return Err(SdError::refused(
-                "--write-snapshot refuses a symlinked staged path",
+                "--write-snapshot refuses an existing staged path (file, directory or symlink); name a new one",
             ));
         }
-        if let Some(active) = &self.snapshot {
-            if same_image_path(active, staged) {
-                return Err(SdError::refused(
-                    "--write-snapshot refuses the packet's active snapshot path; stage the image elsewhere",
-                ));
-            }
+        let inputs = [
+            Some(&self.manifest),
+            Some(&self.bootstrap),
+            Some(&self.replication_credential_file),
+            Some(&self.socket),
+            self.snapshot.as_ref(),
+        ];
+        if inputs
+            .into_iter()
+            .flatten()
+            .any(|input| same_image_path(input, staged))
+        {
+            return Err(SdError::refused(
+                "--write-snapshot refuses a staged path that names a reader input or the active snapshot",
+            ));
         }
         let replaying = Instant::now();
         let board = self.bootstrap()?;
@@ -104,11 +118,24 @@ impl Config {
             .applied_source_tx()
             .ok_or_else(|| SdError::refused("replica bootstrap has no committed cursor"))?;
         let writing = Instant::now();
-        write(&board, staged)?;
+        let (temp, mut file) = create_temp(staged, self.snapshot.as_deref())?;
+        let published = fill(&board, &mut file)
+            .and_then(|()| {
+                drop(file);
+                drop(board);
+                // The reported cursor is the RESUMED image's, never the bootstrap's.
+                self.verify_image(&temp, replayed_tx)
+            })
+            .and_then(|tx| match fs::hard_link(&temp, staged) {
+                Ok(()) => Ok(tx),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(SdError::refused(
+                    "staged path exists now (created after the check); it was not replaced",
+                )),
+                Err(e) => io(Err(e)),
+            });
+        let _ = fs::remove_file(&temp);
+        let source_tx = published?;
         let write_ms = writing.elapsed().as_millis();
-        drop(board);
-        // The reported cursor is the RESUMED image's, never the bootstrap's.
-        let source_tx = self.verify_staged(staged, replayed_tx)?;
         let bytes = io(fs::symlink_metadata(staged))?.len();
         Ok(Offline {
             path: staged.to_path_buf(),
@@ -119,21 +146,15 @@ impl Config {
         })
     }
 
-    /// A staged image must resume strictly under this pin at exactly
-    /// `source_tx`; otherwise it is removed, so it can never be installed.
-    pub(super) fn verify_staged(&self, staged: &Path, source_tx: i64) -> Result<i64> {
-        let verified = self
-            .resume(staged)
+    /// An image must resume strictly under this pin at exactly `source_tx`.
+    pub(super) fn verify_image(&self, image: &Path, source_tx: i64) -> Result<i64> {
+        self.resume(image)
             .and_then(|resumed| match resumed.applied_source_tx() {
                 Some(tx) if tx == source_tx => Ok(tx),
                 other => Err(SdError::refused(format!(
-                    "staged snapshot resumed at source_tx {other:?}, not the bootstrap's {source_tx}"
+                    "snapshot image resumed at source_tx {other:?}, not the bootstrap's {source_tx}"
                 ))),
-            });
-        if verified.is_err() {
-            let _ = fs::remove_file(staged);
-        }
-        verified
+            })
     }
 
     pub(super) fn resume(&self, path: &Path) -> Result<StreamBoard> {
@@ -159,7 +180,7 @@ impl Config {
 
 /// One image path, however spelled: same name in the same resolved directory,
 /// or the same file after symlinks (a symlink or hard link to it).
-fn same_image_path(active: &Path, staged: &Path) -> bool {
+pub(super) fn same_image_path(active: &Path, staged: &Path) -> bool {
     let dir = |p: &Path| p.parent().and_then(|d| fs::canonicalize(d).ok());
     if active == staged
         || (active.file_name() == staged.file_name()
@@ -181,17 +202,7 @@ fn path_exists(path: &Path) -> bool {
 /// Write the committed replica to `path` atomically: a new private file next
 /// to it, synced, then renamed over the old image.
 pub(super) fn write(board: &StreamBoard, path: &Path) -> Result<()> {
-    write_guarded(board, path, None)
-}
-
-/// [`write`], refusing a temporary file that is (after symlinks) `active`.
-///
-/// The temporary name is unique to this process and call, never derived from a
-/// caller-chosen name alone, and it is created exclusively (`O_EXCL`, no
-/// symlink follow). Only the file this call created is ever removed: a
-/// pre-existing file next to the image, whatever its name, is never touched.
-pub(super) fn write_guarded(board: &StreamBoard, path: &Path, active: Option<&Path>) -> Result<()> {
-    let (temp, mut file) = create_temp(path, active)?;
+    let (temp, mut file) = create_temp(path, None)?;
     let written = board.snapshot(|image| file.write_all(image).and_then(|()| file.sync_all()));
     drop(file);
     let result = written
@@ -203,6 +214,10 @@ pub(super) fn write_guarded(board: &StreamBoard, path: &Path, active: Option<&Pa
     result
 }
 
+/// A temporary file next to `path`, unique to this process and call (never
+/// derived from the caller's name alone), created exclusively without
+/// following a symlink, and never `active`. Only the file this returns may be
+/// removed by its caller: a pre-existing file next to the image is untouched.
 fn create_temp(path: &Path, active: Option<&Path>) -> Result<(PathBuf, fs::File)> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let name = path

@@ -1008,6 +1008,11 @@ fn open_stream(
 /// the next start resumes in seconds instead of replaying.
 pub fn write_snapshot(cfg: &Resolved, path: &Path, staged: &Path) -> Result<Outcome> {
     let c = Config::load(path, cfg)?;
+    if snapshot::same_image_path(path, staged) {
+        return Err(SdError::refused(
+            "--write-snapshot refuses a staged path that names the packet",
+        ));
+    }
     let written = c.write_offline_snapshot(staged)?;
     Ok(super::ok(
         true,

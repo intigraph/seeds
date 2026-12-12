@@ -3233,7 +3233,18 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                     Err(e) => warnings.push(format!("hidden asks/ops count unavailable: {e}")),
                 }
             }
-            Ok(ok(json, output::seeds_json(&p.issues), text, warnings))
+            let mut rows = output::seeds_json(&p.issues);
+            if p.directive_partial {
+                warnings.push(
+                    "ready: directive ordering is PARTIAL: typed operator Directive links are \
+                     UNKNOWN here, so only label evidence ordered this page"
+                        .to_string(),
+                );
+                for row in rows.as_array_mut().into_iter().flatten() {
+                    row["directive_ordering"] = serde_json::json!("partial");
+                }
+            }
+            Ok(ok(json, rows, text, warnings))
         }
         Command::Search(a) => {
             let req = engine::SearchReq {

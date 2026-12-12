@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- *(ready)* On a push-read projection, typed operator Directive links are UNKNOWN instead of silently empty. Label evidence still orders the page, typed-only work keeps ordinary order, and the page is marked partial (`"directive_ordering": "partial"` on each `--json` row, plus a warning)
+
 ## [0.39.0] - 2026-12-12
 
 ### Added

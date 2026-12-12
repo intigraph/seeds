@@ -91,6 +91,9 @@ impl StreamBoard {
         })?;
         let mut backend = QuipuBackend::read_only(store, graph);
         backend.set_read_observer(Some(super::list_spans::observe_backend));
+        // The manifest admits exactly the board graphs (checked above), so
+        // typed Directive links are outside this store.
+        backend.set_board_scope_only(true);
         Ok(Self {
             backend,
             applier,

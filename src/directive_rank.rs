@@ -14,10 +14,24 @@ pub struct Evidence {
     pub targets: BTreeSet<String>,
     /// Explicit parent edges, possibly outside the current ready candidate set.
     pub parents: BTreeMap<String, BTreeSet<String>>,
+    /// The typed operator Directive links could not be read. Label and parent
+    /// evidence above is still complete, so ordering uses it and is partial.
+    pub typed_unknown: bool,
 }
 
 /// Fixed-size query. It never joins an item to recursive RDF ancestry.
 pub fn query(graph: &str) -> String {
+    query_with(graph, true)
+}
+
+/// The label and parent branches only: every pattern names a board graph, so
+/// a store holding just those graphs answers them completely. Typed Directive
+/// links live outside the board and are omitted, never read as empty.
+pub fn board_query(graph: &str) -> String {
+    query_with(graph, false)
+}
+
+fn query_with(graph: &str, typed: bool) -> String {
     let q = "https://w3id.org/intigraph/quechua/ns#";
     let onto = vocab::AEGIS;
     let mut direct = Vec::new();
@@ -34,7 +48,10 @@ pub fn query(graph: &str) -> String {
             direct.push(format!("{{ ?d a <{class}> ; <{relation}> ?t . }}"));
         }
     }
-    let mut branches = vec![format!("{{ {{ {} }} FILTER(STRSTARTS(STR(?d), \"{onto}stiwi-directive-\") || STRSTARTS(STR(?d), \"{onto}om-\")) BIND(\"signal\" AS ?kind) BIND(STR(?d) AS ?source) }}", direct.join(" UNION "))];
+    let mut branches = Vec::new();
+    if typed {
+        branches.push(format!("{{ {{ {} }} FILTER(STRSTARTS(STR(?d), \"{onto}stiwi-directive-\") || STRSTARTS(STR(?d), \"{onto}om-\")) BIND(\"signal\" AS ?kind) BIND(STR(?d) AS ?source) }}", direct.join(" UNION ")));
+    }
     let ephemeral = format!("{graph}#seeds-ephemeral");
     for g in [graph.to_string(), ephemeral.clone()] {
         let shadow = if g == graph {

@@ -35,6 +35,9 @@ pub struct QuipuBackend {
     writable: bool,
     lane_caps: crate::model::LaneCapSettings,
     read_observer: Option<ReadObserver>,
+    /// The store holds only the board graphs (a push projection), so typed
+    /// Directive links are out of scope: UNKNOWN, never an empty answer.
+    board_scope_only: bool,
 }
 
 // Mini handles expose only immutable Store access. Mutation is dispatched below.
@@ -93,6 +96,7 @@ impl QuipuBackend {
             writable: true,
             lane_caps: Default::default(),
             read_observer: None,
+            board_scope_only: false,
         }
     }
 
@@ -108,6 +112,12 @@ impl QuipuBackend {
     /// Reads, results and authority remain identical without an observer.
     pub fn set_read_observer(&mut self, observer: Option<ReadObserver>) {
         self.read_observer = observer;
+    }
+
+    /// Declare that this store holds only the board and its ephemeral graph.
+    /// Advisory reads that need other graphs then report UNKNOWN for that part.
+    pub fn set_board_scope_only(&mut self, board_only: bool) {
+        self.board_scope_only = board_only;
     }
 
     fn phase(&self, phase: ReadPhase) -> read_phases::Guard {
@@ -138,6 +148,7 @@ impl QuipuBackend {
             writable: true,
             lane_caps: Default::default(),
             read_observer: None,
+            board_scope_only: false,
         })
     }
 
@@ -156,6 +167,7 @@ impl QuipuBackend {
             writable: true,
             lane_caps: Default::default(),
             read_observer: None,
+            board_scope_only: false,
         })
     }
 
@@ -167,6 +179,7 @@ impl QuipuBackend {
             writable: false,
             lane_caps: Default::default(),
             read_observer: None,
+            board_scope_only: false,
         }
     }
 
@@ -1127,11 +1140,12 @@ impl Backend for QuipuBackend {
     }
 
     fn directive_rank_evidence(&self) -> Result<Option<crate::directive_rank::Evidence>> {
-        let result = query_temporal(
-            &self.store,
-            &crate::directive_rank::query(&self.graph_iri),
-            &Self::ctx(None)?,
-        )?;
+        let query = if self.board_scope_only {
+            crate::directive_rank::board_query(&self.graph_iri)
+        } else {
+            crate::directive_rank::query(&self.graph_iri)
+        };
+        let result = query_temporal(&self.store, &query, &Self::ctx(None)?)?;
         let rows = result.rows();
         if rows.len() > crate::directive_rank::MAX_ROWS {
             return Err(SdError::failed("directive rank row bound"));
@@ -1162,6 +1176,7 @@ impl Backend for QuipuBackend {
                 _ => return Err(SdError::failed("directive rank malformed kind")),
             }
         }
+        evidence.typed_unknown = self.board_scope_only;
         Ok(Some(evidence))
     }
 

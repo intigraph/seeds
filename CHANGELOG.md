@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- *(comments)* `sd comments add` warns on stderr once a seed has 20 or more comments or 20,000 or more comment characters, naming the split step; it never refuses. Thresholds are configurable under `[comments]`, and `--quiet-fence` silences it
+
+### Changed
+
+- *(show)* `sd show --json` now returns the last five comments by default, like text output, with a `comments_omitted {count, chars}` field; `--all-comments` restores the full history and the previous output
+
 ## [0.38.6] - 2026-12-11
 
 ### Added

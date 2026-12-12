@@ -173,6 +173,24 @@ impl Fixture {
     }
 }
 
+/// The projection cannot see typed Directive links, so its ready rows say the
+/// ordering is partial; the source store sees every graph and does not. Check
+/// that marker, then compare the rest exactly.
+fn unmark_partial(cli: &Cli, stdout: &str) -> String {
+    if !matches!(cli.command, Command::Ready(_)) {
+        return stdout.to_string();
+    }
+    // Text output carries no per-row marker (the warning goes to stderr).
+    let Ok(mut rows) = serde_json::from_str::<Value>(stdout) else {
+        return stdout.to_string();
+    };
+    for row in rows.as_array_mut().unwrap() {
+        let marker = row.as_object_mut().unwrap().remove("directive_ordering");
+        assert_eq!(marker, Some(json!("partial")), "{row}");
+    }
+    rows.to_string()
+}
+
 #[test]
 fn actual_shared_applier_renders_existing_board_plate_ready_and_show_outputs() {
     let mut f = Fixture::new();
@@ -196,7 +214,7 @@ fn actual_shared_applier_renders_existing_board_plate_ready_and_show_outputs() {
         let got = render(&mut f.board, &f.config, &f.cfg, r, 4).unwrap();
         let cli = Cli::try_parse_from(args).unwrap();
         let expected = super::super::dispatch(&cli, &f.cfg, &context(), &mut f.source).unwrap();
-        assert_eq!(got.result.stdout, expected.stdout);
+        assert_eq!(unmark_partial(&cli, &got.result.stdout), expected.stdout);
         assert_eq!(got.result.code, expected.code);
         assert_eq!(got.source_tx, f.source.snapshot(None).unwrap().tx);
     }
@@ -325,7 +343,7 @@ fn large_signed_replica_read_latency() {
         );
         let cli = Cli::try_parse_from(args).unwrap();
         let expected = super::super::dispatch(&cli, &f.cfg, &context(), &mut f.source).unwrap();
-        assert_eq!(got.result.stdout, expected.stdout);
+        assert_eq!(unmark_partial(&cli, &got.result.stdout), expected.stdout);
         assert_eq!(f.challenge_calls - challenges_before, 0);
         eprintln!(
             "synthetic signed replica {command} {format}: {} ms; warm_read_challenges=0",

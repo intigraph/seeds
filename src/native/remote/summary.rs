@@ -908,8 +908,9 @@ impl RemoteBackend {
             term::issue_type(),
             icebox_excluded()
         );
-        let statuses = match self.projection_status_totals()? {
-            Some(statuses) => statuses,
+        let mut projected = self.project_stats(&req)?;
+        let statuses = match projected.as_mut() {
+            Some(summary) => std::mem::take(&mut summary.statuses),
             None => self.grouped(
                 &self.effective_normalized(&(self.status_fields() + &work)),
                 "status",
@@ -932,24 +933,30 @@ impl RemoteBackend {
             closed: count("closed"),
             blocked: count("blocked"),
             deferred: count("deferred"),
-            tombstones: self.aggregate_number(&format!(
-                "SELECT (COUNT(DISTINCT ?id) AS ?n) WHERE {{ {} }}",
-                self.effective_normalized(
-                    &(self.status_fields() + " FILTER(?status = \"tombstone\")")
-                )
-            ))?,
+            tombstones: if projected.is_some() {
+                count("tombstone")
+            } else {
+                self.aggregate_number(&format!(
+                    "SELECT (COUNT(DISTINCT ?id) AS ?n) WHERE {{ {} }}",
+                    self.effective_normalized(
+                        &(self.status_fields() + " FILTER(?status = \"tombstone\")")
+                    )
+                ))?
+            },
             ..Stats::default()
         };
         let (lapsed, unchecked) = crate::engine::blocked_condition_counts_scoped(self, &ctx.now)?;
         stats.blocked_lapsed = Some(lapsed);
         stats.blocked_unchecked = Some(unchecked);
         let live = self.status_fields() + " FILTER(?status != \"tombstone\")";
-        stats.ops = self.aggregate_number(&format!(
-            "SELECT (COUNT(DISTINCT ?id) AS ?n) WHERE {{ {} }}",
-            self.effective_normalized(
-                &(live.clone() + &format!(" ?s <{}> \"ops\" .", term::issue_type()))
-            )
-        ))?;
+        if projected.is_none() {
+            stats.ops = self.aggregate_number(&format!(
+                "SELECT (COUNT(DISTINCT ?id) AS ?n) WHERE {{ {} }}",
+                self.effective_normalized(
+                    &(live.clone() + &format!(" ?s <{}> \"ops\" .", term::issue_type()))
+                )
+            ))?;
+        }
         let active = live + &work;
         for (wanted, by) in [
             (req.by_type, "type"),
@@ -958,6 +965,10 @@ impl RemoteBackend {
             (req.by_label, "label"),
         ] {
             if wanted {
+                if let Some(groups) = projected.as_mut().and_then(|s| s.groups.remove(by)) {
+                    stats.breakdowns.push((by, groups));
+                    continue;
+                }
                 stats.breakdowns.push((
                     by,
                     self.grouped(
@@ -1016,22 +1027,26 @@ impl RemoteBackend {
                 .filter(|n| n.is_finite())
                 .ok_or_else(|| SdError::failed("quipu returned an invalid lead-time mean"))?
         };
-        let mut ready = vocab::ready_query(&self.graph)
-            .replace("SELECT ?id", "SELECT (COUNT(DISTINCT ?id) AS ?n)");
-        let tail = "OPTIONAL { ?item <".to_string()
-            + &term::defer_until()
-            + "> ?defer } FILTER(!BOUND(?defer) || STR(?defer) <= "
-            + &literal(&ctx.now)
-            + ")";
-        let position = ready.rfind("}} ").or_else(|| ready.rfind("}}"));
-        // The public query ends with the GRAPH and WHERE braces on separate lines.
-        let position = position.or_else(|| ready.rfind("} }"));
-        if let Some(position) = position {
-            ready.insert_str(position, &tail);
+        if let Some(n) = projected.and_then(|s| s.ready) {
+            stats.ready = n;
         } else {
-            return Err(SdError::failed("cannot construct the ready aggregate"));
+            let mut ready = vocab::ready_query(&self.graph)
+                .replace("SELECT ?id", "SELECT (COUNT(DISTINCT ?id) AS ?n)");
+            let tail = "OPTIONAL { ?item <".to_string()
+                + &term::defer_until()
+                + "> ?defer } FILTER(!BOUND(?defer) || STR(?defer) <= "
+                + &literal(&ctx.now)
+                + ")";
+            let position = ready.rfind("}} ").or_else(|| ready.rfind("}}"));
+            // The public query ends with the GRAPH and WHERE braces on separate lines.
+            let position = position.or_else(|| ready.rfind("} }"));
+            if let Some(position) = position {
+                ready.insert_str(position, &tail);
+            } else {
+                return Err(SdError::failed("cannot construct the ready aggregate"));
+            }
+            stats.ready = self.aggregate_number(&ready)?;
         }
-        stats.ready = self.aggregate_number(&ready)?;
         let work_child = format!(
             " FILTER NOT EXISTS {{ ?child <{}> \"ops\" }} FILTER NOT EXISTS {{ ?child <{}> \"ask\" }}",
             term::issue_type(), term::issue_type()

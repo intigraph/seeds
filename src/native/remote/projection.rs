@@ -3,6 +3,7 @@
 use super::*;
 use crate::engine::{Count, CountReq, Filter};
 mod certificate;
+mod project;
 mod scoped;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -101,21 +102,31 @@ impl RemoteBackend {
     }
 
     pub(super) fn projection_count(&self, req: &CountReq) -> Result<Option<Count>> {
-        self.projection_count_inner(req, false)
+        self.projection_count_inner(req, false, None)
     }
 
+    #[cfg(test)]
     pub(super) fn projection_status_totals(&self) -> Result<Option<Vec<(String, usize)>>> {
+        Ok(self.project_stats(&Default::default())?.map(|s| s.statuses))
+    }
+
+    fn legacy_status_totals(&self, list: Json) -> Result<Option<Vec<(String, usize)>>> {
         let req = CountReq {
             by: Some("status".into()),
             include_closed: true,
             ..CountReq::default()
         };
         Ok(self
-            .projection_count_inner(&req, true)?
+            .projection_count_inner(&req, true, Some(list))?
             .and_then(|count| count.groups))
     }
 
-    fn projection_count_inner(&self, req: &CountReq, tombstones: bool) -> Result<Option<Count>> {
+    fn projection_count_inner(
+        &self,
+        req: &CountReq,
+        tombstones: bool,
+        list: Option<Json>,
+    ) -> Result<Option<Count>> {
         // Only declared scalar column filters are representable. Joins and
         // all other scopes retain the normalized SPARQL path.
         let mut filter = req.filter.clone();
@@ -132,8 +143,14 @@ impl RemoteBackend {
         if !matches!(by, "status" | "priority" | "type" | "assignee") {
             return Ok(None);
         }
-        let Some(list) = self.projection_read(json!({"action":"list"}))? else {
-            return Ok(None);
+        let list = match list {
+            Some(l) => l,
+            None => {
+                let Some(l) = self.projection_read(json!({"action":"list"}))? else {
+                    return Ok(None);
+                };
+                l
+            }
         };
         let declarations = list["declared"].as_array().ok_or_else(invalid)?;
         let boards = declarations

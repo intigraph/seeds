@@ -11,6 +11,26 @@ impl QuipuBackend {
         graph: &str,
         q: &crate::backend::SeedQuery,
     ) -> Result<BTreeSet<String>> {
+        // The selection reads only these two fields of the query.
+        let key = (
+            graph.to_string(),
+            format!("{:?}/{}", q.statuses, q.other_statuses),
+        );
+        if let Some(hit) = self.memo().and_then(|m| m.status(&key)) {
+            return Ok(hit.as_ref().clone());
+        }
+        let subjects = self.status_subjects_store(graph, q)?;
+        if let Some(mut m) = self.memo() {
+            m.put_status(key, std::sync::Arc::new(subjects.clone()));
+        }
+        Ok(subjects)
+    }
+
+    fn status_subjects_store(
+        &self,
+        graph: &str,
+        q: &crate::backend::SeedQuery,
+    ) -> Result<BTreeSet<String>> {
         let _phase = self.phase(ReadPhase::SelectionQuery);
         let Some(g) = self.store.lookup(graph)? else {
             return Ok(BTreeSet::new());

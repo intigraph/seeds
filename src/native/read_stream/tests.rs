@@ -1680,6 +1680,9 @@ fn debug_phases_preserves_outputs_and_reports_refusals_over_private_ipc() {
                     .stdout,
             )
         };
+        // Rendering `expected` warmed the read memo; diagnose a cold read so
+        // every phase it reports is one the read actually ran.
+        f.board.drop_read_memo();
         let listener = UnixListener::bind(&f.config.socket).unwrap();
         fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
         let server = thread::spawn(move || {

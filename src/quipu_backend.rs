@@ -20,6 +20,7 @@ use crate::model::{Fact, Obj, Snapshot};
 use crate::validate;
 use crate::vocab::{self, term};
 
+mod read_memo;
 mod read_phases;
 mod status_defaults;
 pub use read_phases::{ReadObserver, ReadPhase};
@@ -40,6 +41,9 @@ pub struct QuipuBackend {
     board_scope_only: bool,
     /// A client's typed Directive side-read for the current board-only read.
     typed_directive: Option<(BTreeSet<String>, u64)>,
+    /// Current-state read memo; only the push reader turns it on
+    /// ([`QuipuBackend::set_read_memo`]).
+    memo: read_memo::Slot,
 }
 
 // Mini handles expose only immutable Store access. Mutation is dispatched below.
@@ -100,6 +104,7 @@ impl QuipuBackend {
             read_observer: None,
             board_scope_only: false,
             typed_directive: None,
+            memo: None,
         }
     }
 
@@ -121,6 +126,42 @@ impl QuipuBackend {
     /// Advisory reads that need other graphs then report UNKNOWN for that part.
     pub fn set_board_scope_only(&mut self, board_only: bool) {
         self.board_scope_only = board_only;
+    }
+
+    /// Memo current-state store reads between replica transactions (the push
+    /// reader). Answers are identical with or without it; see `read_memo`.
+    /// Read-only backends only: a writer's own commits do not pass through
+    /// `store_mut`, so it never memoizes.
+    pub fn set_read_memo(&mut self, on: bool) {
+        self.memo = (on && !self.writable).then(Default::default);
+    }
+
+    /// Start a read: keep the memo only if the store is still at the
+    /// transaction head it was filled at.
+    pub fn sync_read_memo(&self) -> Result<()> {
+        if let Some(memo) = &self.memo {
+            let head = self.store.transaction_head()?;
+            memo.lock().unwrap_or_else(|e| e.into_inner()).at(head);
+        }
+        Ok(())
+    }
+
+    fn memo(&self) -> Option<std::sync::MutexGuard<'_, read_memo::Memo>> {
+        self.memo
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// A current-state query, through the memo when it is on.
+    fn current_rows(&self, sparql: &str) -> Result<std::sync::Arc<quipu::sparql::QueryResult>> {
+        if let Some(hit) = self.memo().and_then(|m| m.rows(sparql)) {
+            return Ok(hit);
+        }
+        let rows = std::sync::Arc::new(query_temporal(&self.store, sparql, &Self::ctx(None)?)?);
+        if let Some(mut m) = self.memo() {
+            m.put_rows(sparql, rows.clone());
+        }
+        Ok(rows)
     }
 
     /// Typed Directive targets a client read from the primary, with their age
@@ -159,6 +200,7 @@ impl QuipuBackend {
             read_observer: None,
             board_scope_only: false,
             typed_directive: None,
+            memo: None,
         })
     }
 
@@ -179,6 +221,7 @@ impl QuipuBackend {
             read_observer: None,
             board_scope_only: false,
             typed_directive: None,
+            memo: None,
         })
     }
 
@@ -192,6 +235,7 @@ impl QuipuBackend {
             read_observer: None,
             board_scope_only: false,
             typed_directive: None,
+            memo: None,
         }
     }
 
@@ -221,6 +265,9 @@ impl QuipuBackend {
 
     /// The underlying store, mutably (for loading a pendant into it).
     pub fn store_mut(&mut self) -> &mut Store {
+        if let Some(memo) = &mut self.memo {
+            memo.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.store.owned_mut().expect("owned backend")
     }
 
@@ -298,6 +345,17 @@ impl QuipuBackend {
     /// The current facts of one entity in the project graph, as seeds facts.
     /// `None` when it holds none.
     fn facts_of(&self, g: i64, iri: &str) -> Result<Option<Vec<Fact>>> {
+        if let Some(hit) = self.memo().and_then(|m| m.facts(g, iri)) {
+            return Ok(hit.map(|f| f.as_ref().clone()));
+        }
+        let found = self.facts_of_store(g, iri)?;
+        if let Some(mut m) = self.memo() {
+            m.put_facts(g, iri, found.clone().map(std::sync::Arc::new));
+        }
+        Ok(found)
+    }
+
+    fn facts_of_store(&self, g: i64, iri: &str) -> Result<Option<Vec<Fact>>> {
         let Some(e) = self.store.lookup(iri)? else {
             return Ok(None);
         };
@@ -405,7 +463,7 @@ impl QuipuBackend {
         let q = format!("SELECT DISTINCT ?s WHERE {{ GRAPH <{graph}> {{ {pattern} }} }}");
         let result = {
             let _phase = self.phase(ReadPhase::SelectionQuery);
-            query_temporal(&self.store, &q, &Self::ctx(None)?)?
+            self.current_rows(&q)?
         };
         let _phase = self.phase(ReadPhase::SelectionDecode);
         let mut out = BTreeSet::new();
@@ -432,7 +490,6 @@ impl QuipuBackend {
     /// edge), so no blocker status is missed. The parity tests pin both.
     fn ready_ids_current(&self) -> Result<Vec<String>> {
         let g = &self.graph_iri;
-        let ctx = Self::ctx(None)?;
         let open = format!(
             "SELECT ?item ?id WHERE {{ GRAPH <{g}> {{ ?item <{}> \"open\" . ?item a <{}> ; <{}> ?id }} }}",
             term::status(),
@@ -447,7 +504,7 @@ impl QuipuBackend {
             term::work_item()
         );
         let mut blocked = BTreeSet::new();
-        for row in query_temporal(&self.store, &edges, &ctx)?.rows() {
+        for row in self.current_rows(&edges)?.rows() {
             let (Some(Value::Ref(item)), Some(bs)) = (row.get("item"), row.get("bs")) else {
                 continue;
             };
@@ -456,7 +513,8 @@ impl QuipuBackend {
                 blocked.insert(*item);
             }
         }
-        let mut ids: Vec<String> = query_temporal(&self.store, &open, &ctx)?
+        let mut ids: Vec<String> = self
+            .current_rows(&open)?
             .rows()
             .iter()
             .filter_map(|r| match (r.get("item"), r.get("id")) {
@@ -853,7 +911,7 @@ impl Backend for QuipuBackend {
                         "SELECT ?c WHERE {{ GRAPH <{graph}> {{ ?c <{}> <{iri}> }} }}",
                         term::comment_on()
                     );
-                    let result = query_temporal(&self.store, &query, &Self::ctx(None)?)?;
+                    let result = self.current_rows(&query)?;
                     for row in result.rows() {
                         if let Some(Value::Ref(c)) = row.get("c") {
                             let comment = self.store.resolve(*c)?;

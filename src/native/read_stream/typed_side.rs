@@ -78,13 +78,18 @@ pub(super) fn load(cfg: &Resolved, c: &Config) -> Option<Typed> {
         .ok()?
         .into_iter()
         .collect();
-    if targets.len() > MAX_TYPED {
+    if targets.len() > MAX_TYPED || !fits(&targets) {
         return None;
     }
     if let Some(path) = path {
         write_cache(&path, c, now, &targets);
     }
     Some(Typed { targets, age_s: 0 })
+}
+
+/// The hand-off may take at most half the request bound, whatever the IDs.
+fn fits(targets: &[String]) -> bool {
+    targets.iter().map(|t| t.len() + 3).sum::<usize>() < MAX_REQUEST / 2
 }
 
 fn unix_s() -> Option<u64> {
@@ -114,6 +119,7 @@ fn read_cache(path: &Path, c: &Config, now: u64) -> Option<Typed> {
         || cached.graph != c.graph
         || cached.principal != c.principal
         || cached.targets.len() > MAX_TYPED
+        || !fits(&cached.targets)
     {
         return None;
     }
@@ -190,6 +196,8 @@ mod tests {
     #[test]
     fn the_cap_fits_the_request_bound() {
         let targets: Vec<String> = (0..MAX_TYPED).map(|i| format!("aegis-{i:010}")).collect();
+        assert!(fits(&targets));
+        assert!(!fits(&["x".repeat(MAX_REQUEST / 2)]));
         let bytes = serde_json::to_vec(&Typed {
             targets,
             age_s: TTL_S,

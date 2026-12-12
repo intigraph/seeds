@@ -7,9 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_ROWS: usize = 8192;
 /// Hard response bound for each advisory read.
 pub const MAX_BYTES: u64 = 512 * 1024;
-/// Typed targets a client may hand a push reader: about 18 bytes each, so the
-/// cap stays well inside the 64 KiB request bound.
-pub const MAX_TYPED: usize = 2048;
+/// Typed targets a client may hand a push reader: about 19 bytes each on the
+/// wire, so the cap stays under half the 64 KiB request bound. A production
+/// board has about 350.
+pub const MAX_TYPED: usize = 1024;
 
 /// Direct directive/label targets and explicit child-to-parent edges.
 #[derive(Default)]

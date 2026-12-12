@@ -18,8 +18,9 @@ use quipu::sparql::QueryResult;
 
 use crate::model::Fact;
 
-/// Entries before the memo starts over, so an unusual read mix cannot grow it
-/// without bound between two replica transactions.
+/// Entries the memo holds. A full memo stops taking new answers (they are still
+/// served, uncached) and starts over at the next read, so an unusual read mix
+/// cannot grow it without bound, even within one read.
 const MAX_ENTRIES: usize = 200_000;
 
 #[derive(Default)]
@@ -33,6 +34,10 @@ pub(super) struct Memo {
 impl Memo {
     fn len(&self) -> usize {
         self.facts.len() + self.rows.len() + self.status.len()
+    }
+
+    fn has_room(&self) -> bool {
+        self.head.is_some() && self.len() < MAX_ENTRIES
     }
 
     /// Keep the memo only while the store is at `head`.
@@ -55,7 +60,7 @@ impl Memo {
     }
 
     pub(super) fn put_facts(&mut self, g: i64, iri: &str, facts: Option<Arc<Vec<Fact>>>) {
-        if self.head.is_some() {
+        if self.has_room() {
             self.facts.insert((g, iri.to_string()), facts);
         }
     }
@@ -66,7 +71,7 @@ impl Memo {
     }
 
     pub(super) fn put_rows(&mut self, sparql: &str, rows: Arc<QueryResult>) {
-        if self.head.is_some() {
+        if self.has_room() {
             self.rows.insert(sparql.to_string(), rows);
         }
     }
@@ -77,7 +82,7 @@ impl Memo {
     }
 
     pub(super) fn put_status(&mut self, key: (String, String), subjects: Arc<BTreeSet<String>>) {
-        if self.head.is_some() {
+        if self.has_room() {
             self.status.insert(key, subjects);
         }
     }
@@ -85,3 +90,25 @@ impl Memo {
 
 /// The memo slot a backend carries: `None` unless the reader enabled it.
 pub(super) type Slot = Option<Mutex<Memo>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_memo_takes_no_more_entries_within_one_read() {
+        let mut memo = Memo::default();
+        memo.at(7);
+        for i in 0..MAX_ENTRIES + 25 {
+            memo.put_facts(1, &format!("urn:e{i}"), None);
+        }
+        assert_eq!(memo.len(), MAX_ENTRIES);
+        assert!(memo.facts(1, "urn:e0").is_some());
+        assert!(memo
+            .facts(1, &format!("urn:e{}", MAX_ENTRIES + 1))
+            .is_none());
+        // The next read at the same head starts over instead of staying full.
+        memo.at(7);
+        assert_eq!(memo.len(), 0);
+    }
+}

@@ -1,5 +1,6 @@
 //! The push reader's read memo never serves an answer older than the store.
 // Two handles on one store file stand in for the reader and a writer.
+#![cfg(not(target_arch = "wasm32"))]
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use quipu::store::Store;

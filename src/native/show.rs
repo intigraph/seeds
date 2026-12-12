@@ -8,6 +8,7 @@ pub(super) fn run(
     b: &dyn Backend,
     at: Option<u64>,
     as_json: bool,
+    now: &str,
 ) -> Result<Outcome> {
     let mut views = engine::show(b, &a.ids, at)?;
     let totals: Vec<_> = views.iter().map(|v| v.comments.len()).collect();
@@ -51,6 +52,12 @@ pub(super) fn run(
         if total > 20 {
             text.push_str("\n  Consolidate current state with sd rescope; historical comments remain available.");
         }
+        let gates = output::gates_json(&view.seed, Some(now));
+        if gates["status"] == "unknown" || gates["gates"].as_array().is_some_and(|g| !g.is_empty())
+        {
+            text.push_str(&format!("\ngates: {gates}"));
+        }
+        row["gates"] = gates;
         let external = crate::blockers::display(b, &view.seed, at);
         if crate::blockers::has_metadata(&view.seed) {
             text.push_str(&format!("\nexternal blockers: {external}"));
@@ -66,11 +73,13 @@ mod tests {
     use super::*;
     use crate::{backend::Ctx, engine::CreateReq, quipu_backend::QuipuBackend};
 
+    const NOW: &str = "2026-01-01T00:00:00Z";
+
     #[test]
     fn large_seed_is_bounded_and_all_comments_keeps_legacy_bytes() {
         let mut b = QuipuBackend::in_memory("https://example.org/project/test").unwrap();
         let ctx = Ctx {
-            now: "2026-01-01T00:00:00Z".into(),
+            now: NOW.into(),
             actor: "tester".into(),
             prefix: "test".into(),
             claims: Default::default(),
@@ -89,7 +98,7 @@ mod tests {
             comments_limit: None,
             all_comments: false,
         };
-        let bounded = run(&args, &b, None, true).unwrap();
+        let bounded = run(&args, &b, None, true, NOW).unwrap();
         let value: serde_json::Value = serde_json::from_str(&bounded.stdout).unwrap();
         assert_eq!(value[0]["comments"].as_array().unwrap().len(), 5);
         assert_eq!(
@@ -97,7 +106,7 @@ mod tests {
             json!({"count": 38, "chars": 38000})
         );
         assert!(bounded.stdout.len() < 13000);
-        assert!(run(&args, &b, None, false)
+        assert!(run(&args, &b, None, false, NOW)
             .unwrap()
             .stdout
             .contains("38 earlier comments (38000 chars) omitted; use --all-comments"));
@@ -105,15 +114,16 @@ mod tests {
         // The pre-window formatter emits full views plus blocker observations.
         let views = engine::show(&b, &args.ids, None).unwrap();
         let mut legacy_json = output::show_json(&views);
+        legacy_json[0]["gates"] = output::gates_json(&views[0].seed, Some(NOW));
         legacy_json[0]["external_blockers"] = crate::blockers::display(&b, &views[0].seed, None);
         let legacy_text = format!("{}\n  Consolidate current state with sd rescope; historical comments remain available.", output::view_text(&views[0]));
         args.all_comments = true;
         assert_eq!(
-            run(&args, &b, None, true).unwrap().stdout.as_bytes(),
+            run(&args, &b, None, true, NOW).unwrap().stdout.as_bytes(),
             legacy_json.to_string().as_bytes()
         );
         assert_eq!(
-            run(&args, &b, None, false).unwrap().stdout.as_bytes(),
+            run(&args, &b, None, false, NOW).unwrap().stdout.as_bytes(),
             legacy_text.as_bytes()
         );
     }

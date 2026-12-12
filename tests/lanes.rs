@@ -491,9 +491,13 @@ fn now_holds_two_per_assignee_and_refuses_the_third_with_dispositions() {
 }
 
 #[test]
-fn later_is_capped_at_150_by_default_and_the_hint_names_dispositions() {
+fn later_is_uncapped_by_default_but_explicit_caps_still_apply() {
     let mut b = backend();
-    assert_eq!(seeds::model::lane_cap("later"), Some(150));
+    assert_eq!(seeds::model::lane_cap("later"), None);
+    assert_eq!(seeds::model::lane_cap("now"), Some(10));
+    assert_eq!(seeds::model::lane_cap("next"), Some(40));
+    fill(&mut b, "later", 151, 1);
+    let mut b = backend();
     board_caps(&mut b, &["later=3"]);
     fill(&mut b, "later", 3, 1);
     let extra = mk(&mut b, "fourth", 200);

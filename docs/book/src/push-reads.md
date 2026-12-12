@@ -83,6 +83,15 @@ against the proof budget. Configured head reads do not silently fall back to
 primary polling; the one exception is explicit and documented below
 (closed-inclusive lists go to the primary). Other board bindings refuse rather than reuse this projection.
 
+When a validated reader reply exceeds `max_freshness_ms` only after the
+client charges the full round trip, the client records a warning and retries
+once through the same admitted reader. If the second valid reply also exceeds
+the cap, it returns that read with both measured warnings. Warnings include the
+cap, reader bound, wait, and source/local transactions; the returned read still
+reports its measured freshness. JSON stdout is unchanged. Binding mismatches,
+invalid packets, transport failures and reader refusals still fail; this retry
+never polls the primary or accepts an unproved projection.
+
 ### Waiting for freshness
 
 A read that arrives without freshness headroom waits for a new proof instead
@@ -104,7 +113,10 @@ the client charges its bound plus only the rest of its round trip against
 `max_freshness_ms` (aegis-az3d.2). The hold is timed from when the reader
 accepts the connection, so work the reader did earlier in the same pass is
 never counted. A read that did not park reports no hold and is charged its
-whole round trip, as before.
+whole round trip. Its reported bound is measured at render start, so the
+client charges rendering exactly once. The reader still checks the bound after
+rendering against the same cap before sending a successful reply. Older readers
+that report a post-render bound without a hold remain conservatively charged.
 
 The reader waits a caller's `read_park_ms` only up to its own. A caller that
 sends none waits the default, so a reader configured longer cannot outlast
@@ -156,6 +168,27 @@ reader's pages land in swap and reads slow down, the cause is host swap
 pressure, so keep the service out of swap and size its memory cap for the
 replica held resident. Refreshing an aged bootstrap cut shortens the replay
 at start; it is not a fix for growth.
+
+### Freshness bound histograms
+
+The periodic reader metrics log exports `seeds_push_read_freshness_ms` in
+Prometheus histogram text format, with fixed `phase` and `outcome` labels.
+Outcomes are `ok` and `refused`. Phases are `send_to_receive`,
+`receive_to_reply`, and `total`. The two component sums equal the total bound:
+the first starts at the verified challenge send time and ends when its answer
+frame is parsed from the stream; the second includes the local frame queue,
+apply, proof age, and rendering through the reader's reply freshness check.
+Socket encoding/write time remains in the separate `send_ms` diagnostic.
+These observations do not claim source commit, server emission, or server
+queue timings: the stream does not carry those timestamps.
+
+Every read with an attributable verified bound increments the histograms,
+including refusals and fast reads. Reads without a verified bound cannot be
+timed and are counted by the existing refusal counters instead. Refusal details
+include `dominant_phase` (or `unknown` when no bound can be attributed).
+Histogram counts are cumulative since reader startup; finite buckets are
+10, 50, 100, 500, 1000, 2500, 5000, and 10000 milliseconds, plus infinity.
+The freshness cap and fail-closed behavior are unchanged.
 
 ### Bounded phase diagnostics
 
@@ -219,6 +252,26 @@ Other filters and attached stores keep their existing plans; missing-status
 probes, transaction-cut retries and the outer proof limit remain unchanged.
 Synthetic timing is not an installed freshness acceptance result.
 
+The text listing's hidden-kind footer selects only ask/ops candidates in both
+project graphs. It hydrates those candidates and, for readiness, their blocker
+targets and any parent chains needed by recursive filtering. Counts retain the
+model's exact filters and ephemeral precedence without hydrating visible board
+history or comments. Historical counts retain the temporal snapshot path.
+
+
+Current local selections constrained only by status read the type and status
+attribute indexes together instead of evaluating a SPARQL join. Missing and
+non-plain statuses retain their default `open` behavior; external custom statuses
+and multiple values still pass through the engine's exact filter after hydration.
+Attached stores and selections with other filters retain their existing plans.
+This reduces rendering cost inside the existing proof budget without extending
+the validity of a challenge or changing freshness checks. The signed replica
+qualification can be run with `cargo test -p seeds-ai --lib
+large_signed_replica_read_latency -- --ignored --nocapture`; it reports list and
+ready timings and the challenge count on warm reads, checks direct-read JSON
+parity, and refuses an expired proof. It uses disposable synthetic data and the
+shared signed applier, without a live HTTP service.
+
 `backend_remainder_ms` exposes backend time outside those boundaries, including
 unobserved backend implementations; zero phase times alone do not mean no work.
 `selection_shape_mask` records only filter presence, with bits 0 through 9 for
@@ -254,3 +307,43 @@ These observations do not change the IPC envelope, retry a refusal, or relax
 the maximum 5000 ms freshness bound. They are sampled diagnostics, not a count
 of every request or a correlated source-transaction trace. A natural observation
 on an installed build is required before attributing a production delay.
+
+### Opt-in JSON phase timer
+
+To investigate a slow live push read, run the client with
+`SEEDS_DEBUG_PHASES=1 sd --json list` (also works for `ready`, `show`, `blocked`,
+and `read-stream-query`). The reader and client must both support this option;
+restart the resident reader after upgrading. Older readers refuse the diagnostic
+request. There is no polling fallback. No setting on the reader is required.
+Unset the variable, or use any value other than `1`, to disable the timer.
+
+Each opted-in invocation writes exactly one additional JSON line to **client
+stderr**, even on refusal. Ordinary stdout, exit status, freshness checks and
+existing coarse diagnostics retain their contracts. Filter stderr by
+`type == "sd_push_read_phases"`; `version` is `1`, `failed` is a boolean,
+and the following fields are fractional milliseconds measured by monotonic clocks:
+
+| Field | Interval |
+| --- | --- |
+| `reach_reader_ms` | Entry to the push-read function through receipt of the reader's acceptance marker: config loading, argument encoding, connect, socket backlog and request decoding. |
+| `queue_wait_ms` | Accepted request to rendering, excluding the measured apply batches below. Includes parked proof wait, scheduling and other requests ahead of it. |
+| `catch_up_apply_ms` | Stream drain/apply batches while this request is parked; includes shared-applier verification. Replay before acceptance is included in `reach_reader_ms`. |
+| `snapshot_build_ms` | Building snapshots from decoded facts at the embedded backend's instrumented seams. |
+| `selection_ms` | Embedded selection query evaluation and selection decoding. |
+| `hydration_ms` | Reading/decoding selected facts, or whole-graph query/decoding on historical paths. |
+| `render_ms` | Reader render interval minus measured backend and initial proof phases: CLI parsing, engine work, formatting and remaining uninstrumented work. |
+| `proof_check_ms` | Initial reader progress/proof check, final reader budget check and client binding/freshness validation. |
+| `reply_transport_ms` | Reader's ready-to-send marker to the decoded reply: encoding, writes, transport, client decoding and scheduling. |
+| `total_ms` | Whole push-read function, including errors and local notices. |
+
+Unavailable phases are `null` (for example, a failed connection); measured seams
+that did no work are zero. Raw `read-stream-query` evaluation currently falls
+under `render_ms`, since it bypasses the embedded board selection/hydration
+seams. The phases describe elapsed time including descheduling, not CPU usage.
+Small marker/diagnostic overhead and bookkeeping mean their sum need not equal
+`total_ms`. Timers never alter proof budgets or grant authority.
+
+The disabled path creates no diagnostic timers, captures, JSON allocations,
+markers or extra wire fields. Existing backend observations and coarse logs
+continue as before. Diagnostic lines contain only fixed field names, numbers and
+booleans; no query text, item values, source bindings or credentials are logged.

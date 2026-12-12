@@ -631,6 +631,13 @@ fn a_gate_lapses_back_to_ready_and_announces_it_exactly_once() {
     );
     blockers::engine::gate(&mut b, &ctx(2), &id, "lead", "sign-off", Some(&ctx(10).now)).unwrap();
     let seed = b.snapshot(None).unwrap().get(&id).unwrap().clone();
+    let active = seeds::output::gates_json(&seed, Some(&ctx(5).now));
+    assert_eq!(active["gates"][0]["state"], "active");
+    assert_eq!(active["gates"][0]["who"], "lead");
+    assert_eq!(active["gates"][0]["reason"], "sign-off");
+    let lapsed = seeds::output::gates_json(&seed, Some(&ctx(10).now));
+    assert_eq!(lapsed["gates"][0]["state"], "lapsed");
+    assert_eq!(active["gates"][0]["recheck_at"], ctx(10).now);
     assert_eq!(seed.status, "blocked");
     assert!(!ready_ids(&b, 5).contains(&id));
     let blocked = |b: &QuipuBackend, n: u32, lapsed: bool| {
@@ -6286,4 +6293,97 @@ fn overseer_unlinked_ask_still_requires_default_and_expiry_atomically() {
         assert_eq!(after.tx, before.tx);
         assert_eq!(after.seeds, before.seeds);
     }
+}
+
+#[test]
+fn create_closed_is_atomic_and_never_ready() {
+    struct Observed {
+        inner: QuipuBackend,
+        writes: usize,
+    }
+    impl Backend for Observed {
+        fn snapshot(&self, at: Option<u64>) -> seeds::error::Result<seeds::model::Snapshot> {
+            self.inner.snapshot(at)
+        }
+        fn ready_ids(&self, at: Option<u64>) -> seeds::error::Result<Vec<String>> {
+            self.inner.ready_ids(at)
+        }
+        fn claims_of(&self, id: &str) -> seeds::error::Result<Vec<(u64, seeds::backend::Claims)>> {
+            self.inner.claims_of(id)
+        }
+        fn commit(&mut self, batch: &WriteBatch, ctx: &Ctx) -> seeds::error::Result<u64> {
+            self.writes += 1;
+            assert_eq!(batch.seeds.len(), 1);
+            assert_eq!(batch.seeds[0].seed.status, "closed");
+            self.inner.commit(batch, ctx)
+        }
+    }
+    let mut b = Observed {
+        inner: backend(),
+        writes: 0,
+    };
+    let (seed, tx) = engine::create(
+        &mut b,
+        &ctx(1),
+        &CreateReq {
+            title: "Completed result".into(),
+            status: Some("closed".into()),
+            reason: Some("Result recorded".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(b.writes, 1);
+    assert_eq!(seed.closed_at.as_deref(), Some(seed.created_at.as_str()));
+    assert_eq!(seed.close_reason.as_deref(), Some("Result recorded"));
+    assert_eq!(seed.outcome.as_deref(), Some("done"));
+    assert!(!b
+        .snapshot(Some(tx - 1))
+        .unwrap()
+        .seeds
+        .contains_key(&seed.id));
+    assert_eq!(
+        b.snapshot(Some(tx)).unwrap().get(&seed.id).unwrap().status,
+        "closed"
+    );
+    assert!(engine::ready(&b, &ctx(2), &ReadyReq::default(), None)
+        .unwrap()
+        .issues
+        .is_empty());
+}
+
+#[test]
+fn create_closed_invalid_input_writes_nothing_and_default_still_opens() {
+    let mut b = backend();
+    for (status, reason) in [
+        ("closed", None),
+        ("closed", Some("   ")),
+        ("unknown", Some("done")),
+    ] {
+        let err = engine::create(
+            &mut b,
+            &ctx(1),
+            &CreateReq {
+                title: "Rejected result".into(),
+                status: Some(status.into()),
+                reason: reason.map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Usage);
+        assert!(b.snapshot(None).unwrap().seeds.is_empty());
+    }
+    let (seed, _) = engine::create(
+        &mut b,
+        &ctx(2),
+        &CreateReq {
+            title: "Ordinary work".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(seed.status, "open");
+    assert!(seed.closed_at.is_none());
+    assert!(seed.close_reason.is_none());
 }

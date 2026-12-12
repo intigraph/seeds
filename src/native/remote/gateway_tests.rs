@@ -361,8 +361,17 @@ fn external_status_changes_never_hide_default_open_items() {
     check(&store, 1, "external irregular status");
 }
 
+fn assert_declared_read_agent(request: &str) {
+    let expected = crate::native::provenance::declared_agent_from(|key| std::env::var(key).ok())
+        .map(|agent| agent.to_ascii_lowercase());
+    let actual = request
+        .lines()
+        .find_map(|line| line.strip_prefix("x-quipu-agent: ").map(str::trim));
+    assert_eq!(actual, expected.as_deref(), "{request}");
+}
+
 #[test]
-fn signed_identity_checks_binding_and_never_sends_declared_actor() {
+fn signed_identity_checks_binding_and_preserves_declared_attribution() {
     for mutation in [
         "valid",
         "wrong_key",
@@ -449,7 +458,11 @@ fn signed_identity_checks_binding_and_never_sends_declared_actor() {
         assert!(requests[2].starts_with("post /identity "));
         for (index, request) in requests.into_iter().enumerate().skip(1) {
             assert_eq!(request.contains("x-quipu-attestation:"), index != 1);
-            assert!(!request.contains("x-quipu-agent:"));
+            if index == 1 {
+                assert_declared_read_agent(&request);
+            } else {
+                assert!(!request.contains("x-quipu-agent:"));
+            }
             assert!(!request.contains("x-quipu-session:"));
             assert!(!request.contains("authorization:"));
         }
@@ -552,7 +565,7 @@ fn an_unusable_stats_refuses_before_anything_is_signed() {
 
 #[test]
 fn lost_message_response_resolves_original_binding_without_replaying_update() {
-    use crate::message::{binding_graph, message_id, window_graph, Message};
+    use crate::message::{message_id, window_graph, Message};
     let graph = "https://example.org/project/mail";
     let first_at = "2026-11-01T23:59:59Z";
     let retry_at = "2026-11-02T00:00:01Z";
@@ -569,11 +582,6 @@ fn lost_message_response_resolves_original_binding_without_replaying_update() {
     };
     let old = window_graph(graph, first_at).unwrap();
     let new = window_graph(graph, retry_at).unwrap();
-    let bg = binding_graph(graph);
-    let graphs =
-        json!({"graphs":[{"iri":new},{"iri":provenance_graph(&new)},{"iri":bg}]}).to_string();
-    let binding =
-        json!({"results":{"bindings":[{"window":{"type":"uri","value":old}}]}}).to_string();
     let facts: Vec<_> = original
         .facts()
         .into_iter()
@@ -586,21 +594,14 @@ fn lost_message_response_resolves_original_binding_without_replaying_update() {
                 }
                 _ => panic!("unexpected fixture fact"),
             };
-            json!({"p":{"type":"uri","value":p},"o":value})
+            json!({"window":{"type":"uri","value":old},"p":{"type":"uri","value":p},"o":value})
         })
         .collect();
     let body = json!({"results":{"bindings":facts}}).to_string();
     for outcome in ["present", "absent", "unreadable"] {
-        let mut replies = vec![
-            (200, "ok"),
-            (200, Box::leak(graphs.clone().into_boxed_str()) as &str),
-            (502, "lost"),
-        ];
+        let mut replies = vec![(200, "ok"), (502, "lost")];
         match outcome {
-            "present" => replies.extend([
-                (200, Box::leak(binding.clone().into_boxed_str()) as &str),
-                (200, Box::leak(body.clone().into_boxed_str()) as &str),
-            ]),
+            "present" => replies.extend([(200, Box::leak(body.clone().into_boxed_str()) as &str)]),
             "absent" => replies.push((200, r#"{"results":{"bindings":[]}}"#)),
             _ => replies.push((408, "unreadable")),
         }
@@ -628,9 +629,9 @@ fn lost_message_response_resolves_original_binding_without_replaying_update() {
                 .count(),
             1
         );
-        assert!(requests[3].contains("message-bindings"));
+        assert!(requests[2].contains("message-bindings"));
         if outcome == "present" {
-            assert!(requests[4].contains("2026-W44"));
+            assert!(requests[2].contains("OPTIONAL"));
         }
     }
 }
@@ -710,7 +711,7 @@ fn signed_reads_declare_source_and_operation_but_never_the_actor() {
             request.contains(&format!("x-quipu-operation: {operation}\r\n")),
             "{request}"
         );
-        assert!(!request.contains("x-quipu-agent:"), "{request}");
+        assert_declared_read_agent(request);
         assert!(!request.contains("x-quipu-session:"), "{request}");
         assert!(!request.contains("authorization:"), "{request}");
     }
@@ -749,4 +750,72 @@ fn remote_lane_cap_graph_refuses_a_truncated_or_oversized_read() {
     let caps = backend.lane_cap_graph().unwrap();
     assert_eq!(caps.get("later"), Some(&150));
     worker.join().unwrap();
+}
+
+#[test]
+fn directive_rank_negotiates_the_decodable_wire_format() {
+    const STANDARD: &str = r#"{"results":{"bindings":[{"kind":{"type":"literal","value":"signal"},"source":{"type":"literal","value":"label"},"target":{"type":"literal","value":"https://seeds.local/item/control"}}]}}"#;
+    const DEFAULT: &str = r#"{"rows":[{"kind":"signal","source":"label","target":"https://seeds.local/item/control"}],"count":1,"truncated":false}"#;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        for step in 0..2 {
+            let (stream, _) = crate::native::test_tcp::accept_until(
+                &listener,
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+                || false,
+            )
+            .unwrap()
+            .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut headers = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                headers.push_str(&line);
+            }
+            let mut payload = vec![0; length];
+            reader.read_exact(&mut payload).unwrap();
+            let headers = headers.to_ascii_lowercase();
+            let body = if step == 0 {
+                "ok"
+            } else if headers.contains("accept: application/sparql-results+json\r\n") {
+                STANDARD
+            } else {
+                DEFAULT
+            };
+            captured.push(headers);
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        captured
+    });
+    let backend = RemoteBackend::connect(&base, "urn:fixture", None, None, &[]).unwrap();
+    let result = backend.directive_rank_evidence();
+    let requests = worker.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(result.unwrap().unwrap().targets.contains("control"));
+    assert!(requests[1].contains("accept: application/sparql-results+json\r\n"));
+}
+
+#[test]
+fn directive_rank_refusals_make_one_attempt_without_replaying() {
+    for code in [400, 403, 408, 500] {
+        let (base, worker) = server(vec![(200, "ok"), (code, "refused")]);
+        let backend = RemoteBackend::connect(&base, "urn:fixture", None, None, &[]).unwrap();
+        assert!(backend.directive_rank_evidence().is_err());
+        assert_eq!(worker.join().unwrap().len(), 2);
+    }
 }

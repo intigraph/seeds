@@ -1340,7 +1340,7 @@ fn a_mapped_verb_honours_a_trailing_json_flag() {
 
 #[cfg(unix)]
 #[test]
-fn routed_history_refuses_before_connection_in_text_and_json() {
+fn routed_history_refuses_unless_the_server_admits_it_in_text_and_json() {
     let sb = Sandbox::new("routed-history");
     let project = "urn:fixture:project";
     let profile = sb.root.join("owner-profile.json");
@@ -1365,8 +1365,10 @@ fn routed_history_refuses_before_connection_in_text_and_json() {
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o600)).unwrap();
-    // This explicit route selection must refuse even when its owner cannot
-    // answer. No response (failed or successful) determines routed mode.
+    // Routed history needs a server that admits owner-qualified history. An
+    // owner that cannot answer is not admitted: the explicit refusal stands,
+    // and no failure falls back to legacy history (--retained-facts refuses
+    // before any request).
     for flags in [vec![], vec!["--json"], vec!["--retained-facts", "--json"]] {
         let mut args = vec![
             "--quipu",
@@ -1395,6 +1397,12 @@ fn routed_history_refuses_before_connection_in_text_and_json() {
                 "history_unsupported_routed"
             );
             assert!(value.get("versions").is_none());
+            // An unreachable owner names why it was not admitted; the
+            // pre-request --retained-facts refusal has nothing to name.
+            assert_eq!(
+                value["error"]["details"]["capability"].is_string(),
+                !args.contains(&"--retained-facts")
+            );
             assert!(value["error"]["details"]["legacy_command"]
                 .as_str()
                 .unwrap()
@@ -2157,6 +2165,29 @@ fn create_takes_an_initial_status_or_a_defer_date() {
         (Some("deferred"), Some("2099-01-01"))
     );
     assert_eq!(code(&sb.run(&["create", "x", "--status", "closed"])), 2);
+    let closed = sb.json(&[
+        "create",
+        "completed result",
+        "--status",
+        "closed",
+        "--reason",
+        "Recorded",
+    ]);
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["closed_at"], closed["created_at"]);
+    assert_eq!(closed["close_reason"], "Recorded");
+    let ready = sb.json(&["ready"]);
+    assert!(!ready
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == closed["id"]));
+    assert_eq!(
+        code(&sb.run(&["create", "invalid status", "--status", "unknown"])),
+        2
+    );
+    assert!(sb.ok(&["create", "--help"]).contains("--reason"));
+
     assert_eq!(
         code(&sb.run(&["create", "x", "--status", "open", "--defer", "+1d"])),
         2
@@ -3186,7 +3217,6 @@ impl SlowSearchServer {
         let health = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (seen, halt) = (health.clone(), stop.clone());
-        let delayed_queries = Arc::new(AtomicUsize::new(0));
         let thread = std::thread::spawn(move || {
             while !halt.load(Ordering::SeqCst) {
                 let Some((mut stream, _)) = test_tcp::accept_until(
@@ -3198,7 +3228,6 @@ impl SlowSearchServer {
                     break;
                 };
                 let seen = seen.clone();
-                let delayed_queries = delayed_queries.clone();
                 std::thread::spawn(move || {
                     stream
                         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -3224,6 +3253,7 @@ impl SlowSearchServer {
                         })
                         .unwrap_or(0);
                     let health_request = header.starts_with("GET /health ");
+                    let projection_request = header.starts_with("POST /projections ");
                     let substring_contract = header.lines().any(|line| {
                         line.split_once(':').is_some_and(|(name, value)| {
                             name.eq_ignore_ascii_case("x-quipu-require-substring")
@@ -3234,17 +3264,20 @@ impl SlowSearchServer {
                     stream.read_exact(&mut bytes[header_end..]).unwrap();
                     let response = if health_request {
                         seen.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_secs(19));
                         serde_json::json!({"status":"ok"})
+                    } else if projection_request {
+                        // No projections are configured in this slow-query
+                        // fixture. Info must retain its normalized fallback.
+                        serde_json::json!({"declared":[]})
                     } else {
                         let request: Value = serde_json::from_slice(&bytes[header_end..]).unwrap();
                         let query = request["query"].as_str().unwrap();
-                        if delayed_queries.fetch_add(1, Ordering::SeqCst) < 4 {
-                            // Keep the initial peers admitted across the 30s
-                            // fence, independent of the number of vocabulary
-                            // probes. Each request stays below transport timeout.
-                            std::thread::sleep(std::time::Duration::from_secs(19));
-                        }
                         if query.starts_with("SELECT ?probe WHERE") {
+                            // Health and provenance together hold admission past
+                            // the 30s fence. Keep each request below its transport
+                            // timeout and search itself within its total deadline.
+                            std::thread::sleep(std::time::Duration::from_secs(19));
                             serde_json::json!({"results":{"bindings":[{"probe":{"type":"literal","value":"complete"}}]}})
                         } else if substring_contract && query.trim() == "ASK {}" {
                             serde_json::json!({"boolean":true})
@@ -4475,4 +4508,100 @@ fn comment_fence_counts_unicode_characters_and_honors_config() {
     let lowered = s.run(&["comments", "add", id, "again"]);
     assert!(lowered.status.success());
     assert!(String::from_utf8_lossy(&lowered.stderr).contains("4 comments (20002 chars)"));
+}
+
+#[test]
+fn search_terms_any_order_phrases_and_any() {
+    let sb = Sandbox::new("search-terms");
+    sb.ok(&["init", "--prefix", "terms"]);
+    let seed = sb.json(&[
+        "create",
+        "Ephemeral agent name pool: Jurassic dinosaur names lists",
+        "--description",
+        "shared roster",
+    ]);
+    let id = seed["id"].as_str().unwrap();
+    for query in [
+        "ephemeral name jurassic",
+        "name pool dinosaur",
+        "lists name agent",
+        "JURASSIC EPHEMERAL",
+        "roster dinosaur",
+        "\"dinosaur names\"",
+        "\"dinosaur names\" ephemeral",
+    ] {
+        assert_eq!(ids(&sb.json(&["search", query])), vec![id], "{query}");
+    }
+    assert_eq!(sb.json(&["search", "\"names dinosaur\""])["total"], 0);
+    assert_eq!(sb.json(&["search", "jurassic missing"])["total"], 0);
+    assert_eq!(
+        ids(&sb.json(&["search", "jurassic missing", "--any"])),
+        vec![id]
+    );
+    let zero = sb.ok(&["search", "absent missing"]);
+    assert!(
+        zero.contains("terms tried: [\"absent\", \"missing\"]"),
+        "{zero}"
+    );
+    assert!(zero.contains("searched: title+description"), "{zero}");
+    let zero = sb.ok(&["search", "absent missing", "--full"]);
+    assert!(zero.contains("terms tried:"), "{zero}");
+    assert!(
+        zero.contains("IDs, titles, descriptions and comments"),
+        "{zero}"
+    );
+    assert!(!sb.run(&["search", "\"unfinished"]).status.success());
+    assert!(!sb.run(&["search", "\"\""]).status.success());
+}
+
+#[test]
+fn a_repo_label_is_checked_and_a_work_seed_without_one_is_advised() {
+    let sb = Sandbox::new("repo-label");
+    let err = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+
+    // A task with no repo label is written, with one advisory line.
+    let o = sb.run(&["create", "Fix the parser", "-t", "task", "--silent"]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let id = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let advice = err(&o);
+    assert_eq!(advice.matches("names no repository").count(), 1, "{advice}");
+    assert!(
+        advice.contains(&format!("sd label add {id} repo:<owner>/<name>")),
+        "{advice}"
+    );
+
+    // --json is unchanged: the advisory goes to stderr only.
+    let o = sb.run(&["create", "Add a flag", "-t", "feature", "--json"]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    serde_json::from_slice::<Value>(&o.stdout).expect("stdout stays JSON");
+    assert!(err(&o).contains("names no repository"), "{}", err(&o));
+
+    // A well-formed repo label, or a type that is not work, gets no advisory.
+    let o = sb.run(&[
+        "create",
+        "Fix the lexer",
+        "-t",
+        "bug",
+        "-l",
+        "repo:scbrown/seeds",
+        "--silent",
+    ]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(!err(&o).contains("names no repository"), "{}", err(&o));
+    let o = sb.run(&["create", "Plan the quarter", "-t", "epic", "--silent"]);
+    assert!(!err(&o).contains("names no repository"), "{}", err(&o));
+
+    // A malformed repo label is refused on create, add and rename; nothing is written.
+    let before = ids(&sb.json(&["list"])).len();
+    let o = sb.run(&["create", "Bad repo", "-l", "repo:seeds"]);
+    assert_eq!(code(&o), 5, "{}", err(&o));
+    assert!(err(&o).contains("repo:<owner>/<name>"), "{}", err(&o));
+    assert_eq!(ids(&sb.json(&["list"])).len(), before);
+    let o = sb.run(&["label", "add", &id, "repo:scbrown/seeds/extra"]);
+    assert_eq!(code(&o), 5, "{}", err(&o));
+    assert!(err(&o).contains("repo:<owner>/<name>"), "{}", err(&o));
+    sb.ok(&["label", "add", &id, "infra"]);
+    let o = sb.run(&["label", "rename", "infra", "repo:infra"]);
+    assert_eq!(code(&o), 5, "{}", err(&o));
+    sb.ok(&["label", "add", &id, "repo:scbrown/seeds"]);
 }

@@ -65,6 +65,7 @@ pub struct Outcome {
 
 /// Run a parsed command against the configuration in the environment.
 mod mini;
+mod mini_live;
 
 pub fn run(cli: &Cli) -> Outcome {
     if cli.mini.is_some() {
@@ -1285,25 +1286,31 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
         return ask_native::run(cli, cfg, args);
     }
     // Route selection is configuration, not a conclusion drawn from an HTTP
-    // error. Refuse before connecting, retained-fact access or local fallback.
-    if let Command::History { id, .. } = &cli.command {
-        if std::env::var_os("SEEDS_GRAPH_SET_PROFILE").is_some() {
-            // An explicit legacy read, never a fallback after a routed failure.
-            // Require both coordinates so an unset variable cannot select a
-            // default store or the routed project's graph by accident.
-            let command = format!(
-                "env -u SEEDS_GRAPH_SET_PROFILE sd --quipu \"${{SEEDS_LEGACY_QUIPU_URL:?set the legacy Quipu URL}}\" --graph \"${{SEEDS_LEGACY_GRAPH:?set the legacy graph IRI}}\" history -- {}",
-                attest::sh_quote(id),
-            );
-            return Err(SdError::usage(format!(
-                "history is not available on routed projects yet; read pre-cutover history from the legacy store with: {command}"
-            ))
-            .with_details(serde_json::json!({
-                "code": "history_unsupported_routed",
-                "legacy_command": command,
-            })));
+    // error: a routed project never falls back to legacy history. Its server
+    // must admit owner-qualified history; anything short of that admission
+    // (unreachable, legacy-only, wrong owner) keeps the explicit refusal.
+    let routed_history = match &cli.command {
+        Command::History {
+            id, retained_facts, ..
+        } if std::env::var_os("SEEDS_GRAPH_SET_PROFILE").is_some() => {
+            if *retained_facts || !matches!(cfg.location, Location::Url(_)) {
+                return Err(routed_history_refusal(id, None));
+            }
+            // A profile this user cannot read can never be admitted: refuse
+            // before any request rather than contacting the routed server.
+            let profile = std::env::var_os("SEEDS_GRAPH_SET_PROFILE").unwrap_or_default();
+            let readable = std::fs::read(&profile)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .is_some_and(|v| v.is_object());
+            if !readable {
+                return Err(routed_history_refusal(id, None));
+            }
+            result::take_routed_history();
+            Some(id.clone())
         }
-    }
+        _ => None,
+    };
     transfer::validate_selection(&cli.command)?;
     retained_history_cli::validate(cli, cfg)?;
     // Admit before opening the backend: even connection/provenance reads
@@ -1396,8 +1403,64 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
             ))
         }
         Location::Store(path) => run_local(cli, cfg, &ctx, path),
-    }?;
+    };
+    let o = match routed_history {
+        Some(id) if !result::take_routed_history() => {
+            o.map_err(|e| routed_history_refusal(&id, Some(&e)))?
+        }
+        _ => o?,
+    };
     Ok(with_notes(o, note.into_iter().collect()))
+}
+
+/// Routed history this server did not admit: name the legacy read instead.
+/// An explicit legacy read, never a fallback after a routed failure.
+/// Require both coordinates so an unset variable cannot select a
+/// default store or the routed project's graph by accident.
+fn legacy_history_command(id: &str) -> String {
+    format!(
+        "env -u SEEDS_GRAPH_SET_PROFILE sd --quipu \"${{SEEDS_LEGACY_QUIPU_URL:?set the legacy Quipu URL}}\" --graph \"${{SEEDS_LEGACY_GRAPH:?set the legacy graph IRI}}\" history -- {}",
+        attest::sh_quote(id),
+    )
+}
+
+/// Admitted routed history whose earliest owner version is above revision 1:
+/// the seed was migrated at cutover and its earlier versions are only in the
+/// legacy store. Refuse explicitly (never print the routed part as every
+/// version); any other history failure is returned unchanged.
+fn routed_precutover_refusal(id: &str, e: SdError) -> SdError {
+    let Some(earliest) = e
+        .details
+        .as_ref()
+        .filter(|d| d["code"] == "history_earliest_version_not_initial")
+        .and_then(|d| d["earliest_revision"].as_u64())
+    else {
+        return e;
+    };
+    let command = legacy_history_command(id);
+    SdError::usage(format!(
+        "{id} was migrated to this routed owner at revision {earliest}; its earlier versions are only in the pre-cutover legacy store. Read them with: {command}"
+    ))
+    .with_details(serde_json::json!({
+        "code": "history_precutover_routed",
+        "earliest_routed_revision": earliest,
+        "legacy_command": command,
+    }))
+}
+
+fn routed_history_refusal(id: &str, capability: Option<&SdError>) -> SdError {
+    let command = legacy_history_command(id);
+    let mut details = serde_json::json!({
+        "code": "history_unsupported_routed",
+        "legacy_command": command,
+    });
+    if let Some(e) = capability {
+        details["capability"] = serde_json::json!(e.to_string());
+    }
+    SdError::usage(format!(
+        "history is not available on routed projects yet; read pre-cutover history from the legacy store with: {command}"
+    ))
+    .with_details(details)
 }
 
 /// The bearer for writes to `url`, if one is configured AND may go there: a
@@ -2935,11 +2998,15 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                     .collect::<Vec<_>>()
                     .join("\n")
             };
+            let advice = seeds
+                .iter()
+                .filter_map(|s| crate::repo_label::advisory(&s.id, &s.issue_type, &s.labels))
+                .collect();
             Ok(ok(
                 json,
                 output::with_tx(output::seeds_json(&seeds), (!a.dry_run).then_some(tx)),
                 text,
-                vec![],
+                advice,
             ))
         }
         Command::Create(a) => {
@@ -2987,6 +3054,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                 step: a.step.clone(),
                 visit: a.visit,
                 status: a.status.clone(),
+                reason: a.reason.clone(),
                 defer: a.defer.clone(),
                 dry_run: a.dry_run,
             };
@@ -3037,6 +3105,9 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             };
             let directive = intake::finish_directive_hint(b, directive);
             if !(existed || a.silent) { hints.extend(directive); }
+            if !existed {
+                hints.extend(crate::repo_label::advisory(&seed.id, &seed.issue_type, &seed.labels));
+            }
             Ok(ok(json, output::with_tx(seed.to_json(), tx), text, hints))
         }
         Command::Q(a) => {
@@ -3062,7 +3133,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             Ok(ok(json, value, seed.id.clone(), hints))
         }
         Command::Show(a) => {
-            show::run(a, b, at, json)
+            show::run(a, b, at, json, &ctx.now)
         }
         Command::List(a) => {
             let req = engine::ListReq {
@@ -3112,7 +3183,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             };
             if !json && cli.format.as_deref() != Some("csv") && req.filter.issue_type.is_none() {
                 // The footer is advisory: a failed count warns and never fails the listing.
-                match engine::hidden_kind_count(b, &engine::HiddenKindReq::List(req.clone()), at) {
+                match engine::hidden_kind_count(&measured, &engine::HiddenKindReq::List(req.clone()), at) {
                     Ok(n) if n > 0 => text.push_str(&format!("\n{n} asks/ops hidden (-t ask to show)")),
                     Ok(_) => {}
                     Err(e) => warnings.push(format!("hidden asks/ops count unavailable: {e}")),
@@ -3167,6 +3238,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
         Command::Search(a) => {
             let req = engine::SearchReq {
                 query: a.query.clone(),
+                any: a.any,
                 full: a.full,
                 filter: Filter {
                     status: a.status.clone(),
@@ -3305,13 +3377,18 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             if at.is_some() {
                 return Err(SdError::usage("history lists every version; it takes no --at"));
             }
-            let entries = engine::history(b, id)?;
+            // A routed project's transactions are local to its owner.
+            let owner = b.routed_history_owner()?;
+            let entries = match engine::history(b, id) {
+                Err(e) if owner.is_some() => return Err(routed_precutover_refusal(id, e)),
+                other => other?,
+            };
             // wu's triage ruling: history NAMES its meaning, because br's verb of
             // the same name manages local backup files.
             let meaning = "transaction history: every version of the seed in quipu, \
                            with the tx that wrote it (read any one with --at <tx>); \
                            not br's local backup files";
-            let value = serde_json::json!({
+            let mut value = serde_json::json!({
                 "meaning": meaning,
                 "id": id,
                 "versions": entries.iter().map(|e| {
@@ -3330,6 +3407,10 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                     o
                 }).collect::<Vec<_>>(),
             });
+            if let Some(owner) = owner {
+                // Each version's tx is this owner's local_tx.
+                value["owner"] = owner;
+            }
             let mut lines = vec![format!("{id}: {meaning}")];
             for e in &entries {
                 lines.push(format!(
@@ -4790,13 +4871,7 @@ fn msg(
             let window = window_graph(&graph, &sent_at).ok_or_else(|| {
                 SdError::failed(format!("the clock {sent_at:?} is not a valid instant"))
             })?;
-            let (written, tx) = b.message_send(ctx, &window, &m, "sd msg send")?;
-            // The key may already belong to a prior week. Never print the retry's
-            // proposed recipient/time/window as though those were the receipt.
-            let (window, m) = b.message_receipt(&m.id)?.ok_or_else(|| {
-                SdError::new(crate::error::ErrorKind::Indeterminate,
-                    "message write returned without a readable delivery binding; do not assume delivery")
-            })?;
+            let (written, tx, window, m) = b.message_deliver(ctx, &window, &m, "sd msg send")?;
             let text = format!(
                 "{} {} to {} in {}{}",
                 if written { "sent" } else { "already sent" },
@@ -4867,6 +4942,41 @@ fn msg(
             // Preserve readable messages, but callers must detect omitted records.
             outcome.code = i32::from(incomplete);
             Ok(outcome)
+        }
+        MsgCommand::Inbox { to, limit, ttl } => {
+            let ttl =
+                ttl_of(ttl, false)?.ok_or_else(|| SdError::usage("inbox needs a finite TTL"))?;
+            let cutoff = crate::message::ttl_cutoff(&ctx.now, ttl)
+                .ok_or_else(|| SdError::usage("invalid inbox time scope"))?;
+            let selected = crate::message::windows_since(&graph, &ctx.now, &cutoff)
+                .ok_or_else(|| SdError::usage("invalid inbox windows"))?;
+            let inbox = b.message_inbox(&selected, to, Some(&cutoff), *limit)?;
+            let rows: Vec<_> = inbox
+                .messages
+                .iter()
+                .map(|(window, m)| {
+                    let mut row = view(m);
+                    row["window"] = serde_json::json!(window);
+                    row
+                })
+                .collect();
+            Ok(ok(
+                json,
+                serde_json::json!({"messages": rows, "total": inbox.total,
+                "returned": rows.len(), "has_more": inbox.total > rows.len(),
+                "windows": selected, "since": cutoff, "to": to}),
+                format!("{} of {} unread messages", rows.len(), inbox.total),
+                vec![],
+            ))
+        }
+        MsgCommand::Ack { id, to, window } => {
+            let marked = b.message_ack(ctx, window, id, to)?;
+            Ok(ok(
+                json,
+                serde_json::json!({"id": id, "marked": marked}),
+                format!("{id}: marked={marked}"),
+                vec![],
+            ))
         }
         MsgCommand::Count {
             to,

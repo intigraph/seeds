@@ -19,6 +19,8 @@ sd label list-all                       # every label, with counts
 - `list` and `list-all` include closed seeds, as br does.
 - A label is one non-empty word without a comma (labels are comma-separated
   in `create -l`).
+- A `repo:` label must be `repo:<owner>/<name>`; any other `repo:` form is
+  refused (see [create](create.md#the-repository-label)).
 
 **`--json`**: `add`/`remove` print `[{status, issue_id, label, tx}]`;
 `list` prints an array of strings; `list-all` prints `[{label, count}]`;

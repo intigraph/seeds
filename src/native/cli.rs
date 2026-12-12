@@ -54,6 +54,14 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "FILE", requires = "mini")]
     pub mini_descriptor: Option<std::path::PathBuf>,
 
+    /// Live mode: actionable writes go first to this local home store (the mini's registered home)
+    #[arg(long, global = true, value_name = "PATH", requires_all = ["mini", "mini_descriptor"])]
+    pub mini_home: Option<std::path::PathBuf>,
+
+    /// quipu executable live mode runs for `quipu mini status|merge|receipt` (default: quipu on PATH)
+    #[arg(long, global = true, value_name = "PATH", requires = "mini_home")]
+    pub mini_quipu: Option<std::path::PathBuf>,
+
     /// URL of a shared quipu server to use (overrides config)
     #[arg(long, global = true, value_name = "URL")]
     pub quipu: Option<String>,
@@ -626,7 +634,7 @@ pub struct CreateArgs {
     /// Criteria, Priority, Type, Assignee, Labels, Parent, Dependencies). br's --file
     #[arg(short = 'f', long = "file", value_name = "FILE", conflicts_with_all = [
         "title", "title_flag", "issue_type", "priority", "description", "status", "defer",
-        "description_file", "assignee", "owner", "labels", "parent", "deps", "workflow_run",
+        "description_file", "reason", "assignee", "owner", "labels", "parent", "deps", "workflow_run",
         "step", "visit", "acceptance_criteria", "external_ref", "due", "estimate", "slug",
         "agent_context", "ephemeral", "unblocks", "default", "expires_at", "new_despite", "because",
     ])]
@@ -654,9 +662,12 @@ pub struct CreateArgs {
     /// Description
     #[arg(short, long, visible_alias = "body")]
     pub description: Option<String>,
-    /// Initial status (open, in_progress, blocked or deferred; default open)
+    /// Initial status (open, in_progress, blocked, deferred or closed; default open)
     #[arg(short, long)]
     pub status: Option<String>,
+    /// Close reason (required with --status closed)
+    #[arg(long)]
+    pub reason: Option<String>,
     /// Defer until: +1d, tomorrow, YYYY-MM-DD, RFC 3339 (status deferred)
     #[arg(long)]
     pub defer: Option<String>,
@@ -831,8 +842,11 @@ pub struct ListArgs {
 /// `sd search`.
 #[derive(Debug, Args)]
 pub struct SearchArgs {
-    /// Text to find (case-insensitive)
+    /// Terms in any order; double quotes preserve literal phrases
     pub query: String,
+    /// Match any term instead of all terms
+    #[arg(long)]
+    pub any: bool,
     /// Search ids and comments too (single-flight admin read)
     #[arg(long)]
     pub full: bool,
@@ -860,7 +874,7 @@ pub struct SearchArgs {
     /// Include closed seeds
     #[arg(short, long)]
     pub all: bool,
-    /// Page size (default 50; 0 = all). The output says when it was cut short.
+    /// Page size (local: 50, 0 = all; remote: 20, maximum 100 matching identities)
     #[arg(long)]
     pub limit: Option<usize>,
     /// priority (default), priority,rank, created, updated, id or title
@@ -1595,6 +1609,25 @@ pub enum MsgCommand {
         #[arg(long, conflicts_with = "ttl")]
         include_expired: bool,
     },
+    /// Bounded unread recipient inbox with a total count
+    Inbox {
+        #[arg(long)]
+        to: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Live time scope (default: configured TTL); zero is not supported
+        #[arg(long)]
+        ttl: Option<String>,
+    },
+    /// Atomically acknowledge one message for its recipient
+    Ack {
+        id: String,
+        #[arg(long)]
+        to: String,
+        /// Exact window returned by the inbox or send receipt
+        #[arg(long)]
+        window: String,
+    },
     /// Count messages
     Count {
         /// Only messages to this recipient
@@ -1888,6 +1921,8 @@ impl Command {
                 MsgCommand::Count { .. } => "msg count",
                 MsgCommand::Show { .. } => "msg show",
                 MsgCommand::Read { .. } => "msg read",
+                MsgCommand::Inbox { .. } => "msg inbox",
+                MsgCommand::Ack { .. } => "msg ack",
             },
             Command::Label { command } => match command {
                 LabelCommand::Add { .. } => "label add",

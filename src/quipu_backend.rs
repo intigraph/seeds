@@ -141,6 +141,24 @@ impl QuipuBackend {
         })
     }
 
+    /// Wrap a writable store whose project graph already exists, without
+    /// creating graphs or installing shapes (a mini's registered home, whose
+    /// shape pins must not move).
+    pub fn existing(store: Store, graph_iri: &str) -> Result<Self> {
+        if store.committed_graph_id(graph_iri)?.is_none() {
+            return Err(SdError::refused(format!(
+                "graph {graph_iri} does not exist in this store; nothing was written"
+            )));
+        }
+        Ok(Self {
+            store: BackendStore::Owned(Box::new(store)),
+            graph_iri: graph_iri.to_string(),
+            writable: true,
+            lane_caps: Default::default(),
+            read_observer: None,
+        })
+    }
+
     /// Wrap a store opened read-only. [`Backend::commit`] refuses.
     pub fn read_only(store: Store, graph_iri: &str) -> Self {
         Self {
@@ -455,6 +473,31 @@ impl QuipuBackend {
     }
 }
 
+/// The statuses a hidden asks/ops count can include, as a selection superset
+/// (`None`: any status). A default listing never counts closed items, nor
+/// deferred ones unless asked; readiness counts only open, lapsed-blocked and
+/// deferred items. An explicit status filter or `--all` keeps every status.
+fn hidden_kind_statuses(req: &crate::engine::HiddenKindReq) -> (Option<BTreeSet<String>>, bool) {
+    match req {
+        crate::engine::HiddenKindReq::List(r) if r.filter.status.is_none() && !r.all => (
+            Some(
+                crate::model::STATUSES
+                    .iter()
+                    .filter(|s| **s != "closed" && (r.deferred || **s != "deferred"))
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            ),
+            // Statuses outside the known set are neither closed nor deferred.
+            true,
+        ),
+        crate::engine::HiddenKindReq::List(_) => (None, false),
+        crate::engine::HiddenKindReq::Ready(..) => (
+            Some(["open", "blocked", "deferred"].map(String::from).into()),
+            false,
+        ),
+    }
+}
+
 impl Backend for QuipuBackend {
     fn message_send(
         &mut self,
@@ -613,6 +656,17 @@ impl Backend for QuipuBackend {
             .filter(|m| m.id == id)
             .map(Some)
             .ok_or_else(|| SdError::failed(format!("message {id} in {window} is malformed")))
+    }
+
+    fn message_ack(&mut self, ctx: &Ctx, window: &str, id: &str, recipient: &str) -> Result<bool> {
+        crate::message::validate_ack(&self.graph_iri, window, id, recipient)?;
+        let Some(message) = self.message_in_window(window, id)? else {
+            return Ok(false);
+        };
+        if message.recipient != recipient {
+            return Ok(false);
+        }
+        self.message_mark_read(ctx, window, id)
     }
 
     fn message_mark_read(&mut self, ctx: &Ctx, window: &str, id: &str) -> Result<bool> {
@@ -814,6 +868,56 @@ impl Backend for QuipuBackend {
         true
     }
 
+    fn hidden_kind_count(&self, req: &crate::engine::HiddenKindReq) -> Result<Option<usize>> {
+        // Select only hidden kinds through bound patterns in both graphs.
+        // Hydrate the union after selection so ephemeral overlays retain the
+        // same precedence as a whole snapshot, including changed kinds.
+        //
+        // Narrow by status where the count cannot include a status: closed
+        // asks/ops accumulate without bound, and hydrating every one of them
+        // to print a footer dominated `sd list` on a large board. Each graph
+        // matches on its own status fact, so an item whose effective status
+        // is eligible is still selected from whichever graph supplies it; the
+        // oracle below reapplies every filter to the hydrated union.
+        let (statuses, other_statuses) = hidden_kind_statuses(req);
+        let mut subjects = BTreeSet::new();
+        for kind in ["ask", "ops"] {
+            let query = crate::backend::SeedQuery {
+                issue_type: Some(kind.into()),
+                statuses: statuses.clone(),
+                other_statuses,
+                ..Default::default()
+            };
+            let pattern = vocab::seed_query_pattern(&query)
+                .ok_or_else(|| SdError::failed("hidden kind has no query pattern"))?;
+            for graph in [&self.graph_iri, &vocab::ephemeral_graph(&self.graph_iri)] {
+                subjects.extend(self.subjects_matching(graph, &pattern)?);
+            }
+        }
+        let mut snap = self.snapshot_of(&subjects)?;
+        if let crate::engine::HiddenKindReq::Ready(ready, _) = req {
+            crate::engine::with_blocker_targets(self, &mut snap, &["open", "blocked", "deferred"])?;
+            if ready.recursive && ready.filter.parent.is_some() {
+                // Only ancestors of candidates can connect them to the root.
+                // Track attempted ids too: missing parents and cycles terminate.
+                let mut seen: BTreeSet<String> = snap.seeds.keys().cloned().collect();
+                loop {
+                    let parents: Vec<String> = snap
+                        .seeds
+                        .values()
+                        .filter_map(|s| s.parent.clone())
+                        .filter(|id| seen.insert(id.clone()))
+                        .collect();
+                    if parents.is_empty() {
+                        break;
+                    }
+                    crate::backend::merge_snapshots(&mut snap, self.snapshot_seeds(&parents)?);
+                }
+            }
+        }
+        crate::engine::hidden_kind_count_in(self, req, &snap, None).map(Some)
+    }
+
     /// The named seeds WITHOUT their comments, as the trait allows (a
     /// listing never prints them; `show` reads through `snapshot_items`,
     /// which keeps them): one bound subject read each instead of a comment
@@ -825,6 +929,24 @@ impl Backend for QuipuBackend {
     }
 
     fn snapshot_where(&self, q: &crate::backend::SeedQuery) -> Result<Snapshot> {
+        let mut other_filters = q.clone();
+        other_filters.statuses = None;
+        if self.store.attachments().is_empty() && other_filters.is_unconstrained() {
+            let probe_cut = self.store.transaction_head()?;
+            let ephemeral = vocab::ephemeral_graph(&self.graph_iri);
+            let mut subjects = self.status_subjects(&self.graph_iri, q)?;
+            subjects.extend(self.status_subjects(&ephemeral, q)?);
+            if probe_cut != self.store.transaction_head()? {
+                // Validate both graph reads together: an external writer can
+                // change the project while the ephemeral index is being read.
+                let Some(pattern) = vocab::seed_query_pattern(q) else {
+                    return self.snapshot(None);
+                };
+                subjects = self.subjects_matching(&self.graph_iri, &pattern)?;
+                subjects.extend(self.subjects_matching(&ephemeral, &pattern)?);
+            }
+            return self.snapshot_of(&subjects);
+        }
         // Labels turn the owner/status plan into repeated scoped joins. For
         // an otherwise simple owner/status selection, select that same status
         // superset and let the caller apply exact labels (the Backend contract).
@@ -1002,6 +1124,45 @@ impl Backend for QuipuBackend {
             n += crate::backend::legacy_count(graph, &counts)?;
         }
         Ok(n)
+    }
+
+    fn directive_rank_evidence(&self) -> Result<Option<crate::directive_rank::Evidence>> {
+        let result = query_temporal(
+            &self.store,
+            &crate::directive_rank::query(&self.graph_iri),
+            &Self::ctx(None)?,
+        )?;
+        let rows = result.rows();
+        if rows.len() > crate::directive_rank::MAX_ROWS {
+            return Err(SdError::failed("directive rank row bound"));
+        }
+        let mut evidence = crate::directive_rank::Evidence::default();
+        for row in rows {
+            let string = |key| match row.get(key) {
+                Some(Value::Str(v)) => Some(v.as_str()),
+                _ => None,
+            };
+            let (Some(kind), Some(source), Some(target)) =
+                (string("kind"), string("source"), string("target"))
+            else {
+                return Err(SdError::failed("directive rank malformed row"));
+            };
+            let Some(target) = crate::directive_rank::item_id(target) else {
+                continue;
+            };
+            match kind {
+                "signal" => {
+                    evidence.targets.insert(target);
+                }
+                "parent" => {
+                    if let Some(child) = crate::directive_rank::item_id(source) {
+                        evidence.parents.entry(child).or_default().insert(target);
+                    }
+                }
+                _ => return Err(SdError::failed("directive rank malformed kind")),
+            }
+        }
+        Ok(Some(evidence))
     }
 
     fn lane_cap_config(&self) -> crate::model::LaneCapSettings {

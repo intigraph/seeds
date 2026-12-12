@@ -15,3 +15,7 @@ site-url = "/seeds/"
 
 [output.html.search]
 enable = true
+
+# The page was renamed from its old "qpack" name; keep the published URL working.
+[output.html.redirect]
+"/qpack-sharing.html" = "pendant-sharing.html"

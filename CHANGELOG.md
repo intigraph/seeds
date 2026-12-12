@@ -4,6 +4,172 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.38.6] - 2026-12-11
+
+### Added
+
+- *(history)* Read owner-qualified history on routed projects (#459) ([7b48b5f](https://github.com/scbrown/seeds/commit/7b48b5f34469752747c8e8f300385027801d71fc))
+
+### Fixed
+
+- *(list)* Account the hidden-kind footer inside the list span (#461) ([9f00122](https://github.com/scbrown/seeds/commit/9f00122811cca7e820f5dccf73e4de56c21aafe5))
+- *(history)* Test the routed admission gate and refuse pre-cutover seeds (#462) ([fa631ef](https://github.com/scbrown/seeds/commit/fa631efb924f17c399c76c0deb25ad19910b27b2))
+
+### Added
+
+- *(history)* Read owner-qualified history on routed projects when the server admits it; keep the explicit refusal otherwise
+
+### Fixed
+
+- *(list)* Count the hidden asks/ops footer inside the list diagnostic span, so its reads no longer mark every span `phase_accounting_valid=false`; time `ready_ids` and `claims_of` there too
+- *(list)* The hidden asks/ops count reads only the statuses it can count, not every closed ask/ops item
+- *(history)* On a routed project, a seed migrated at cutover (earliest owner version above revision 1) now refuses explicitly with `history_precutover_routed` and the legacy read command, instead of a generic continuity error
+
+## [0.38.5] - 2026-12-11
+
+### Added
+
+- *(labels)* Check repo:<owner>/<name> labels and advise when a work seed has none (#456) ([3a30906](https://github.com/scbrown/seeds/commit/3a30906a06c2ff2f4aa2b1c0e9b7f742e1b9345c))
+
+## [0.38.4] - 2026-12-11
+
+### Testing
+
+- *(list)* Cover recursive footer counts through visible parents (#454) ([1f1d629](https://github.com/scbrown/seeds/commit/1f1d629ffc72162d85746fc9332079ce08f5127e))
+
+## [0.38.3] - 2026-12-11
+
+### Testing
+
+- *(show)* Verify isolated decision gate presentation (#452) ([9cdf039](https://github.com/scbrown/seeds/commit/9cdf039b35a66da4831cc0c32dbbe75d87c4c96f))
+
+## [0.38.2] - 2026-12-11
+
+### Perf
+
+- *(search)* Validate text matches with correlated existence checks (#450) ([7fb45e0](https://github.com/scbrown/seeds/commit/7fb45e03b566dc58b3cefd9669c3af86ff4929fc))
+
+## [0.38.1] - 2026-12-10
+
+### Perf
+
+- *(inbox)* Bind the recipient before expanding message facts (#448) ([7acd2d5](https://github.com/scbrown/seeds/commit/7acd2d553c554b0737d6d513e44514cd9db42145))
+
+## [0.38.0] - 2026-12-10
+
+### Testing
+
+- *(create)* Complete backend observation adapter (#446) ([a05651c](https://github.com/scbrown/seeds/commit/a05651c80b230789c7e226e37b5b1f7ad8938919))
+
+## [0.37.1] - 2026-12-09
+
+### Build
+
+- *(deps)* Pin quipu-ai 0.19.18 and its SHACL engine (#443) ([6832702](https://github.com/scbrown/seeds/commit/68327027c79401df960f39e80be272e4f28be207))
+
+## [0.37.0] - 2026-12-08
+
+### Added
+
+- *(mini)* Opt-in live mode routes actionable writes home and merges before close (#439) ([01e9936](https://github.com/scbrown/seeds/commit/01e9936d0f5d846f2edd14264707eadcb5df629d))
+
+### Documentation
+
+- Rename qpack to pendant (#442) ([079542b](https://github.com/scbrown/seeds/commit/079542b33622a0fbf97f9c4244e88762ee9a8ace))
+
+## [0.36.2] - 2026-12-08
+
+### Testing
+
+- *(mini)* Run both integrity cases against the pinned Quipu release (#427) ([2db6c07](https://github.com/scbrown/seeds/commit/2db6c07fdd96dec415b5eac814ab033d776ed733))
+
+## [0.36.1] - 2026-12-07
+
+### Fixed
+
+- *(inbox)* Restrict payload queries to admitted message windows (#436) ([1b49997](https://github.com/scbrown/seeds/commit/1b49997bc106f67189e3f1c3d83f94f550c3e7fc))
+
+### Perf
+
+- *(inbox)* Share count and page matching; bind payload lookup (#438) ([3ac8154](https://github.com/scbrown/seeds/commit/3ac8154005bb386daa0f9fe725ac74cc724fb498))
+
+## [0.36.0] - 2026-12-07
+
+### Added
+
+- *(msg)* Bounded counted inbox, two-call send, recipient-guarded ACK (#435) ([7c87d42](https://github.com/scbrown/seeds/commit/7c87d425cf2fb5ab80a05c2d560d6fe04c82325a))
+
+### Perf
+
+- *(search)* One bounded query, client deadline, no retry (#433) ([b847488](https://github.com/scbrown/seeds/commit/b847488c6fad6b8536fc003e84e87418fd16fbd3))
+
+## [0.35.8] - 2026-12-06
+
+### Perf
+
+- *(remote)* Reuse full facts for small list cohorts (#431) ([8a2392c](https://github.com/scbrown/seeds/commit/8a2392cfd869e070dbdfce75c5ef1bc3f241592e))
+
+## [0.35.7] - 2026-12-06
+
+### Fixed
+
+- *(list)* Count hidden kinds without snapshotting the whole board (#428) ([9d07f58](https://github.com/scbrown/seeds/commit/9d07f58b5928bd2b75ce89e1a22c37ae13e5a0b6))
+
+### Perf
+
+- *(reader)* Qualify IPC reads and preserve scoped board lists (#430) ([44b63bc](https://github.com/scbrown/seeds/commit/44b63bce840e91dce9a0cba54e0f71c0db3b84c4))
+
+## [0.35.6] - 2026-12-05
+
+### Perf
+
+- *(reads)* Use attribute indexes for local status selections (#411) ([66fba22](https://github.com/scbrown/seeds/commit/66fba2241fbc6a91dd4d391896c533e379174314))
+
+## [0.35.5] - 2026-12-05
+
+### Added
+
+- *(reader)* Attribute freshness bounds to client phases (#423) ([bfdc170](https://github.com/scbrown/seeds/commit/bfdc17068a175a762684a53237129e2bb6ddb045))
+
+### Fixed
+
+- *(remote)* Close legacy projection capability probes (#421) ([7a3cf2a](https://github.com/scbrown/seeds/commit/7a3cf2a3c2c7f93162e178879792dfc704f16802))
+
+## [0.35.4] - 2026-12-05
+
+### Fixed
+
+- *(reads)* Warn and retry once above client freshness cap (#419) ([18545df](https://github.com/scbrown/seeds/commit/18545df33db77a8e069fec66d8b55a1bd2d3b59a))
+
+## [0.35.3] - 2026-12-05
+
+### Fixed
+
+- *(knowledge)* Regenerate source witnesses during CI and release builds (#410) ([94961c0](https://github.com/scbrown/seeds/commit/94961c005a58c6d2ff920fb96238a46575671560))
+
+### Perf
+
+- Use certified remote issue and status counts (#417) ([b0dd43e](https://github.com/scbrown/seeds/commit/b0dd43e2779fbfab1832e4d5c608e26e7215b5e0))
+
+## [0.35.2] - 2026-12-05
+
+### Fixed
+
+- *(ranking)* Resolve directive ancestry from bounded flat evidence (#414) ([19a7486](https://github.com/scbrown/seeds/commit/19a7486814b64bf9a1bf70669dfce5e2179bdb84))
+- *(ranking)* Negotiate the remote directive response format (#416) ([f884af4](https://github.com/scbrown/seeds/commit/f884af4d817340e61a917715a4e159f64c4841c2))
+
+## [0.35.1] - 2026-12-04
+
+### Added
+
+- *(reads)* Add opt-in JSON push-read phase timer (#412) ([a400787](https://github.com/scbrown/seeds/commit/a400787e49ca855668abd23d10d10d4d720d5d6a))
+
+## [0.35.0] - 2026-12-03
+
+### Added
+
+- *(search)* Match all terms in any order; quoted phrases and --any (#408) ([17bba54](https://github.com/scbrown/seeds/commit/17bba54afec50ea205cfc3eb0ea562d6ddcd2157))
+
 ## [0.34.0] - 2026-12-03
 
 ### Added

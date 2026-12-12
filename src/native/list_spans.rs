@@ -92,7 +92,7 @@ impl Span {
     }
 
     #[cfg(test)]
-    fn line(&self) -> String {
+    pub(super) fn line(&self) -> String {
         self.line_with(&self.phases.sample())
     }
 
@@ -200,6 +200,11 @@ impl ReaderCapture {
             pending: PENDING.with(|slot| slot.replace(None)),
         }
     }
+    #[cfg(test)]
+    pub(super) fn line(&self) -> Option<String> {
+        PENDING.with(|slot| slot.borrow().as_ref().map(|o| o.line.clone()))
+    }
+
     pub(super) fn finish(self, freshness: Freshness, wait_ms: u64, render_ms: u64) {
         if let Some(mut observation) = PENDING.with(|slot| slot.take()) {
             observation.line.push_str(&format!(
@@ -265,11 +270,14 @@ impl Backend for Measured<'_> {
     fn snapshot_dependents(&self, ids: &[String]) -> Result<Snapshot> {
         self.span.query(|| self.inner.snapshot_dependents(ids))
     }
+    fn hidden_kind_count(&self, req: &crate::engine::HiddenKindReq) -> Result<Option<usize>> {
+        self.span.query(|| self.inner.hidden_kind_count(req))
+    }
     fn ready_ids(&self, at: Option<u64>) -> Result<Vec<String>> {
-        self.inner.ready_ids(at)
+        self.span.query(|| self.inner.ready_ids(at))
     }
     fn claims_of(&self, id: &str) -> Result<Vec<(u64, Claims)>> {
-        self.inner.claims_of(id)
+        self.span.query(|| self.inner.claims_of(id))
     }
     fn commit(&mut self, _: &WriteBatch, _: &Ctx) -> Result<u64> {
         Err(SdError::refused("list diagnostics cannot write"))
@@ -453,19 +461,40 @@ mod phase_tests {
             },
         )
         .unwrap();
+        // A hidden kind, so the list footer's count reads facts.
+        engine::create(
+            &mut backend,
+            &ctx,
+            &engine::CreateReq {
+                title: "synthetic".into(),
+                issue_type: Some("ops".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let req = ListReq::default();
         let plain = engine::list(&backend, &req, None).unwrap();
+        let hidden = engine::HiddenKindReq::List(req.clone());
+        let plain_hidden = engine::hidden_kind_count(&backend, &hidden, None).unwrap();
+        assert_eq!(plain_hidden, 1);
         backend.set_read_observer(Some(observe_backend));
         let span = Span::new();
-        let observed = engine::list(&span.backend(&backend), &req, None).unwrap();
+        let measured = span.backend(&backend);
+        let observed = engine::list(&measured, &req, None).unwrap();
         assert_eq!(
             crate::output::list_json(&plain),
             crate::output::list_json(&observed)
         );
+        // The footer count is backend time of the same span: its fact reads
+        // must not exceed the backend window (phase_accounting_valid=false).
+        assert_eq!(
+            engine::hidden_kind_count(&measured, &hidden, None).unwrap(),
+            plain_hidden
+        );
         let line = span.line();
-        // Two local status-presence probes, two matching reads, and two
-        // dependent reads. The probes stay inside the selection accounting.
-        assert_eq!(field(&line, "selection_query_calls="), 6);
+        // Two indexed status selections, two dependent reads and the
+        // footer's four kind selections stay inside the selection accounting.
+        assert_eq!(field(&line, "selection_query_calls="), 8);
         assert!(field(&line, "facts_read_calls=") > 0);
         assert!(field(&line, "facts_decode_calls=") > 0);
         assert!(field(&line, "snapshot_build_calls=") > 0);

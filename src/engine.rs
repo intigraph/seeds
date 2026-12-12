@@ -86,8 +86,10 @@ pub struct CreateReq {
     /// Which entry into `step` this is (1 when absent).
     pub visit: Option<u32>,
     /// Compute and return the seed without writing it.
-    /// Initial status (open, in_progress, blocked, deferred); default open.
+    /// Initial status (open, in_progress, blocked, deferred, closed); default open.
     pub status: Option<String>,
+    /// Required non-empty close reason when creating a closed seed.
+    pub reason: Option<String>,
     /// Defer until this (br's forms); implies status deferred.
     pub defer: Option<String>,
     pub dry_run: bool,
@@ -186,12 +188,15 @@ fn new_seed(
     }
     if let Some(st) = &req.status {
         let st = model::parse_status(st)?;
-        if st == model::TOMBSTONE || st == "closed" {
+        if st == model::TOMBSTONE {
             return Err(SdError::usage(format!(
                 "create cannot start a seed as {st}; create it, then sd close or sd delete it"
             )));
         }
-        seed.status = st;
+        if st == "closed" && req.reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
+            return Err(SdError::usage("creating a closed seed requires --reason"));
+        }
+        set_status(&mut seed, &st, &ctx.now, req.reason.as_deref());
     }
     if let Some(d) = &req.defer {
         if req.status.as_deref().is_some_and(|s| s != "deferred") {
@@ -1330,8 +1335,10 @@ pub(crate) fn hidden_kind_count_in(
 /// `sd search`.
 #[derive(Debug, Clone, Default)]
 pub struct SearchReq {
-    /// Text to find (case-insensitive substring).
+    /// Terms and quoted literal phrases (case-insensitive substrings).
     pub query: String,
+    /// Match any term rather than every term.
+    pub any: bool,
     /// Include ids and comments. The default searches titles and descriptions.
     pub full: bool,
     /// Filters.
@@ -1350,6 +1357,37 @@ pub struct SearchReq {
     pub deferred: bool,
 }
 
+/// Split whitespace-separated terms, preserving double-quoted literal phrases.
+pub fn search_terms(query: &str) -> Result<Vec<String>> {
+    let mut terms = Vec::new();
+    let mut term = String::new();
+    let mut quoted = false;
+    for c in query.trim().to_lowercase().chars() {
+        if c == '"' {
+            if !term.is_empty() {
+                terms.push(std::mem::take(&mut term));
+            }
+            quoted = !quoted;
+        } else if c.is_whitespace() && !quoted {
+            if !term.is_empty() {
+                terms.push(std::mem::take(&mut term));
+            }
+        } else {
+            term.push(c);
+        }
+    }
+    if quoted {
+        return Err(SdError::usage("search has an unclosed double quote"));
+    }
+    if !term.is_empty() {
+        terms.push(term);
+    }
+    if terms.is_empty() {
+        return Err(SdError::usage("search needs a non-empty query"));
+    }
+    Ok(terms)
+}
+
 /// A page of search hits and how many closed hits were hidden.
 #[derive(Debug, Clone)]
 pub struct SearchPage {
@@ -1362,12 +1400,10 @@ pub struct SearchPage {
 }
 
 /// `sd search`: seeds whose id, title, description or any comment contains
-/// the query, case-insensitively (br's fields; notes are not searched, as in br).
+/// all query terms (or any with `any`), case-insensitively; quoted phrases
+/// stay literal. Notes are not searched.
 pub fn search(b: &dyn Backend, req: &SearchReq, at: Option<u64>) -> Result<SearchPage> {
-    let query = req.query.trim().to_lowercase();
-    if query.is_empty() {
-        return Err(SdError::usage("search needs a non-empty query"));
-    }
+    let terms = search_terms(&req.query)?;
     let f = req.filter.compile()?;
     if scoped(b, at) {
         if let Some(page) = b.search_page(req)? {
@@ -1376,10 +1412,18 @@ pub fn search(b: &dyn Backend, req: &SearchReq, at: Option<u64>) -> Result<Searc
     }
     let snap = b.snapshot(at)?;
     let hit = |s: &Seed| {
-        let has = |t: &str| t.to_lowercase().contains(&query);
-        has(&s.title)
-            || s.description.as_deref().is_some_and(has)
-            || (req.full && (has(&s.id) || snap.comments_on(&s.id).iter().any(|c| has(&c.text))))
+        let matches = |query: &String| {
+            let has = |t: &str| t.to_lowercase().contains(query);
+            has(&s.title)
+                || s.description.as_deref().is_some_and(has)
+                || (req.full
+                    && (has(&s.id) || snap.comments_on(&s.id).iter().any(|c| has(&c.text))))
+        };
+        if req.any {
+            terms.iter().any(matches)
+        } else {
+            terms.iter().all(matches)
+        }
     };
     let show_closed = req.all || f.status.is_some();
     let (mut seeds, mut hidden_closed) = (Vec::new(), 0);
@@ -2080,6 +2124,20 @@ pub fn history(b: &dyn Backend, id: &str) -> Result<Vec<HistoryEntry>> {
     // A disappearance/recreation can break the monotonic revision assumption
     // used by galloping. Refuse an observed gap or a stale terminal version
     // instead of publishing a partial history as every version.
+    //
+    // An earliest readable version above revision 1 is named in the details:
+    // on a routed owner it is a seed migrated at cutover, whose earlier
+    // versions are in the legacy store, and the caller refuses accordingly.
+    if let Some(first) = out.first().filter(|entry| entry.seed.revision > 1) {
+        return Err(SdError::failed(
+            "history cannot prove continuous version coverage; revision gap or stale terminal version",
+        )
+        .with_details(serde_json::json!({
+            "code": "history_earliest_version_not_initial",
+            "earliest_revision": first.seed.revision,
+            "earliest_tx": first.tx,
+        })));
+    }
     if out.first().is_none_or(|entry| entry.seed.revision != 1)
         || out
             .windows(2)
@@ -2566,6 +2624,28 @@ pub fn ready(b: &dyn Backend, ctx: &Ctx, req: &ReadyReq, at: Option<u64>) -> Res
         }),
         "oldest" => sort_seeds(&mut seeds, Some("created"))?,
         _ => sort_seeds(&mut seeds, Some(sort))?,
+    }
+    if at.is_none() && sort == "priority,rank" {
+        // One advisory read before pagination. Any error preserves ordinary order.
+        if let Ok(Some(evidence)) = b.directive_rank_evidence() {
+            let linked: BTreeSet<String> = seeds
+                .iter()
+                .filter(|s| evidence.linked(&s.id, &snap))
+                .map(|s| s.id.clone())
+                .collect();
+            seeds.sort_by_key(|s| {
+                (
+                    s.priority,
+                    s.rank.is_none(),
+                    s.rank.as_deref().and_then(|r| crate::rank::parse(r).ok()),
+                    !linked.contains(&s.id),
+                    s.rank.is_some() && s.due_at.is_none(),
+                    s.rank.as_ref().and(s.due_at.as_ref()).cloned(),
+                    s.created_at.clone(),
+                    s.id.clone(),
+                )
+            });
+        }
     }
     let limit = req.limit.unwrap_or(0);
     let counts = if scoped {
@@ -3569,6 +3649,7 @@ fn unique(ids: &[String]) -> Vec<String> {
 fn new_labels(existing: &BTreeSet<String>, labels: BTreeSet<String>) -> Result<BTreeSet<String>> {
     for l in labels.difference(existing) {
         crate::blockers::refuse_block_label(l)?;
+        crate::repo_label::refuse_malformed(l)?;
     }
     Ok(labels)
 }
@@ -3595,6 +3676,7 @@ pub fn label_change(
         let changed = if add {
             if !before.labels.contains(&label) {
                 crate::blockers::refuse_block_label(&label)?;
+                crate::repo_label::refuse_malformed(&label)?;
             }
             s.labels.insert(label.clone())
         } else {
@@ -3637,6 +3719,7 @@ pub fn label_change(
 pub fn label_rename(b: &mut dyn Backend, ctx: &Ctx, old: &str, new: &str) -> Result<(usize, u64)> {
     let (old, new) = (one_label(old)?, one_label(new)?);
     crate::blockers::refuse_block_label(&new)?;
+    crate::repo_label::refuse_malformed(&new)?;
     let snap = b.snapshot(None)?;
     if old == new {
         return Ok((0, snap.tx));

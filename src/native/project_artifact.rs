@@ -9,22 +9,25 @@ use quipu::project_graph as project;
 
 use super::{cli::Cli, config, store, Outcome};
 
-// Explicit recipient policy pin, including Ask metadata constraints and the
-// aegis-8dda.3 lanes (triage, icebox) with icebox reason and review. This is
-// selected by the local executable, never by an incoming share.
-const PROFILE_SHA256: &str =
-    "sha256:e52d0d65a94b18f9b1f0015d7dfd9f24dd33791668323926df9809ba2607231e";
+// Explicit recipient policy pin: the digest of the Seeds shapes compiled into
+// this executable (Ask metadata constraints, the triage and icebox lanes, the
+// repo:<owner>/<name> label pattern). It is selected by the local executable,
+// never by an incoming share, and follows the shapes file it ships.
+fn profile_sha256() -> String {
+    pendant::sha256(crate::vocab::SHAPES_TURTLE.as_bytes())
+}
 const PROFILE_REF: &str = "seeds-lanes-v1 (shapes/seeds.shapes.ttl)";
 
 fn require_profile(b: &QuipuBackend) -> Result<()> {
+    let pin = profile_sha256();
     if b.store()
         .list_shapes()?
         .iter()
-        .any(|(_, body, _)| pendant::sha256(body.as_bytes()) == PROFILE_SHA256)
+        .any(|(_, body, _)| pendant::sha256(body.as_bytes()) == pin)
     {
         return Ok(());
     }
-    Err(SdError::refused(format!("recipient needs the reviewed Seeds profile {PROFILE_REF} ({PROFILE_SHA256}); verify its digest, then run `quipu shapes load seeds shapes/seeds.shapes.ttl --db <recipient.db>` before `quipu load`; no bundle policy was installed")))
+    Err(SdError::refused(format!("recipient needs the reviewed Seeds profile {PROFILE_REF} ({pin}); verify its digest, then run `quipu shapes load seeds shapes/seeds.shapes.ttl --db <recipient.db>` before `quipu load`; no bundle policy was installed")))
 }
 
 pub(super) fn is_project_dir(dir: &Path) -> bool {

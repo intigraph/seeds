@@ -7,6 +7,7 @@ on:
     branches: [main]
     tags: ['**']
   pull_request:
+  merge_group:
 
 # A PR update replaces only that PR; main and tag runs stay independent.
 concurrency:
@@ -243,6 +244,13 @@ jobs:
           python-version: '3.12'
       - name: Install pinned RDF parser
         run: python3 -m pip install rdflib==7.6.0
+      # arming: ci; also regenerates on the exact merge-group checkout.
+      - name: Regenerate source witnesses
+        run: python3 scripts/build-repository-knowledge.py --output "$RUNNER_TEMP/source-witnesses.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source-witnesses
+          path: ${{ runner.temp }}/source-witnesses.json
       - name: Test pointer, knowledge and publication boundaries
         run: |
           python3 scripts/test-repository-share-query.py

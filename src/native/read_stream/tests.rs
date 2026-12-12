@@ -22,6 +22,7 @@ struct Fixture {
     board: StreamBoard,
     source: QuipuBackend,
     session: Session,
+    challenge_calls: u64,
     id: String,
 }
 fn context() -> Ctx {
@@ -125,10 +126,12 @@ impl Fixture {
             board,
             source,
             session,
+            challenge_calls: 0,
             id,
         }
     }
     fn prove(&mut self, nonce: u8, now: u64) {
+        self.challenge_calls += 1;
         self.board.challenge([nonce; 16], now).unwrap();
         let (frames, answered) = self
             .session
@@ -164,6 +167,8 @@ impl Fixture {
             now: context().now,
             max_ms: 5000,
             park_ms: None,
+            debug_phases: false,
+            diagnostic: None,
         }
     }
 }
@@ -212,6 +217,123 @@ fn actual_shared_applier_renders_existing_board_plate_ready_and_show_outputs() {
         let got = render(&mut f.board, &f.config, &f.cfg, r, 6).unwrap();
         assert!(got.result.stdout.contains("after push"));
     }
+}
+
+#[test]
+#[ignore = "large signed replica timing qualification; run explicitly"]
+fn large_signed_replica_read_latency() {
+    use crate::vocab::term;
+    use quipu::{Datum, Op, Value as QValue};
+    let mut f = Fixture::new();
+    let store = f.source.store();
+    let graph = store.lookup(GRAPH).unwrap().unwrap();
+    let ty = store.intern(vocab::RDF_TYPE).unwrap();
+    let class = store.intern(&term::work_item()).unwrap();
+    let status = store.intern(&term::status()).unwrap();
+    let id = store.intern(&term::identifier()).unwrap();
+    let title = store.intern(&term::name()).unwrap();
+    let label = store.intern(&term::label()).unwrap();
+    let blocker = store.intern(&term::blocked_on()).unwrap();
+    let mut facts = Vec::new();
+    let items: usize = std::env::var("SEEDS_PROFILE_ITEMS")
+        .ok()
+        .map(|v| v.parse().unwrap())
+        .unwrap_or(7000);
+    for n in 0..items {
+        let entity = store
+            .intern(&vocab::item_iri(&format!("sd-load-{n:05}")))
+            .unwrap();
+        let mut fields = vec![
+            (ty, QValue::Ref(class)),
+            (status, QValue::Str("open".into())),
+            (id, QValue::Str(format!("sd-load-{n:05}"))),
+            (title, QValue::Str(format!("Synthetic item {n}"))),
+            (label, QValue::Str(format!("group-{}", n % 8))),
+        ];
+        if n % 3 == 1 {
+            let parent = store
+                .intern(&vocab::item_iri(&format!("sd-load-{:05}", n - 1)))
+                .unwrap();
+            fields.push((blocker, QValue::Ref(parent)));
+        }
+        facts.extend(fields.into_iter().map(|(attribute, value)| Datum {
+            entity,
+            attribute,
+            value,
+            valid_from: context().now,
+            valid_to: None,
+            op: Op::Assert,
+        }));
+    }
+    let comments: usize = std::env::var("SEEDS_PROFILE_COMMENTS")
+        .ok()
+        .map(|v| v.parse().unwrap())
+        .unwrap_or(0);
+    let comment_on = store.intern(&term::comment_on()).unwrap();
+    let text = store.intern("https://schema.org/text").unwrap();
+    let parent = store.intern(&vocab::item_iri(&f.id)).unwrap();
+    for n in 0..comments {
+        let entity = store.intern(&format!("urn:test:comment:{n}")).unwrap();
+        for (attribute, value) in [
+            (comment_on, QValue::Ref(parent)),
+            (text, QValue::Str("Synthetic comment body ".repeat(16))),
+        ] {
+            facts.push(Datum {
+                entity,
+                attribute,
+                value,
+                valid_from: context().now,
+                valid_to: None,
+                op: Op::Assert,
+            });
+        }
+    }
+    eprintln!(
+        "qualification fixture: {items} items, {comments} comments, {} facts",
+        facts.len()
+    );
+    f.source
+        .store_mut()
+        .transact_to_graph(&facts, &context().now, None, None, graph)
+        .unwrap();
+    f.prove(1, 3);
+    for (command, format) in [
+        ("list", "json"),
+        ("ready", "json"),
+        ("ready", "text"),
+        ("list", "json"),
+        ("ready", "json"),
+        ("ready", "text"),
+        ("list", "json"),
+        ("ready", "json"),
+        ("ready", "text"),
+    ] {
+        let args = ["sd", "--format", format, command, "--limit", "5"];
+        let mut request = f.request(&args);
+        request.json = format == "json";
+        request.format = Some(format.into());
+        let challenges_before = f.challenge_calls;
+        let started = Instant::now();
+        let capture = super::super::list_spans::ReaderCapture::new();
+        let got = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("{}", capture.line().unwrap_or_default());
+        drop(capture);
+        eprintln!(
+            "{}",
+            memory_line(&fs::read_to_string("/proc/self/status").unwrap())
+        );
+        let cli = Cli::try_parse_from(args).unwrap();
+        let expected = super::super::dispatch(&cli, &f.cfg, &context(), &mut f.source).unwrap();
+        assert_eq!(got.result.stdout, expected.stdout);
+        assert_eq!(f.challenge_calls - challenges_before, 0);
+        eprintln!(
+            "synthetic signed replica {command} {format}: {} ms; warm_read_challenges=0",
+            elapsed.as_millis()
+        );
+    }
+    let request = f.request(&["sd", "ready", "--limit", "5"]);
+    assert!(render(&mut f.board, &f.config, &f.cfg, request, 5004).is_err());
 }
 
 #[test]
@@ -389,6 +511,8 @@ fn projection_query_preserves_rows_and_refuses_uncovered_scope() {
         now: context().now,
         max_ms: 5000,
         park_ms: None,
+        debug_phases: false,
+        diagnostic: None,
     };
     let result = render(&mut f.board, &f.config, &f.cfg, request, 11).unwrap();
     let value: Value = serde_json::from_str(&result.result.stdout).unwrap();
@@ -1304,31 +1428,119 @@ fn refused_answer_sends_stable_code_and_counts_reason() {
         .contains("refusals_total{reason=freshness_unknown}=1"));
 }
 
+/// Synthetic private IPC replies: exercise the real client validation, retry,
+/// output selection and warning path without sleeping or touching a service.
 #[test]
-fn instrumented_client_still_refuses_reply_above_five_second_cap() {
-    let mut f = Fixture::new();
-    f.prove(1, 3);
-    let request = f.request(&["sd", "blocked"]);
-    let mut reply = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
-    reply.bound_ms = 5001;
-    let listener = UnixListener::bind(&f.config.socket).unwrap();
-    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        timeout(&stream).unwrap();
-        let _: Request = receive(&mut stream, MAX_REQUEST).unwrap();
-        send(&mut stream, &Ok::<_, String>(reply), MAX_REPLY).unwrap();
-    });
-    let cli = Cli::try_parse_from(["sd", "--json", "blocked"]).unwrap();
-    let error = read(&cli, &f.cfg, &context(), &f.config_path)
-        .err()
-        .unwrap();
-    assert!(
-        error.message.contains("exceeds 5000 ms"),
-        "{}",
-        error.message
-    );
-    server.join().unwrap();
+fn client_warns_and_retries_over_cap_freshness_once() {
+    for (enabled, bounds) in [false, true].into_iter().flat_map(|enabled| {
+        [vec![1], vec![5_201, 1], vec![5_201, 5_401]]
+            .into_iter()
+            .map(move |bounds| (enabled, bounds))
+    }) {
+        let mut f = Fixture::new();
+        f.prove(1, 3);
+        let replies: Vec<_> = bounds
+            .iter()
+            .enumerate()
+            .map(|(attempt, bound)| {
+                let request = f.request(&["sd", "blocked"]);
+                let mut reply = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+                reply.bound_ms = *bound;
+                reply.result.stdout = format!("attempt {attempt}");
+                reply.result.stderr = "reader notice".into();
+                reply
+            })
+            .collect();
+        let listener = UnixListener::bind(&f.config.socket).unwrap();
+        fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let server = thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                timeout(&stream).unwrap();
+                let request: Request = receive(&mut stream, MAX_REQUEST).unwrap();
+                assert_eq!(request.command, "blocked");
+                if request.debug_phases {
+                    send(&mut stream, &(), MAX_REPLY).unwrap();
+                    send(&mut stream, &(), MAX_REPLY).unwrap();
+                    send(
+                        &mut stream,
+                        &debug_phases::Packet {
+                            result: Ok(reply),
+                            phases: debug_phases::Phases::default(),
+                        },
+                        MAX_REPLY,
+                    )
+                    .unwrap();
+                } else {
+                    send(&mut stream, &Ok::<_, String>(reply), MAX_REPLY).unwrap();
+                }
+            }
+        });
+        let cli = Cli::try_parse_from(["sd", "--json", "blocked"]).unwrap();
+        let result = read_diagnostic(&cli, &f.cfg, &context(), &f.config_path, enabled).unwrap();
+        server.join().unwrap();
+        assert_eq!(result.stdout, format!("attempt {}", bounds.len() - 1));
+        assert!(result.stderr.starts_with("reader notice"));
+        assert!(result.stderr.contains("freshness bound <="));
+        assert_eq!(
+            result.stderr.matches("sd: WARNING:").count(),
+            bounds.iter().filter(|&&b| b > 5000).count()
+        );
+        if bounds.len() == 2 {
+            assert!(result.stderr.contains("exceeds 5000 ms"));
+            assert!(result.stderr.contains("reader bound 5201 ms"));
+            assert!(result.stderr.contains("retrying once"));
+            assert_eq!(
+                result.stderr.contains("bounded retry exhausted"),
+                bounds[1] > 5000
+            );
+        }
+    }
+}
+
+#[test]
+fn client_freshness_retry_does_not_bypass_binding_or_reader_refusals() {
+    for retry in [false, true] {
+        for binding_mismatch in [false, true] {
+            let mut f = Fixture::new();
+            f.prove(1, 3);
+            let mut replies = Vec::new();
+            if retry {
+                let request = f.request(&["sd", "blocked"]);
+                let mut reply = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+                reply.bound_ms = 5_201;
+                replies.push(Ok(reply));
+            }
+            if binding_mismatch {
+                let request = f.request(&["sd", "blocked"]);
+                let mut reply = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+                reply.graph = "urn:wrong-scope".into();
+                reply.bound_ms = 5_401;
+                replies.push(Ok(reply));
+            } else {
+                replies.push(Err("reader refused fixture".to_string()));
+            }
+            let listener = UnixListener::bind(&f.config.socket).unwrap();
+            fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+            let server = thread::spawn(move || {
+                for reply in replies {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    timeout(&stream).unwrap();
+                    let _: Request = receive(&mut stream, MAX_REQUEST).unwrap();
+                    send(&mut stream, &reply, MAX_REPLY).unwrap();
+                }
+            });
+            let cli = Cli::try_parse_from(["sd", "blocked"]).unwrap();
+            let error =
+                read_diagnostic(&cli, &f.cfg, &context(), &f.config_path, false).unwrap_err();
+            assert!(error.message.contains(if binding_mismatch {
+                "binding"
+            } else {
+                "reader refused fixture"
+            }));
+            server.join().unwrap();
+        }
+    }
 }
 
 #[test]
@@ -1341,6 +1553,7 @@ fn instrumented_reader_still_refuses_expired_proof_and_emits_span() {
     clock.last = (Duration::from_millis(5001), SystemTime::now());
     let (mut server, mut client) = UnixStream::pair().unwrap();
     let mut refusals = refusals::Refusals::default();
+    refusals.freshness.proof(0, 4500);
     let request = f.request(&["sd", "list"]);
     answer(
         &mut server,
@@ -1354,7 +1567,14 @@ fn instrumented_reader_still_refuses_expired_proof_and_emits_span() {
         &mut refusals,
     );
     let reply: std::result::Result<Reply, String> = receive(&mut client, MAX_REPLY).unwrap();
-    assert!(reply.is_err());
+    assert!(reply
+        .err()
+        .expect("expired proof must refuse")
+        .contains("dominant_phase=send_to_receive"));
+    assert!(refusals
+        .freshness
+        .histograms()
+        .contains("_count{phase=\"total\",outcome=\"refused\"} 1"));
     assert!(refusals.spans.emitted(spans::category("list")));
     let line = spans::last_emitted().expect("reader refusal must emit phase span");
     assert!(line.contains("side=reader category=list"));
@@ -1386,6 +1606,8 @@ fn list_backend_phase_receipt_preserves_outer_freshness_refusal() {
     let (mut server, mut client) = UnixStream::pair().unwrap();
     let mut request = f.request(&["sd", "list"]);
     request.max_ms = 500;
+    let mut refusals = refusals::Refusals::default();
+    refusals.freshness.proof(now, now + 1);
     answer(
         &mut server,
         request,
@@ -1395,18 +1617,185 @@ fn list_backend_phase_receipt_preserves_outer_freshness_refusal() {
         &mut clock,
         now,
         0,
-        &mut refusals::Refusals::default(),
+        &mut refusals,
     );
     let reply: std::result::Result<Reply, String> = receive(&mut client, MAX_REPLY).unwrap();
     assert!(reply
         .err()
         .expect("outer proof must refuse")
         .contains("proof_budget"));
+    assert!(refusals
+        .freshness
+        .histograms()
+        .contains("_count{phase=\"total\",outcome=\"refused\"} 1"));
     let line = super::super::list_spans::last_line().unwrap();
     assert!(line.contains("failed=false"), "{line}");
     assert!(line.contains("freshness_outcome=refused"), "{line}");
-    assert!(line.contains("selection_query_calls=6"), "{line}");
+    assert!(line.contains("selection_query_calls=4"), "{line}");
     assert!(line.contains("phase_accounting_valid=true"), "{line}");
     assert!(!line.contains(GRAPH));
     assert!(!line.contains(&f.id));
+}
+
+#[test]
+fn debug_phases_preserves_outputs_and_reports_refusals_over_private_ipc() {
+    for (args, expired) in [
+        (vec!["sd", "--json", "list"], false),
+        (vec!["sd", "--json", "ready"], false),
+        (vec!["sd", "--json", "blocked"], false),
+        (vec!["sd", "--json", "list"], true),
+    ] {
+        let mut f = Fixture::new();
+        f.prove(1, 0);
+        let cfg = f.cfg.clone();
+        let path = f.config_path.clone();
+        let expected = if expired {
+            None
+        } else {
+            let request = f.request(&args);
+            Some(
+                render(&mut f.board, &f.config, &f.cfg, request, 1)
+                    .unwrap()
+                    .result
+                    .stdout,
+            )
+        };
+        let listener = UnixListener::bind(&f.config.socket).unwrap();
+        fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            timeout(&stream).unwrap();
+            let mut request: Request = receive(&mut stream, MAX_REQUEST).unwrap();
+            assert!(request.debug_phases);
+            assert!(request.diagnostic.is_none());
+            request.diagnostic = Some(debug_phases::Pending::new());
+            send(&mut stream, &(), MAX_REPLY).unwrap();
+            let mut clock = Clock::new();
+            if expired {
+                clock.origin = Instant::now() - Duration::from_millis(5001);
+                clock.last = (Duration::from_millis(5001), SystemTime::now());
+            }
+            let accepted = clock.sample().0;
+            answer(
+                &mut stream,
+                request,
+                &mut f.board,
+                &f.config,
+                &f.cfg,
+                &mut clock,
+                accepted,
+                0,
+                &mut refusals::Refusals::default(),
+            );
+        });
+        let cli = Cli::try_parse_from(args).unwrap();
+        let result = read_diagnostic(&cli, &cfg, &context(), &path, true);
+        if let Some(expected) = expected {
+            assert_eq!(result.unwrap().stdout, expected);
+        } else {
+            assert!(result.unwrap_err().message.contains("push read UNKNOWN"));
+        }
+        server.join().unwrap();
+        let line = debug_phases::last_line().unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["failed"], expired);
+        assert!(value["reach_reader_ms"].is_number());
+        assert!(value["reply_transport_ms"].is_number());
+        assert!(value["proof_check_ms"].as_f64().unwrap() > 0.0);
+        if !expired && cli.command.name() == "list" {
+            assert!(value["selection_ms"].as_f64().unwrap() > 0.0);
+            assert!(value["hydration_ms"].as_f64().unwrap() > 0.0);
+            assert!(value["snapshot_build_ms"].as_f64().unwrap() > 0.0);
+        }
+        assert!(!line.contains("before"));
+        assert!(!line.contains(GRAPH));
+    }
+}
+
+#[test]
+fn debug_phases_off_omits_wire_fields_and_does_not_emit_json() {
+    // Test harness threads may have hosted another diagnostic test first.
+    let _ = debug_phases::last_line();
+    let f = Fixture::new();
+    let request = f.request(&["sd", "list"]);
+    let value = serde_json::to_value(&request).unwrap();
+    assert!(value.get("debug_phases").is_none());
+    assert!(value.get("diagnostic").is_none());
+    let decoded: Request = serde_json::from_value(value).unwrap();
+    assert!(!decoded.debug_phases);
+    assert!(decoded.diagnostic.is_none());
+    let cli = Cli::try_parse_from(["sd", "list"]).unwrap();
+    assert!(read_diagnostic(&cli, &f.cfg, &context(), &f.config_path, false).is_err());
+    assert!(debug_phases::last_line().is_none());
+}
+
+#[test]
+fn projected_list_uses_scoped_reads_at_the_proven_cut() {
+    let mut f = Fixture::new();
+    f.prove(1, 1);
+    let expected = engine::list(&f.source, &engine::ListReq::default(), None).unwrap();
+    for _ in 0..20 {
+        let span = super::super::list_spans::Span::new();
+        let actual = f.board.list(&engine::ListReq::default(), 2, 5000).unwrap();
+        assert_eq!(
+            crate::output::list_json(&actual.value),
+            crate::output::list_json(&expected)
+        );
+        let line = span.line();
+        assert!(line.contains("whole_query_calls=0"), "{line}");
+    }
+}
+
+#[test]
+fn render_accounting_preserves_budget_and_legacy_wire_shape() {
+    let mut f = Fixture::new();
+    f.prove(1, 3);
+    for parked in [false, true] {
+        let req = f.request(&["sd", "list"]);
+        let mut reply = render(&mut f.board, &f.config, &f.cfg, req, 4).unwrap();
+        reply.bound_ms = 1000;
+        account_render(&mut reply, 2500, 3500, parked, 5000, false).unwrap();
+        assert_eq!(
+            end_to_end_ms(
+                reply.bound_ms,
+                reply.held_ms,
+                if parked { 3520 } else { 2520 }
+            ),
+            3520
+        );
+        if !parked {
+            let old: OldReply = decode(&encode(&reply).unwrap()).unwrap();
+            assert_eq!(old.bound_ms, 1000);
+        }
+        reply.bound_ms = 3000;
+        assert!(account_render(&mut reply, 2500, 3500, parked, 5000, false).is_err());
+        reply.bound_ms = 0;
+        assert!(account_render(&mut reply, 0, 0, parked, 5000, true).is_err());
+    }
+}
+
+#[test]
+fn single_slow_unparked_render_does_not_retry() {
+    let mut f = Fixture::new();
+    f.prove(1, 3);
+    let mut config: Value = serde_json::from_slice(&fs::read(&f.config_path).unwrap()).unwrap();
+    config["max_freshness_ms"] = json!(500);
+    fs::write(&f.config_path, encode(&config).unwrap()).unwrap();
+    let req = f.request(&["sd", "list"]);
+    let mut reply = render(&mut f.board, &f.config, &f.cfg, req, 4).unwrap();
+    reply.bound_ms = 50;
+    account_render(&mut reply, 300, 300, false, 500, false).unwrap();
+    let listener = UnixListener::bind(&f.config.socket).unwrap();
+    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _: Request = receive(&mut stream, MAX_REQUEST).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        send(&mut stream, &Ok::<_, String>(reply), MAX_REPLY).unwrap();
+        // Closing the listener makes any unexpected retry fail immediately.
+    });
+    let cli = Cli::try_parse_from(["sd", "list"]).unwrap();
+    let result = read_diagnostic(&cli, &f.cfg, &context(), &f.config_path, false).unwrap();
+    server.join().unwrap();
+    assert!(!result.stderr.contains("retrying"), "{}", result.stderr);
 }

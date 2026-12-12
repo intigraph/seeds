@@ -4,6 +4,10 @@ Each agent can edit its own disposable mini file, then submit proposals to the
 home process with `quipu mini merge`. Local claims, assignments and comments
 stay local until admission; the home process decides what becomes authoritative.
 See [Explicit mini proposals](mini-mode.md) for supported Seeds commands.
+Add `--mini-home HOME.db` for live mode. Claims and other actionable writes go
+to home first as a compare-and-set, then mirror into the mini. `sd close`
+merges pending narrative before closing at home. See
+[Live mode](mini-mode.md#live-mode-opt-in).
 
 ## Select and check a registered mini
 
@@ -39,11 +43,15 @@ quipu mini merge --owner local --name agent-a --timestamp 2026-01-01T00:00:00Z
 Disjoint proposals can merge. Competing single-valued edits hold atomically;
 there is no automatic winner. A refused merge may update SQLite header change
 counters even without a data effect. Acceptance checks unchanged transaction
-count and a canonical digest of all logical SQL records, rather than file bytes. One supported resolution is a fresh fork from
-the new home cut followed by an explicit redo of the chosen edit. Preserve
-receive/decide receipts. On pinned Quipu 0.19.10, stored writer declarations and shapes carried by `quipu mini merge`
-are **unverified evidence**, never home authority. The home applier is the
-authenticated home process.
+count and a canonical digest of all logical SQL records, rather than file bytes.
+Resolve a held merge with `quipu mini plan --owner local --name agent-a
+--timestamp 2026-01-01T00:00:00Z`. Preview leaves home and mini unchanged.
+Save a version 1 decision file containing the returned `plan_digest`, a `reviewer`,
+and `decisions`: each entry names the conflict's `graph`, `subject`, `predicate`
+and explicit `choice` (for example, `theirs` for the incoming proposal). Submit it
+with `quipu mini merge --decisions decisions.json` using the same owner, name and
+timestamp. Preserve receive/decide receipts. Stored writer declarations remain
+carried evidence; the authenticated home process supplies admission authority.
 
 After a lost reply, recover the receipt using the frozen incoming coordinate
 with `quipu mini receipt --incoming STORE@EPOCH#TX`. A repeated applied merge
@@ -54,18 +62,17 @@ before a new incoming head can be admitted.
 Retire a fully merged mini with `quipu mini retire --reason final-merge`.
 Retirement fences further local writes. Retained home receipts remain available
 after deleting the disposable mini file. Nonmember writes, wrong identity and stale owner configuration refuse admission.
-Seeds local writes refuse changed shape pins, but the pinned home merge does
-not yet reject newly carried shapes.
-The pinned release currently accepts edited stored carriage declarations. The
-forged-declaration and carried-shape regressions remain ignored pending the upstream Quipu
-stored-declaration and carried-shape integrity fixes. Re-enable them when updating the release pin
-to a version containing that fix; full acceptance remains open until then.
+Seeds local writes refuse changed shape pins. Quipu 0.19.15 also refuses edited
+stored carriage declarations and newly carried shapes without home effects.
 
 ## Disposable acceptance
 
-On Linux x86-64, `just mini-test` downloads Quipu 0.19.10, verifies the archive
+On Linux x86-64, `just mini-test` downloads the pinned Quipu 0.19.18 release, verifies the archive
 SHA-256 before execution, verifies the executable again in the tests, and runs
-`tests/e2e_mini_two_agents.rs`. Fixtures contain only synthetic X/Y/Z items.
+all 15 cases in `tests/e2e_mini_two_agents.rs`, including both integrity
+regressions, plan-based conflict resolution, and live mode: a losing second
+claim, close after the merge receipt, a crash before the merge, and a refused
+merge that keeps the item in progress. Fixtures contain only synthetic X/Y/Z items.
 The CI job runs this command separately from ordinary `cargo test`; external
 binary tests are explicitly ignored by the ordinary test run. No production
 board, remote enrollment or rollout is involved.

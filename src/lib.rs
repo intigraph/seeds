@@ -31,6 +31,7 @@ pub mod ask_settlement;
 pub mod backend;
 pub mod beads;
 pub mod blockers;
+pub mod directive_rank;
 pub mod engine;
 pub mod error;
 pub mod ids;
@@ -38,12 +39,15 @@ pub mod intake;
 pub mod message;
 #[cfg(feature = "native")]
 pub mod mini_backend;
+#[cfg(feature = "native")]
+pub mod mini_live;
 pub mod model;
 pub mod output;
 pub mod pendant;
 pub mod projection;
 pub mod quipu_backend;
 pub mod rank;
+pub mod repo_label;
 pub mod schema;
 pub mod spec;
 pub mod sync;

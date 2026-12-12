@@ -29,6 +29,8 @@ sd create "Blocked work" --deps sd-a3f,related:sd-b7c
 | `--workflow-run RUN` | the shuttle run that creates or drives it: a run IRI, or a bare id (becomes `urn:shuttle:run:<id>`); see [Formulas](../formulas.md) |
 | `--step STEP` | the workflow step creating the seed (needs `--workflow-run`). The id is derived from run, step and visit (`<prefix>-w<hash>`), so repeating the create returns the same seed (exit 0, `exists ...`) instead of a duplicate, even when two writers race |
 | `--visit N` | which entry into `--step` this is, from 1 (default 1); a step the run enters again gets a new seed |
+| `-s, --status STATUS` | initial status: `open` (default), `in_progress`, `blocked`, `deferred` or `closed` |
+| `--reason TEXT` | required non-empty close reason for `--status closed`; closure and creation are one transaction, with `closed_at` equal to creation time |
 | `--dry-run` | print what would be created, write nothing |
 | `--silent` | print only the new id |
 
@@ -116,3 +118,16 @@ Asks are absent from default lists, counts, statistics, lane capacity and
 `ready`, including lapsed deferred Asks. `list --type ask` and `count --type ask`
 select them explicitly; exact `show` still reads them. The older `question`
 type remains ordinary work and is not silently migrated.
+
+## The repository label
+
+A seed has no repository field. The repository its work lands in is the label
+`repo:<owner>/<name>`, for example `-l repo:scbrown/seeds`. The owner is
+letters, digits and `-`; the name is letters, digits, `.`, `_` and `-`. A
+`repo:` label of any other form is refused (exit 5) by `create`, `update`,
+`label add` and `label rename`, and by the seed shape (`seeds:SeedShape`) on
+every write. A seed may carry more than one.
+
+A `task`, `bug` or `feature` created without a `repo:` label gets one advisory
+line on stderr naming the `sd label add` that fills it. The seed is written
+either way, and `--json` output is unchanged.

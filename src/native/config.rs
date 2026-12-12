@@ -61,6 +61,26 @@ pub(super) fn background_reads() -> bool {
         .is_ok_and(|value| value.trim().eq_ignore_ascii_case("background"))
 }
 
+/// Total remote search budget, deliberately below the server's query budget.
+pub(super) fn search_timeout() -> Result<std::time::Duration> {
+    let millis = match std::env::var("SEEDS_SEARCH_TIMEOUT_MS") {
+        Ok(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (1..=9000).contains(n))
+            .ok_or_else(|| {
+                config_error("SEEDS_SEARCH_TIMEOUT_MS must be an integer in 1..=9000".into())
+            })?,
+        Err(std::env::VarError::NotPresent) => 5000,
+        Err(_) => {
+            return Err(config_error(
+                "SEEDS_SEARCH_TIMEOUT_MS is not Unicode".into(),
+            ))
+        }
+    };
+    Ok(std::time::Duration::from_millis(millis))
+}
+
 /// One config file's contents.
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

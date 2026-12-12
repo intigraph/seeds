@@ -1,6 +1,6 @@
 [package]
 name = "seeds-ai"
-version = "0.34.0"
+version = "0.38.6"
 edition = "2021"
 description = "A beads-compatible issue tracker for AI agents that stores work items as facts in a quipu knowledge graph"
 license = "Apache-2.0"
@@ -39,8 +39,8 @@ native = ["dep:spargebra", "dep:libc", "dep:url", "dep:clap", "dep:clap_complete
 shacl = ["quipu/shacl", "dep:shacl-pin"]
 
 [dependencies]
-# Exact published pin with MiniQuipu::open_recorded and atomic mini writes.
-quipu = { package = "quipu-ai", version = "=0.19.10", default-features = false }
+# Match the pinned acceptance producer, including declaration bindings.
+quipu = { package = "quipu-ai", version = "0.19.18", git = "https://github.com/intigraph/quipu", rev = "3c80b57950423acc49055d7823c1fff92fc29fd9", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 # XSD canonical lexical forms for the typed times and the duration seeds
@@ -71,7 +71,7 @@ jiff = { version = "0.2", optional = true }
 # --agent-context @file.yaml (already in the tree via shacl; MIT OR Apache-2.0).
 yaml-rust2 = { version = "0.10", optional = true }
 # Match the pinned shared-applier release's SHACL engine.
-shacl-pin = { package = "shacl", version = "=0.3.36", optional = true }
+shacl-pin = { package = "shacl", version = "=0.3.42", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"

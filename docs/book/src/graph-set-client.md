@@ -51,14 +51,32 @@ fallback. Reads use `/graph-sets/query` with the complete seven-graph read set a
 validate the returned composition cut. Historical pins are unsupported; a
 behind-witness cut is not a historical replay facility.
 
-`sd history` refuses on a selected routed project with exit 2 and the message
-"history is not available on routed projects yet (aegis-n0wc.5.9)".
-JSON errors include `error.details.code = "history_unsupported_routed"`.
-This also applies to `--retained-facts`; no history request is sent.
+`sd history` reads the owner's own history when the server admits it. The
+server must answer `GET /transactions?qualified=true` with a `next_cursor`
+vector that names the profile's `store_id` and `log_epoch`; a server without
+central composed reads answers the legacy shape and is not admitted. Each
+version is read with a single-owner historical query, `tx:
+{store_id, log_epoch, local_tx}`, over an explicit `FROM`/`FROM NAMED`
+dataset of the profile graphs the read names. Version `tx` values are that
+owner's `local_tx`, and JSON adds `owner: {store_id, log_epoch}`.
+
+Anything short of admission (an unreachable server, a legacy-only server, a
+stale epoch or an absent owner) keeps the explicit refusal: exit 2,
+"history is not available on routed projects yet", with
+`error.details.code = "history_unsupported_routed"`, the legacy read command,
+and `error.details.capability` naming why. A pinned read that quipu refuses
+after admission (a stale epoch, a cross-owner pin) exits 2 with
+`error.details.code = "history_owner_refused"`. A seed migrated to the
+owner at cutover has its earliest owner version above revision 1; its earlier
+versions are only in the legacy store, so it exits 2 with
+`error.details.code = "history_precutover_routed"`,
+`earliest_routed_revision` and the legacy read command. None of these prints
+partial history, and none falls back to legacy history. `--retained-facts` still
+refuses before any request. `sd show --at` remains refused in this mode.
 Legacy projects retain transaction history.
 
 The initial command set is create, update, close, comments add/list, show,
-list, ready, blocked, search and count. Other commands refuse. Bulk create,
+list, ready, blocked, search, count and history. Other commands refuse. Bulk create,
 stdin payloads and file-indirected agent context are outside this pilot.
 Description and comment files are bounded to 1 MiB and included by content in
 the intent digest; a changed file refuses before send. The global semantic

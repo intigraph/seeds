@@ -163,8 +163,9 @@ seeds:SeedShape a sh:NodeShape ;
     ] ;
     sh:property [
         sh:path schema:agent ;
+        sh:maxCount 1 ;
         sh:nodeKind sh:IRI ;
-        sh:message "seeds: an assignee is a principal IRI" ;
+        sh:message "seeds: a seed has at most one assignee, a principal IRI" ;
     ] ;
     sh:property [
         sh:path schema:creator ;
@@ -182,6 +183,13 @@ seeds:SeedShape a sh:NodeShape ;
         sh:path schema:keywords ;
         sh:datatype xsd:string ;
         sh:message "seeds: a label is a string" ;
+    ] ;
+    # A repo label names the repository the work lands in: repo:<owner>/<name>.
+    # Labels not starting with "repo:" pass (no lookahead, so spelled out).
+    sh:property [
+        sh:path schema:keywords ;
+        sh:pattern "^(repo:[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]*[A-Za-z0-9_-][A-Za-z0-9._-]*|([^r]|r[^e]|re[^p]|rep[^o]|repo[^:])[\\s\\S]*|r|re|rep|repo|)$" ;
+        sh:message "seeds: a repo label is repo:<owner>/<name>" ;
     ] ;
     sh:property [
         sh:path schema:dateCreated ;

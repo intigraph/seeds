@@ -328,6 +328,79 @@ pub trait Backend {
         ))
     }
 
+    /// Send and return the verified original receipt, including on keyed retries.
+    fn message_deliver(
+        &mut self,
+        ctx: &Ctx,
+        window: &str,
+        message: &crate::message::Message,
+        source: &str,
+    ) -> Result<(bool, u64, String, crate::message::Message)> {
+        let (written, tx) = self.message_send(ctx, window, message, source)?;
+        let (window, original) = self.message_receipt(&message.id)?.ok_or_else(|| {
+            crate::error::SdError::new(
+                crate::error::ErrorKind::Indeterminate,
+                "message write has no verified delivery receipt",
+            )
+        })?;
+        Ok((written, tx, window, original))
+    }
+
+    /// A bounded unread inbox with its full matching count. Coverage failures
+    /// refuse the view; a page is never presented as a complete mailbox.
+    fn message_inbox(
+        &self,
+        windows: &[String],
+        recipient: &str,
+        since: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::message::Inbox> {
+        crate::message::validate_inbox(windows, recipient, limit)?;
+        let project = self
+            .project_graph()
+            .ok_or_else(|| crate::error::SdError::usage("inbox needs a project graph"))?;
+        if windows
+            .iter()
+            .any(|w| !crate::message::is_window_of(project, w))
+        {
+            return Err(crate::error::SdError::usage(
+                "inbox window is outside the project",
+            ));
+        }
+
+        let mut messages = Vec::new();
+        let unique: std::collections::BTreeSet<_> = windows.iter().collect();
+        for window in unique {
+            let listing = self.message_unread_listing_since(
+                std::slice::from_ref(window),
+                Some(recipient),
+                since,
+            )?;
+            if !listing.warnings.is_empty() {
+                return Err(crate::error::SdError::failed(listing.warnings.join("; ")));
+            }
+            messages.extend(listing.messages.into_iter().map(|m| (window.clone(), m)));
+        }
+        messages.sort_by(|a, b| (&a.1.sent_at, &a.1.id, &a.0).cmp(&(&b.1.sent_at, &b.1.id, &b.0)));
+        let total = messages.len();
+        messages.truncate(limit);
+        Ok(crate::message::Inbox { messages, total })
+    }
+
+    /// Atomically mark a message only when it belongs to this recipient.
+    /// Backends must implement the guard inside their write transaction.
+    fn message_ack(
+        &mut self,
+        _ctx: &Ctx,
+        _window: &str,
+        _id: &str,
+        _recipient: &str,
+    ) -> Result<bool> {
+        Err(crate::error::SdError::usage(
+            "this backend has no atomic recipient ACK",
+        ))
+    }
+
     /// Resolve a delivery's immutable binding and original message. An unreadable,
     /// malformed or dangling binding is an error, never evidence of absence.
     fn message_receipt(&self, _id: &str) -> Result<Option<(String, crate::message::Message)>> {
@@ -553,6 +626,13 @@ pub trait Backend {
         Ok(None)
     }
 
+    /// On a routed (graph-set) project: admit owner-qualified history on this
+    /// server and name the owner `{store_id, log_epoch}` its transactions are
+    /// local to, or refuse. `None` means the project is not routed.
+    fn routed_history_owner(&self) -> Result<Option<serde_json::Value>> {
+        Ok(None)
+    }
+
     /// Resolve a history search probe to its next committed source transaction.
     /// `None` is a proven upper bound, not a current-state snapshot. Legacy/local
     /// backends support arbitrary historical bounds; remote backends must resolve
@@ -643,6 +723,12 @@ pub trait Backend {
     /// The ids the ready definition ([`crate::vocab::ready_query`]) selects, as
     /// of `at`. Filters and the defer date are applied by the caller.
     fn ready_ids(&self, at: Option<u64>) -> Result<Vec<String>>;
+
+    /// Optional, bounded operator-link evidence. Failure is advisory UNKNOWN.
+    /// Historical reads must never call this current-state reader.
+    fn directive_rank_evidence(&self) -> Result<Option<crate::directive_rank::Evidence>> {
+        Ok(None)
+    }
 
     /// The lane caps the project file sets (`[lanes]` in
     /// `.seeds/config.toml`), handed to the backend by the native layer

@@ -66,6 +66,17 @@ else, or to change the id prefix, see [Configuration](config.md).
 - **An older version prints.** Another copy is earlier on your `PATH`:
   `which -a sd`. If `sd --version` does not print `sd <version>`, it is
   a different `sd`.
+- **A push read is slow or refused with `push read UNKNOWN
+  [reason=proof_budget]`.** Run the same read again with
+  `SEEDS_DEBUG_PHASES=1`, for example `SEEDS_DEBUG_PHASES=1 sd --json ready`.
+  The client writes one extra JSON line to stderr (`"type":
+  "sd_push_read_phases"`), even on refusal, that splits the time into reaching
+  the reader, queue wait, catch-up apply, snapshot build, selection, hydration,
+  render, proof check and reply transport. The largest field tells you where
+  the time went. Stdout and the exit code are unchanged, and the timer costs
+  nothing when the variable is unset. The reader and client must both be new
+  enough to support it; restart the resident reader after upgrading. Fields are
+  described in [Push-backed local reads](push-reads.md#opt-in-json-phase-timer).
 
 ## Keep seeds small
 

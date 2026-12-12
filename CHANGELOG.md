@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-12
+
+### Added
+
+- *(comments)* Guide splitting and bound default show history (#407) ([d714041](https://github.com/scbrown/seeds/commit/d714041d57e7e6fe5f52493fe73ff6f34c1826b9))
+
 ### Added
 
 - *(comments)* `sd comments add` warns on stderr once a seed has 20 or more comments or 20,000 or more comment characters, naming the split step; it never refuses. Thresholds are configurable under `[comments]`, and `--quiet-fence` silences it

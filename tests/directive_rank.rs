@@ -135,7 +135,7 @@ fn typed_directive(b: &mut QuipuBackend, id: &str) {
     use quipu::{Datum, Op, Value};
     let aegis = seeds::vocab::AEGIS;
     let store = b.store_mut();
-    let mut term = |iri: String| store.intern(&iri).unwrap();
+    let term = |iri: String| store.intern(&iri).unwrap();
     let directive = term(format!("{aegis}stiwi-directive-test-typed"));
     let rdf_type = term("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into());
     let class = term(format!("{aegis}Directive"));

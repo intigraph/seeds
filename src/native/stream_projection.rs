@@ -270,6 +270,13 @@ impl StreamBoard {
     }
 
     #[cfg(unix)]
+    /// Drop the read memo, so the next read is cold (tests that measure
+    /// phases a warm read legitimately skips).
+    #[cfg(test)]
+    pub(crate) fn drop_read_memo(&mut self) {
+        let _ = self.backend.store_mut();
+    }
+
     pub(super) fn debug_phases(&mut self, enabled: bool) {
         self.debug_phases = enabled;
         self.backend.set_read_observer(Some(if enabled {

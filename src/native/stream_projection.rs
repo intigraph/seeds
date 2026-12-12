@@ -37,6 +37,70 @@ impl StreamBoard {
         expected: &SourceBinding,
         key: &str,
     ) -> Result<Self> {
+        let trust = Self::trust(graph, &manifest, expected, key)?;
+        let store = Store::open_in_memory()?;
+        let mut applier = Applier::open(&store)?;
+        applier.require_signed_bootstrap(trust)?;
+        Ok(Self::assemble(store, applier, graph, manifest, false))
+    }
+
+    /// Resume a replica from a [`Self::snapshot`] image instead of replaying
+    /// the bootstrap cut. The image's persisted admission must be this exact
+    /// operator pin (key, source, scope, policy and manifest hash), and its
+    /// committed cursor at or past the pinned cut's watermark; anything else
+    /// refuses, and the caller bootstraps from the pinned cut instead. The
+    /// stream then resumes from the image's committed cursor, and reads stay
+    /// refused until a fresh signed proof arrives, exactly as after bootstrap.
+    pub fn resume(
+        graph: &str,
+        manifest: Manifest,
+        expected: &SourceBinding,
+        key: &str,
+        image: &[u8],
+    ) -> Result<Self> {
+        let trust = Self::trust(graph, &manifest, expected, key)?;
+        let store = Store::open_from_bytes(image)
+            .map_err(|_| SdError::refused("replica snapshot is not a store image"))?;
+        let mut applier = Applier::open(&store)?;
+        applier
+            .require_signed_bootstrap(trust)
+            .map_err(|_| SdError::refused("replica snapshot is not this pinned bootstrap"))?;
+        let resumable = applier.progress().is_some_and(|p| {
+            p.source.store_id == manifest.source.store_id
+                && p.source.log_epoch == manifest.source.log_epoch
+                && p.source_tx >= manifest.watermark_tx
+        });
+        if !resumable {
+            return Err(SdError::refused(
+                "replica snapshot has no committed bootstrap",
+            ));
+        }
+        Ok(Self::assemble(store, applier, graph, manifest, true))
+    }
+
+    /// The committed replica as a store image for [`Self::resume`]: only a
+    /// bootstrapped replica, between frames. A chunked source transaction is
+    /// buffered outside the store until its commit barrier, so the image never
+    /// holds part of one; resuming replays it from the image's cursor.
+    pub fn snapshot<T>(&self, write: impl FnOnce(&[u8]) -> T) -> Result<T> {
+        if !self.bootstrapped {
+            return Err(SdError::refused("replica bootstrap is incomplete"));
+        }
+        Ok(self.backend.store().with_serialized_db(write)?)
+    }
+
+    /// The committed source transaction this replica holds, if any.
+    pub fn applied_source_tx(&self) -> Option<i64> {
+        self.applier.progress().map(|p| p.source_tx)
+    }
+
+    /// Check the operator pin and build the applier's bootstrap trust.
+    fn trust(
+        graph: &str,
+        manifest: &Manifest,
+        expected: &SourceBinding,
+        key: &str,
+    ) -> Result<BootstrapTrust> {
         let mut graphs = vec![graph.to_owned(), vocab::ephemeral_graph(graph)];
         graphs.sort();
         let binding = SourceBinding {
@@ -68,8 +132,6 @@ impl StreamBoard {
                 "replica bootstrap binding or completeness mismatch",
             ));
         }
-        let store = Store::open_in_memory()?;
-        let mut applier = Applier::open(&store)?;
         // Signed bootstrap AND signed transaction bodies. The shared applier
         // checks each tx body's signature (session, store, epoch, scope,
         // frame sequence, source tx, records digest) only once bootstrap
@@ -77,18 +139,27 @@ impl StreamBoard {
         // apply unsigned or tampered bodies. Every field is the operator pin.
         let manifest_sha256 = format!(
             "sha256:{}",
-            super::attest::sha256_hex(&quipu::replica_manifest::manifest_bytes(&manifest)?)
+            super::attest::sha256_hex(&quipu::replica_manifest::manifest_bytes(manifest)?)
         );
-        applier.require_signed_bootstrap(BootstrapTrust {
+        Ok(BootstrapTrust {
             public_key_hex: key.to_owned(),
             source: Source {
-                store_id: binding.store_id.clone(),
-                log_epoch: binding.log_epoch.clone(),
+                store_id: binding.store_id,
+                log_epoch: binding.log_epoch,
             },
-            scope_digest: binding.scope_digest.clone(),
-            policy_digest: binding.policy_digest.clone(),
+            scope_digest: binding.scope_digest,
+            policy_digest: binding.policy_digest,
             manifest_sha256,
-        })?;
+        })
+    }
+
+    fn assemble(
+        store: Store,
+        applier: Applier,
+        graph: &str,
+        manifest: Manifest,
+        bootstrapped: bool,
+    ) -> Self {
         let mut backend = QuipuBackend::read_only(store, graph);
         backend.set_read_observer(Some(super::list_spans::observe_backend));
         // The manifest admits exactly the board graphs (checked above), so
@@ -97,14 +168,14 @@ impl StreamBoard {
         // Reads between two applied frames see one unchanged replica; memo
         // its store-level answers (frames clear it through store_mut).
         backend.set_read_memo(true);
-        Ok(Self {
+        Self {
             backend,
             applier,
             manifest,
-            bootstrapped: false,
+            bootstrapped,
             #[cfg(unix)]
             debug_phases: false,
-        })
+        }
     }
 
     /// Feed an unchanged transport frame to the ONE shared applier.

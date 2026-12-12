@@ -30,6 +30,10 @@ struct Tree {
     replica: StreamBoard,
     session: Session,
     id: String,
+    key: Arc<SigningIdentity>,
+    manifest: quipu::asof_share::Manifest,
+    binding: SourceBinding,
+    public: String,
 }
 impl Tree {
     fn new() -> Self {
@@ -95,10 +99,10 @@ impl Tree {
             graphs,
             context_graphs: vec![],
             since: cut.manifest.watermark_tx,
-            expected_store_id: binding.store_id,
+            expected_store_id: binding.store_id.clone(),
         };
         let (session, open) =
-            Session::open(source.store(), &req, "fixture-session".into(), key).unwrap();
+            Session::open(source.store(), &req, "fixture-session".into(), key.clone()).unwrap();
         assert!(matches!(
             replica.apply_frame(open.event, &open.data, 1).unwrap(),
             Outcome::SessionOpened { .. }
@@ -108,6 +112,10 @@ impl Tree {
             replica,
             session,
             id,
+            key,
+            manifest: cut.manifest,
+            binding,
+            public,
         }
     }
     fn feed(&mut self, frames: Vec<Frame>, now: u64) {
@@ -379,4 +387,82 @@ fn signed_transaction_bodies_apply_and_tampered_ones_refuse_without_progress() {
         });
         frame["signature"] = serde_json::json!(other.sign(&message));
     });
+}
+
+fn retitle(t: &mut Tree, title: &str) {
+    engine::update(
+        &mut t.source,
+        &ctx(),
+        std::slice::from_ref(&t.id),
+        &UpdateReq {
+            title: Some(title.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_restart_resumes_its_snapshot_and_tails_the_stream_from_its_cursor() {
+    let mut t = Tree::new();
+    t.prove(1, 1, 2);
+    retitle(&mut t, "after");
+    t.prove(2, 3, 4);
+    let image = t.replica.snapshot(<[u8]>::to_vec).unwrap();
+    let cursor = t.replica.stream_request().unwrap().since;
+    // A change the image does not hold: the resumed stream must deliver it.
+    retitle(&mut t, "later");
+
+    let mut resumed =
+        StreamBoard::resume(GRAPH, t.manifest.clone(), &t.binding, &t.public, &image).unwrap();
+    assert_eq!(resumed.applied_source_tx(), t.replica.applied_source_tx());
+    assert!(
+        resumed.list(&ListReq::default(), 5, 5000).is_err(),
+        "a resumed replica serves nothing before a fresh proof"
+    );
+    assert!(
+        resumed.apply_frame("quipu.asof", "{}", 5).is_err(),
+        "a resumed replica is bootstrapped"
+    );
+    let req = resumed.stream_request().unwrap();
+    assert_eq!(req.since, cursor);
+    let (mut session, open) =
+        Session::open(t.source.store(), &req, "restart".into(), t.key.clone()).unwrap();
+    resumed.apply_frame(open.event, &open.data, 5).unwrap();
+    resumed.challenge([3; 16], 5).unwrap();
+    let (frames, answered) = session.poll(t.source.store(), 100, Some([3; 16])).unwrap();
+    assert!(answered);
+    for f in frames {
+        resumed.apply_frame(f.event, &f.data, 6).unwrap();
+    }
+    let got = resumed.list(&ListReq::default(), 6, 5000).unwrap();
+    assert_eq!(got.value.issues[0].title, "later");
+    assert_eq!(got.progress.source_tx, t.source.snapshot(None).unwrap().tx);
+}
+
+#[test]
+fn a_snapshot_resumes_only_under_its_own_pin_and_committed_bootstrap() {
+    let t = Tree::new();
+    let image = t.replica.snapshot(<[u8]>::to_vec).unwrap();
+    // Another stream key is another operator pin.
+    let doc = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    let other = quipu::signing::public_key_hex(&Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap());
+    assert!(StreamBoard::resume(GRAPH, t.manifest.clone(), &t.binding, &other, &image).is_err());
+    // Not a store image at all.
+    assert!(StreamBoard::resume(
+        GRAPH,
+        t.manifest.clone(),
+        &t.binding,
+        &t.public,
+        b"not a store"
+    )
+    .is_err());
+    // An empty replica has no committed bootstrap to snapshot or resume.
+    let empty = StreamBoard::empty(GRAPH, t.manifest.clone(), &t.binding, &t.public).unwrap();
+    assert!(empty.snapshot(<[u8]>::to_vec).is_err());
+    let blank = quipu::Store::open_in_memory()
+        .unwrap()
+        .serialize_db()
+        .unwrap();
+    assert!(StreamBoard::resume(GRAPH, t.manifest.clone(), &t.binding, &t.public, &blank).is_err());
 }

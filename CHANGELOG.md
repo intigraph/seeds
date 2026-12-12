@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-12-12
+
+### Fixed
+
+- *(ready)* Typed directive links are UNKNOWN on a board projection (#464) ([44fcf4a](https://github.com/scbrown/seeds/commit/44fcf4a97da232a3f8910e932dc5741329022f29))
+- *(ready)* Split directive evidence reads; hand typed links to the reader (#467) ([a985696](https://github.com/scbrown/seeds/commit/a985696f98fbda74b062cb8c90dac00770120cb8))
+
 ### Fixed
 
 - *(ready)* Directive evidence is two separately bounded reads, board and typed, and board rows are packed. Before, the single response passed its 512 KiB bound on a large board, so `sd ready` against a remote primary applied no directive ordering at all

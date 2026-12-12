@@ -1,0 +1,87 @@
+//! Current-state read memo for a push-fed replica (the push reader).
+//!
+//! The reader answers one request at a time, and every `sd ready` or `sd list`
+//! re-read the same unchanged replica: about eleven thousand per-entity fact
+//! reads and a handful of selection queries per call on vati, ~1.25 s, while
+//! the replica's transaction head moved about ten times an hour. Reads queued
+//! behind that cost in the socket backlog.
+//!
+//! The memo holds store-level answers only (an entity's current facts, a
+//! current-state query's rows, a status selection), never an engine result,
+//! so nothing time-dependent (deferral expiry, due dates) is cached. It is
+//! keyed by the store's transaction head and dropped on every mutable store
+//! access, so a replica that applied a frame never serves an older answer.
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+
+use quipu::sparql::QueryResult;
+
+use crate::model::Fact;
+
+/// Entries before the memo starts over, so an unusual read mix cannot grow it
+/// without bound between two replica transactions.
+const MAX_ENTRIES: usize = 200_000;
+
+#[derive(Default)]
+pub(super) struct Memo {
+    head: Option<i64>,
+    facts: HashMap<(i64, String), Option<Arc<Vec<Fact>>>>,
+    rows: HashMap<String, Arc<QueryResult>>,
+    status: HashMap<(String, String), Arc<BTreeSet<String>>>,
+}
+
+impl Memo {
+    fn len(&self) -> usize {
+        self.facts.len() + self.rows.len() + self.status.len()
+    }
+
+    /// Keep the memo only while the store is at `head`.
+    pub(super) fn at(&mut self, head: i64) {
+        if self.head != Some(head) || self.len() >= MAX_ENTRIES {
+            *self = Self {
+                head: Some(head),
+                ..Self::default()
+            };
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn facts(&self, g: i64, iri: &str) -> Option<Option<Arc<Vec<Fact>>>> {
+        self.head?;
+        self.facts.get(&(g, iri.to_string())).cloned()
+    }
+
+    pub(super) fn put_facts(&mut self, g: i64, iri: &str, facts: Option<Arc<Vec<Fact>>>) {
+        if self.head.is_some() {
+            self.facts.insert((g, iri.to_string()), facts);
+        }
+    }
+
+    pub(super) fn rows(&self, sparql: &str) -> Option<Arc<QueryResult>> {
+        self.head?;
+        self.rows.get(sparql).cloned()
+    }
+
+    pub(super) fn put_rows(&mut self, sparql: &str, rows: Arc<QueryResult>) {
+        if self.head.is_some() {
+            self.rows.insert(sparql.to_string(), rows);
+        }
+    }
+
+    pub(super) fn status(&self, key: &(String, String)) -> Option<Arc<BTreeSet<String>>> {
+        self.head?;
+        self.status.get(key).cloned()
+    }
+
+    pub(super) fn put_status(&mut self, key: (String, String), subjects: Arc<BTreeSet<String>>) {
+        if self.head.is_some() {
+            self.status.insert(key, subjects);
+        }
+    }
+}
+
+/// The memo slot a backend carries: `None` unless the reader enabled it.
+pub(super) type Slot = Option<Mutex<Memo>>;

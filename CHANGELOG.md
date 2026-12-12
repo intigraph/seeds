@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- *(read-stream)* The push reader memoizes current-state store reads between replica transactions, so repeated `ready`/`list` reads of an unchanged replica no longer re-read every entity; answers are unchanged and a new transaction or applied frame drops the memo.
+
 ## [0.40.0] - 2026-12-12
 
 ### Fixed

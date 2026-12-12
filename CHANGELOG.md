@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.40.1] - 2026-12-12
+
+### Perf
+
+- *(read-stream)* Memoize current-state reads between replica transactions (#468) ([ee56ba1](https://github.com/scbrown/seeds/commit/ee56ba145362cdbac1ffa70ac84c9a1a0885b30c))
+
 ### Fixed
 
 - *(read-stream)* The push reader memoizes current-state store reads between replica transactions, so repeated `ready`/`list` reads of an unchanged replica no longer re-read every entity; answers are unchanged and a new transaction or applied frame drops the memo.

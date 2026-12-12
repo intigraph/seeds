@@ -10,6 +10,12 @@ All notable changes to this project will be documented in this file.
 - *(ready)* A push-read client reads typed operator Directive links with its own read principal, caches them for five minutes, and hands them to the reader, so projection pages are complete again. A failed or stale read leaves the page marked partial
 - *(ready)* On a push-read projection, typed operator Directive links are UNKNOWN instead of silently empty. Label evidence still orders the page, typed-only work keeps ordinary order, and the page is marked partial (`"directive_ordering": "partial"` on each `--json` row, plus a warning)
 
+## [0.39.0] - 2026-12-12
+
+### Added
+
+- *(comments)* Guide splitting and bound default show history (#407) ([d714041](https://github.com/scbrown/seeds/commit/d714041d57e7e6fe5f52493fe73ff6f34c1826b9))
+
 ### Added
 
 - *(comments)* `sd comments add` warns on stderr once a seed has 20 or more comments or 20,000 or more comment characters, naming the split step; it never refuses. Thresholds are configurable under `[comments]`, and `--quiet-fence` silences it

@@ -155,10 +155,19 @@ fn private_parent(path: &Path, what: &str) -> Result<()> {
     if !path.is_absolute() {
         return Err(unknown(&format!("absolute local {what} required")));
     }
-    let meta =
-        io(fs::symlink_metadata(path.parent().ok_or_else(|| {
-            unknown(&format!("{what} parent missing"))
-        })?))?;
+    // Name which pinned input is unavailable: an operator could not
+    // tell a missing snapshot directory from a missing socket directory. `what`
+    // is a fixed label; no path or OS text crosses this boundary. The prefix
+    // keeps the refusal class (transport_unavailable).
+    let meta = fs::symlink_metadata(
+        path.parent()
+            .ok_or_else(|| unknown(&format!("{what} parent missing")))?,
+    )
+    .map_err(|_| {
+        unknown(&format!(
+            "local transport or pinned input unavailable: {what} parent"
+        ))
+    })?;
     if !meta.is_dir() || meta.uid() != uid() || meta.mode() & 0o077 != 0 {
         return Err(unknown(&format!(
             "{what} parent must be private to this UID"

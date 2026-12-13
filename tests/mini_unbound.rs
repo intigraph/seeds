@@ -1,10 +1,7 @@
 #![cfg(feature = "native")]
 // Standalone (UNBOUND) proposal minis: sd writes land in the mini, never at home.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
-use quipu::{
-    store::{graph_owner::mini_fork::local::unbound::UnboundMini, AsOf},
-    Store,
-};
+use quipu::{store::graph_owner::mini_fork::local::unbound::UnboundMini, Store};
 use seeds::{
     backend::{Backend, Ctx},
     engine::{self, CreateReq},
@@ -27,6 +24,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_writable(vec![G.to_string(), vocab::provenance_graph(G)])
+    }
+
+    fn with_writable(writable: Vec<String>) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -56,7 +57,6 @@ impl Fixture {
         let minis = dir.path().join("minis");
         std::fs::create_dir(&minis).unwrap();
         std::fs::set_permissions(&minis, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let writable = vec![G.to_string(), vocab::provenance_graph(G)];
         let mini =
             UnboundMini::create(&minis, "seat.db", "proposal", "seat", &writable, NOW).unwrap();
         let entry = mini.entry().clone();
@@ -138,27 +138,6 @@ fn proposal_lands_in_the_unbound_mini_and_not_at_home() {
     let b = f.open();
     let tx = b.store().latest_tx_id().unwrap();
     assert_eq!(tx, head + 1, "one local transaction");
-    assert!(b
-        .snapshot(None)
-        .unwrap()
-        .seeds
-        .values()
-        .any(|s| s.title == "held proposal"));
-    for graph in [G.to_owned(), vocab::provenance_graph(G)] {
-        let g = b.store().committed_graph_id(&graph).unwrap().unwrap();
-        assert!(b
-            .store()
-            .facts_as_of_in_graph(
-                &AsOf {
-                    tx: None,
-                    valid_at: None
-                },
-                g
-            )
-            .unwrap()
-            .iter()
-            .any(|fact| fact.tx == tx));
-    }
     let id = b
         .snapshot(None)
         .unwrap()
@@ -168,6 +147,21 @@ fn proposal_lands_in_the_unbound_mini_and_not_at_home() {
         .unwrap()
         .id
         .clone();
+    let store = b.store();
+    let item = store.lookup(&vocab::item_iri(&id)).unwrap().unwrap();
+    let wrote = store.lookup(&vocab::seeds("wrote")).unwrap().unwrap();
+    let facts = |graph: &str| {
+        let g = store.committed_graph_id(graph).unwrap().unwrap();
+        store.current_facts_in_graph(g).unwrap()
+    };
+    let project = facts(G);
+    let provenance = facts(&vocab::provenance_graph(G));
+    assert!(project.iter().any(|f| f.entity == item && f.tx == tx));
+    assert!(project.iter().all(|f| f.attribute != wrote));
+    assert!(provenance
+        .iter()
+        .any(|f| f.attribute == wrote && f.tx == tx));
+    assert!(provenance.iter().all(|f| f.entity != item));
     drop(b);
     for args in [
         vec!["update", id.as_str(), "--title", "updated proposal"],
@@ -280,4 +274,22 @@ fn a_graph_outside_the_unbound_members_refuses() {
         home_before,
         "home untouched"
     );
+}
+
+#[test]
+fn project_only_registration_refuses_before_writing() {
+    let f = Fixture::with_writable(vec![G.to_string()]);
+    let home_before = std::fs::read(&f.home).unwrap();
+    let head = f.head();
+    let o = f.with_descriptor(&["create", "missing companion"]);
+    assert_eq!(o.status.code(), Some(5));
+    let message = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        message.contains("lacks writable provenance graph"),
+        "{message}"
+    );
+    assert!(message.contains(&vocab::provenance_graph(G)));
+    assert_eq!(f.head(), head);
+    assert!(f.open().snapshot(None).unwrap().seeds.is_empty());
+    assert_eq!(std::fs::read(&f.home).unwrap(), home_before);
 }

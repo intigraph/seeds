@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     backend::{Claims, Ctx},
-    error::{Result, SdError},
+    error::{ErrorKind, Result, SdError},
     projection::SourceBinding,
 };
 use clap::Parser;
@@ -34,6 +34,7 @@ mod query_terms;
 mod refusals;
 mod snapshot;
 mod spans;
+mod starting;
 mod transport;
 mod typed_side;
 
@@ -425,7 +426,15 @@ fn read_diagnostic(
         _ => return Err(unknown("operation is not a board read")),
     }
     .map_err(|_| unknown("read argument encoding failed"))?;
-    let meta = io(fs::symlink_metadata(&c.socket))?;
+    // No socket yet, or a socket nobody listens on: BUSY while the reader
+    // announces its start, otherwise the UNKNOWN it always was.
+    let meta = fs::symlink_metadata(&c.socket).map_err(|e| {
+        if starting::absent(&e) {
+            starting::not_ready(&c.socket, SystemTime::now())
+        } else {
+            unknown("local transport or pinned input unavailable")
+        }
+    })?;
     if !meta.file_type().is_socket() || meta.uid() != uid() || meta.mode() & 0o077 != 0 {
         return Err(unknown("socket is not private to its admitted UID"));
     }
@@ -441,7 +450,13 @@ fn read_diagnostic(
     loop {
         let started = Instant::now();
         let mut span = spans::Client::new(cli.command.name(), started);
-        let mut stream = io(UnixStream::connect(&c.socket))?;
+        let mut stream = UnixStream::connect(&c.socket).map_err(|e| {
+            if starting::absent(&e) {
+                starting::not_ready(&c.socket, SystemTime::now())
+            } else {
+                unknown("local transport or pinned input unavailable")
+            }
+        })?;
         span.connected();
         timeout(&stream)?;
         io(stream.set_read_timeout(Some(reply_timeout(cfg.read_park_ms))))?;
@@ -1064,6 +1079,9 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
             vec![],
         ));
     }
+    // Readers that arrive before the socket is bound are told BUSY, not
+    // UNKNOWN; the marker goes when this start succeeds or fails.
+    let starting = starting::announce(&c.socket)?;
     let loading = Instant::now();
     let (mut board, origin) = c.startup_board()?;
     eprintln!(
@@ -1087,6 +1105,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
         fs::Permissions::from_mode(0o600),
     ))?;
     io(listener.set_nonblocking(true))?;
+    drop(starting);
     // The socket is deliberately retained on failure, requiring explicit normal
     // service recovery rather than silently replacing another consumer.
     let mut incoming = Some(open_stream(&remote, &board)?);

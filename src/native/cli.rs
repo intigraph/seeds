@@ -117,6 +117,19 @@ pub enum Command {
         /// exit: no network, socket, stream or credential read
         #[arg(long, value_name = "STAGED_IMAGE", conflicts_with = "check")]
         write_snapshot: Option<std::path::PathBuf>,
+        /// Pre-install gate for a staged image: resume it offline under the
+        /// pin, read the live head from the serving reader, and refuse when
+        /// the image lags it by more than --max-lag-tx. Installs nothing
+        #[arg(
+            long,
+            value_name = "STAGED_IMAGE",
+            conflicts_with_all = ["check", "write_snapshot"],
+            requires = "max_lag_tx"
+        )]
+        check_snapshot: Option<std::path::PathBuf>,
+        /// Most source transactions a staged image may lag the live head
+        #[arg(long, value_name = "TX", requires = "check_snapshot")]
+        max_lag_tx: Option<u64>,
     },
     /// Execute a bounded SELECT/ASK from JSON stdin on the admitted push projection
     #[cfg(unix)]

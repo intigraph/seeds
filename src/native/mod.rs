@@ -1381,8 +1381,13 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
         config,
         check,
         write_snapshot,
+        check_snapshot,
+        max_lag_tx,
     } = &cli.command
     {
+        if let (Some(staged), Some(max_lag_tx)) = (check_snapshot, max_lag_tx) {
+            return read_stream::check_snapshot(cfg, config, staged, *max_lag_tx);
+        }
         if let Some(staged) = write_snapshot {
             return read_stream::write_snapshot(cfg, config, staged);
         }

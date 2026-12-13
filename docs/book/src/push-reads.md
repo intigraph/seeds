@@ -129,6 +129,38 @@ path is spelled. It cannot be combined with `--check`.
 To use the image, install it at the packet's `snapshot` path (a private 0600
 file owned by the reader's UID) before the reader starts. That start logs `replay_load source=snapshot`.
 
+### Check a staged image before installing it
+
+A resumed image serves at once and then catches up through the signed stream
+from its own `source_tx`, so the further it lags the live head, the longer that
+catch-up. The reader itself cannot refuse an old image at start: its only
+fallback is the pinned bootstrap cut, which is older still. Check the staged
+image before installing it instead:
+
+```text
+sd read-stream --config /absolute/private/reader.json --check-snapshot /absolute/private/staging/replica.snapshot --max-lag-tx 50000
+```
+
+`--check-snapshot` resumes the staged image offline under the packet's pin to
+read its `source_tx`. Like any resume, this holds the image in memory. It then
+asks the serving reader for the live head with one scoped `ASK` over the
+packet's private socket. The answer is accepted only under the packet's exact
+binding and within its freshness bound. The check refuses, exiting non-zero,
+when the head minus the image's `source_tx` exceeds `--max-lag-tx`; then re-stage
+the image. A head that cannot be read (no serving reader, another binding, a
+stale reply, or a reader refusal) is `UNKNOWN` and never a pass. The command
+writes, moves and installs nothing, and it reports `image_source_tx`,
+`head_source_tx` and `lag_tx`.
+
+The bound is a flag rather than a packet key because readers refuse unknown
+packet keys, including an older reader you may roll back to. It is in
+transactions because a reader reply carries no source commit time. To bound
+the catch-up time, divide by a measured catch-up rate.
+
+An image written by `--write-snapshot` is always at the pinned cut's
+`source_tx`, so its lag is the pin's age. If the lag is too large, cut a newer
+pin, not a newer image of the same pin.
+
 ## Read-only projection queries
 
 `sd read-stream-query` accepts a JSON object with one `query` string on stdin

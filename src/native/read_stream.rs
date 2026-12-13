@@ -499,17 +499,7 @@ fn read_diagnostic(
         let result = (|| {
             let mut reply = reply.map_err(|reason| relayed_refusal(&reason))?;
             let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if reply.version != version
-        || reply.primary_url != c.primary_url
-        || reply.graph != c.graph
-        || reply.principal != c.principal
-        || reply.store_id != c.store_id
-        || reply.log_epoch != c.log_epoch
-        || reply.scope_digest != c.scope_digest
-        || reply.policy_digest != c.policy_digest
-        // Two processes' millisecond truncations may each lose up to 1 ms.
-        || reply.held_ms > elapsed.saturating_add(2)
-            {
+            if !binds(&reply, &c, version, elapsed) {
                 return Err(unknown("IPC binding or end-to-end freshness mismatch"));
             }
             if version == 2 {
@@ -564,6 +554,20 @@ fn read_diagnostic(
         }
         return Ok(result);
     }
+}
+
+/// A reply belongs to this admitted binding and its held time fits the round trip.
+fn binds(reply: &Reply, c: &Config, version: u32, elapsed: u64) -> bool {
+    reply.version == version
+        && reply.primary_url == c.primary_url
+        && reply.graph == c.graph
+        && reply.principal == c.principal
+        && reply.store_id == c.store_id
+        && reply.log_epoch == c.log_epoch
+        && reply.scope_digest == c.scope_digest
+        && reply.policy_digest == c.policy_digest
+        // Two processes' millisecond truncations may each lose up to 1 ms.
+        && reply.held_ms <= elapsed.saturating_add(2)
 }
 
 /// The answer's staleness when the client has it: the reader's bound at its
@@ -1032,6 +1036,109 @@ fn open_stream(
         }
     });
     Ok(incoming)
+}
+
+/// `--check-snapshot STAGED --max-lag-tx N`: the pre-install gate for a staged
+/// image. A resumed image is served at once and then catches up through the
+/// stream, so how far it lags the live head is how long that catch-up takes.
+/// The reader cannot refuse an old image at start (its only fallback is the
+/// pinned cut, older still), so the refusal belongs here, before install.
+///
+/// Resumes the image offline under this pin to read its source_tx (memory
+/// like a resume; nothing written), reads the live head from the SERVING
+/// reader's bound, fresh reply, and refuses when the lag exceeds N. A head
+/// that cannot be read is UNKNOWN, never a pass. N is a flag, not a packet
+/// key: older readers refuse unknown packet keys, the rollback target too.
+/// Replies carry no source commit time, so the bound is in transactions.
+pub fn check_snapshot(
+    cfg: &Resolved,
+    path: &Path,
+    staged: &Path,
+    max_lag_tx: u64,
+) -> Result<Outcome> {
+    let c = Config::load(path, cfg)?;
+    let image = c
+        .resume(staged)?
+        .applied_source_tx()
+        .and_then(|tx| u64::try_from(tx).ok())
+        .ok_or_else(|| unknown("snapshot image has no applied source_tx"))?;
+    let head = serving_head(&c)?;
+    if image > head {
+        return Err(unknown(
+            "snapshot image is ahead of the serving reader's head",
+        ));
+    }
+    let lag = head - image;
+    if lag > max_lag_tx {
+        return Err(SdError::refused(format!(
+            "snapshot lags the live head by {lag} tx (image source_tx {image}, head {head}), \
+             more than --max-lag-tx {max_lag_tx}: re-stage it"
+        )));
+    }
+    Ok(super::ok(
+        true,
+        json!({
+            "snapshot": staged,
+            "image_source_tx": image,
+            "head_source_tx": head,
+            "lag_tx": lag,
+            "max_lag_tx": max_lag_tx,
+            "installed": false,
+        }),
+        format!("snapshot within bound: lags the live head by {lag} tx (<= {max_lag_tx})"),
+        vec![],
+    ))
+}
+
+/// The live head as the serving reader proves it: one bounded scoped ASK over
+/// the admitted socket, accepted only when the reply carries this exact
+/// binding and its end-to-end freshness fits the admitted bound. The request
+/// is version 1 with every optional field unset, which older readers decode.
+fn serving_head(c: &Config) -> Result<u64> {
+    let meta = fs::symlink_metadata(&c.socket)
+        .map_err(|_| unknown("live head: serving reader socket unavailable"))?;
+    if !meta.file_type().is_socket() || meta.uid() != uid() || meta.mode() & 0o077 != 0 {
+        return Err(unknown("socket is not private to its admitted UID"));
+    }
+    let started = Instant::now();
+    let mut stream = UnixStream::connect(&c.socket)
+        .map_err(|_| unknown("live head: serving reader socket unavailable"))?;
+    timeout(&stream)?;
+    send(
+        &mut stream,
+        &Request {
+            version: 1,
+            primary_url: c.primary_url.clone(),
+            graph: c.graph.clone(),
+            principal: c.principal.clone(),
+            command: "read-stream-query".into(),
+            args: json!({"query": format!("ASK {{ GRAPH <{}> {{ ?s ?p ?o }} }}", c.graph)}),
+            json: true,
+            format: None,
+            actor: "snapshot-check".into(),
+            now: String::new(),
+            max_ms: c.max_freshness_ms,
+            park_ms: None,
+            debug_phases: false,
+            typed_directive: None,
+            diagnostic: None,
+        },
+        MAX_REQUEST,
+    )?;
+    let reply: std::result::Result<Reply, String> = receive(&mut stream, MAX_REPLY)?;
+    let reply = reply.map_err(|reason| relayed_refusal(&reason))?;
+    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if !binds(&reply, c, 1, elapsed) {
+        return Err(unknown(
+            "live head: reply differs from the admitted binding",
+        ));
+    }
+    if end_to_end_ms(reply.bound_ms, reply.held_ms, elapsed) > c.max_freshness_ms {
+        return Err(unknown(
+            "live head: reply is not fresh within the admitted bound",
+        ));
+    }
+    Ok(reply.source_tx)
 }
 
 /// `--write-snapshot STAGED`: replay the pinned cut once and write its restart

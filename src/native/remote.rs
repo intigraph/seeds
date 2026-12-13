@@ -568,7 +568,7 @@ fn http_date(value: &str) -> Option<std::time::SystemTime> {
 
 /// The error for a read quipu still shed with HTTP 429 after
 /// [`BUSY_RETRIES`] waits: in the [`QUERY_BUSY`] class, so no caller narrows
-/// or asks again./
+/// or asks again.
 fn busy_error(what: &str, response: ureq::Response) -> SdError {
     let code = response.status();
     let retries = if super::config::background_reads() {

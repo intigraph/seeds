@@ -5064,6 +5064,8 @@ mod tests {
         );
         let bare = SdError::new(ErrorKind::Busy, QUERY_BUSY);
         assert!(!is_query_busy(&bare), "no details, no class");
+        let failed = SdError::failed("not busy").with_details(json!({"code": READ_NOT_STARTED}));
+        assert!(!is_query_busy(&failed), "the kind is part of the class");
     }
 
     #[test]

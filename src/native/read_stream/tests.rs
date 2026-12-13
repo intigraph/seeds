@@ -2244,6 +2244,48 @@ fn a_missing_pinned_parent_names_its_input_without_path_text() {
 }
 
 #[test]
+fn an_offline_write_needs_neither_the_socket_nor_the_active_snapshot_directory() {
+    // --write-snapshot reads no socket and never the active image, so a packet
+    // naming them in directories that do not exist yet still stages an image.
+    let fx = Fixture::new();
+    let gone = fx._dir.path().join("absent-dir");
+    let write = |name: &str, change: &dyn Fn(&mut Value)| {
+        let mut packet: Value =
+            serde_json::from_slice(&fs::read(&fx.config_path).unwrap()).unwrap();
+        change(&mut packet);
+        let path = fx._dir.path().join(name);
+        fs::write(&path, encode(&packet).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    };
+    let live_path = write("live.json", &|p| {
+        p["snapshot"] = json!(gone.join("replica.snapshot"));
+        p["socket"] = json!(gone.join("reader.sock"));
+    });
+    let error = Config::load(&live_path, &fx.cfg).unwrap_err();
+    assert!(error
+        .message
+        .contains("pinned input unavailable: socket parent"));
+    let staged = staging(&fx).join("replica.snapshot");
+    let out = write_snapshot(&fx.cfg, &live_path, &staged).unwrap();
+    assert_eq!(out.code, 0);
+    assert!(staged.is_file());
+    assert!(!gone.exists(), "no directory is created");
+    // The packet's pins are still checked: a relative path stays refused.
+    for key in ["snapshot", "socket"] {
+        let relative = write("relative.json", &|p| p[key] = json!("relative/x"));
+        let error = write_snapshot(&fx.cfg, &relative, &staging(&fx).join(key)).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains(&format!("absolute local {key} required")),
+            "{}",
+            error.message
+        );
+    }
+}
+
+#[test]
 fn a_snapshot_path_must_be_absolute_in_a_private_directory() {
     let fx = Fixture::new();
     let mut packet: Value = serde_json::from_slice(&fs::read(&fx.config_path).unwrap()).unwrap();

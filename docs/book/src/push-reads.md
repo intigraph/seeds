@@ -124,7 +124,11 @@ The staged path must be absolute, in a directory private to this UID, and must
 not exist yet (no file, directory or symlink, even dangling). It must not name
 any input the command reads or the reader serves from: the packet, manifest,
 bootstrap, credential file, socket or the active `snapshot` image, however the
-path is spelled. It cannot be combined with `--check`.
+path is spelled. It cannot be combined with `--check`. The packet's socket and
+active `snapshot` directories need not exist yet, since the command reads
+neither; the serving start and `--check` still require them, and a missing one
+is refused by name (`socket parent`, `snapshot parent` or, for the staged path,
+`staged snapshot parent`) without its path.
 
 To use the image, install it at the packet's `snapshot` path (a private 0600
 file owned by the reader's UID) before the reader starts. That start logs `replay_load source=snapshot`.

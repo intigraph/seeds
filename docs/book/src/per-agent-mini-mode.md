@@ -29,6 +29,31 @@ not record an owner alias, so Seeds cannot verify it. JSON results display
 grants home authority. A matching descriptor also does not authenticate a mini.
 Home admission verifies the registered lineage and proposal evidence separately.
 
+## Standalone (UNBOUND) proposal minis
+
+A catalog-free Quipu owner entry registers a standalone mini whose descriptor
+says `base: "UNBOUND"` and `state: "unbound"`, with `home: null` and no
+references. Seeds selects this mode from the descriptor alone, so
+`--mini-descriptor` is required. It opens the file through Quipu's standalone
+proposal store and never through the home-bound reader. The descriptor's fork
+name, owner, mini store ID and epoch, state and writable list must match the
+identity recorded in the file. Any mismatch refuses (exit 5) and nothing is
+written.
+
+```sh
+sd --mini minis/seat.db --mini-descriptor seat.json --graph urn:example:project create "proposal"
+```
+
+Register the project graph and its provenance graph as writable members.
+`create`, `update`, `close` and `comments` then write both graphs in one local
+transaction. A graph outside the writable members refuses before any write. JSON
+results report `base_cut: "UNBOUND"`.
+
+There is no home, so nothing in a standalone mini can merge. `sync` refuses,
+`--mini-home` (live mode) refuses, and `quipu mini merge` refuses with
+`catalog-unbound`. Proposals stay in the mini for an explicit lead decision.
+Without its descriptor, a standalone file is read as a bound mini and refuses.
+
 ## Merge, reconcile and retire
 
 Register both minis from the same adopted home, with a catalog pinned after

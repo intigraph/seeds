@@ -1512,20 +1512,50 @@ impl RemoteBackend {
     /// `None` when a discovery read is truncated or at the row cap (the
     /// caller then falls back, or treats the read as unbounded).
     fn closed_since_ids(&self, since: Option<&str>) -> Result<Option<BTreeSet<String>>> {
+        self.closed_since_ids_within(since, None)
+    }
+
+    /// [`Self::closed_since_ids`] for a caller that only wants the ids when
+    /// there are at most `cap` of them. Each graph is asked for at most
+    /// `cap + 1` DISTINCT ids, so an over-cap window costs a few dozen rows
+    /// instead of every id closed in the window (194 KB, 0.8-1.9 s on each
+    /// `sd create`). `None` means the same as before: more than
+    /// `cap` (or a truncated read), nothing to hydrate.
+    fn closed_since_ids_capped(
+        &self,
+        since: Option<&str>,
+        cap: usize,
+    ) -> Result<Option<BTreeSet<String>>> {
+        Ok(self
+            .closed_since_ids_within(since, Some(cap))?
+            .filter(|ids| ids.len() <= cap))
+    }
+
+    fn closed_since_ids_within(
+        &self,
+        since: Option<&str>,
+        cap: Option<usize>,
+    ) -> Result<Option<BTreeSet<String>>> {
         let time = since.map_or_else(String::new, |since| {
             format!("FILTER(STR(?closed) >= \"{}\") ", escape_literal(since))
         });
+        // Over the cap is answered by cap + 1 distinct ids: DISTINCT, so an
+        // alias subject repeating an id cannot hide one past the cap.
+        let (select, limit) = match cap {
+            Some(cap) => ("SELECT DISTINCT", (cap + 1).min(ROW_CAP)),
+            None => ("SELECT", ROW_CAP),
+        };
         let mut ids = BTreeSet::new();
         for graph in self.both_graphs() {
             let sparql = format!(
-                "SELECT ?id WHERE {{ GRAPH <{graph}> {{ ?s <{}> \"closed\" ; <{}> ?closed ; <{}> ?id ; a <{}> . {time}}} }} LIMIT {ROW_CAP}",
+                "{select} ?id WHERE {{ GRAPH <{graph}> {{ ?s <{}> \"closed\" ; <{}> ?closed ; <{}> ?id ; a <{}> . {time}}} }} LIMIT {limit}",
                 term::status(),
                 term::closed_at(),
                 term::identifier(),
                 term::work_item()
             );
             let (rows, truncated) = self.select_marked(&sparql, None)?;
-            if truncated || rows.len() >= ROW_CAP {
+            if truncated || rows.len() >= limit {
                 return Ok(None);
             }
             ids.extend(rows.into_iter().filter_map(|mut r| match r.remove("id") {
@@ -3409,9 +3439,9 @@ impl Backend for RemoteBackend {
         since: Option<&str>,
         cap: usize,
     ) -> Result<Option<Snapshot>> {
-        match self.closed_since_ids(since)? {
-            Some(ids) if ids.len() <= cap => self.snapshot_of_ids(&ids).map(Some),
-            _ => Ok(None),
+        match self.closed_since_ids_capped(since, cap)? {
+            Some(ids) => self.snapshot_of_ids(&ids).map(Some),
+            None => Ok(None),
         }
     }
 

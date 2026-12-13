@@ -2861,7 +2861,7 @@ const VOCABULARY_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_
 /// Whether a failed vocabulary check timed out (quipu's HTTP 408, its own
 /// query timeout, or the client's), rather than answering badly.
 ///
-/// A busy read (quipu shed it before starting, aegis-x11z) is NOT a timeout,
+/// A busy read (quipu shed it before starting) is NOT a timeout,
 /// whatever status or body it carries: the gate never re-asks a busy server.
 fn check_timed_out(e: &SdError) -> bool {
     if remote::is_query_busy(e) {

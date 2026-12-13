@@ -495,7 +495,7 @@ pub(crate) fn is_query_busy(e: &SdError) -> bool {
 const BUSY_WAIT_CAP: Duration = Duration::from_secs(5);
 /// How many times a read answered HTTP 429 is asked again: one logical read
 /// is at most two requests, the same as a 408 costs a gated caller
-/// ( 0.39 sent six through the vocabulary gate).
+/// (0.39 sent six through the vocabulary gate).
 const BUSY_RETRIES: usize = 1;
 
 /// `wait` plus up to half of it again, chosen by `permille` (0..1000), so

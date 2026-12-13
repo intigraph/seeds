@@ -23,6 +23,9 @@ fn background_priority_wire() {
         return;
     }
     let background = super::super::config::background_reads();
+    if background {
+        super::tests::signed_background_retry_wire();
+    }
     for status in [429, 503, 408] {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());

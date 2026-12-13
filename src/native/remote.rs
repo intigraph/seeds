@@ -1139,24 +1139,31 @@ impl RemoteBackend {
         }
         let url = format!("{}{path}", self.base);
         let request = self.agent.post(&url);
-        let bearer_read =
-            !auth && matches!(path, "/query" | "/resolve") && self.read_token.is_some();
+        let read = !auth && matches!(path, "/query" | "/resolve");
+        let bearer_read = read && self.read_token.is_some();
+        let background_read =
+            read && search_remaining.is_none() && super::config::background_reads();
         let request = if bearer_read {
             quipu_read_request(request, path.trim_start_matches('/')).set(
                 "Authorization",
                 &format!("Bearer {}", self.read_token.as_deref().unwrap()),
             )
         } else if self.signer.is_some() {
-            let signed = self
-                .signed_request("POST", path, content_type, body.as_bytes())
-                .map_err(|e| (false, e))?;
-            if matches!(path, "/query" | "/resolve") && !auth {
+            // ureq appends X- headers. Keep the background template unsigned
+            // so each attempt carries only its own fresh attestation.
+            let signed = if background_read {
+                super::provenance::apply_signed(request)
+            } else {
+                self.signed_request("POST", path, content_type, body.as_bytes())
+                    .map_err(|e| (false, e))?
+            };
+            if read {
                 // aegis-dnw: a signed read still declares its source/operation.
                 super::provenance::apply_signed_read(signed, path.trim_start_matches('/'))
             } else {
                 signed
             }
-        } else if matches!(path, "/query" | "/resolve") && !auth {
+        } else if read {
             quipu_read_request(request, path.trim_start_matches('/'))
         } else {
             quipu_request(request)
@@ -1193,10 +1200,7 @@ impl RemoteBackend {
         super::result::request_phase(matches!(path, "/update" | "/graph/create"));
         let response = if let Some(remaining) = search_remaining {
             req.timeout(remaining).send_string(body)
-        } else if matches!(path, "/query" | "/resolve")
-            && !auth
-            && super::config::background_reads()
-        {
+        } else if background_read {
             retry_read(|| {
                 let mut attempt = req.clone();
                 if let Some(signer) = self.signer.as_ref().filter(|_| !bearer_read) {
@@ -4531,6 +4535,42 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    // Called in the priority test's isolated background child.
+    pub(super) fn signed_background_retry_wire() {
+        use base64::Engine as _;
+        for path in ["/query", "/resolve"] {
+            let (base, seen) =
+                recording_server_with_replies(None, vec![("429 Too Many Requests", "busy")]);
+            let mut signer = super::super::attest::Signer::from_seed([7; 32], "s", "i").unwrap();
+            signer.audience = super::super::attest::Audience::LegacyV1;
+            let backend = RemoteBackend::connect(&base, "urn:g", None, Some(signer), &[]).unwrap();
+            backend.post(path, "application/json", "{}", false).unwrap();
+            let requests = seen.lock().unwrap();
+            let mut nonces = Vec::new();
+            for (_, headers) in requests
+                .iter()
+                .filter(|(line, _)| line.starts_with(&format!("POST {path} ")))
+            {
+                assert!(headers
+                    .iter()
+                    .any(|(k, v)| k == "x-quipu-priority" && v == "background"));
+                assert!(!headers.iter().any(|(k, _)| k == "authorization"));
+                let mut attestations = headers
+                    .iter()
+                    .filter(|(k, _)| k == super::super::attest::HEADER);
+                let (_, header) = attestations.next().expect("missing attestation");
+                assert!(attestations.next().is_none(), "duplicate attestation");
+                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(header)
+                    .unwrap();
+                let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                nonces.push(envelope["nonce"].as_str().unwrap().to_owned());
+            }
+            assert_eq!(nonces.len(), 2);
+            assert_ne!(nonces[0], nonces[1]);
         }
     }
 

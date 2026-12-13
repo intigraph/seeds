@@ -4,6 +4,33 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.42.0] - 2026-12-13
+
+### Added
+
+- *(read-stream)* Opt into strict RDF terms for projection queries ([130aa80](https://github.com/scbrown/seeds/commit/130aa80af195219622d7c71928a23039e6f49605))
+- *(read-stream)* Answer BUSY (exit 9) while the reader is starting (#482) ([cfc9fe7](https://github.com/scbrown/seeds/commit/cfc9fe7f63d8dd17e4d54832c66d5231cc985de0))
+- *(show)* Read one operations-log record under the project binding (#483) ([782291a](https://github.com/scbrown/seeds/commit/782291a0cdcad0a5acfea39e0dd917c59e53bc64))
+
+### Documentation
+
+- *(storage)* Describe the busy class, its one jittered retry and no narrowing ([4324d4b](https://github.com/scbrown/seeds/commit/4324d4b56f51bc8a0e338eef9b7a23eeda816aaf))
+
+### Fixed
+
+- *(read-stream)* Name the pinned input whose parent directory is unavailable (#478) ([c591aed](https://github.com/scbrown/seeds/commit/c591aedd18c65eb0494c6a8cc3daae6e9e4392ae))
+- *(remote)* Sign each background read attempt exactly once (#480) ([1a13ae9](https://github.com/scbrown/seeds/commit/1a13ae9381cdd5caaeedade754acc3b1902a5f29))
+- *(read-stream)* Write and resume snapshot images page by page (#484) ([c88b71d](https://github.com/scbrown/seeds/commit/c88b71ddbb1bd91c1eb905a51ca1ad2fe34cc817))
+- *(remote)* A shed read is busy, retried once with jitter, never narrowed ([941c3c9](https://github.com/scbrown/seeds/commit/941c3c90d28982dffb2f13835649bf181d14b8f5))
+
+### Testing
+
+- *(views)* Pin ops records out of blocked and stale (#481) ([09c79c3](https://github.com/scbrown/seeds/commit/09c79c3907d33dc5ac3f2815eb0bec4674b1c1c3))
+
+### Perf
+
+- *(reads)* Select both hidden kinds in one index pass per graph (#476) ([f4cdef1](https://github.com/scbrown/seeds/commit/f4cdef14a6a1400574d2acd2c740e4b8358cbb96))
+
 ## [0.41.0] - 2026-12-12
 
 ### Added

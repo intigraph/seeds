@@ -485,6 +485,8 @@ mod phase_tests {
             crate::output::list_json(&plain),
             crate::output::list_json(&observed)
         );
+        // Two status selections and two dependent reads precede the footer.
+        assert_eq!(field(&span.line(), "selection_query_calls="), 4);
         // The footer count is backend time of the same span: its fact reads
         // must not exceed the backend window (phase_accounting_valid=false).
         assert_eq!(
@@ -492,9 +494,8 @@ mod phase_tests {
             plain_hidden
         );
         let line = span.line();
-        // Two indexed status selections, two dependent reads and the
-        // footer's four kind selections stay inside the selection accounting.
-        assert_eq!(field(&line, "selection_query_calls="), 8);
+        // One combined kind selection per graph adds two measured reads.
+        assert_eq!(field(&line, "selection_query_calls="), 6);
         assert!(field(&line, "facts_read_calls=") > 0);
         assert!(field(&line, "facts_decode_calls=") > 0);
         assert!(field(&line, "snapshot_build_calls=") > 0);

@@ -496,18 +496,27 @@ fn descriptor_mismatches_refuse_without_writes() {
             "home",
             "mini",
             "base",
+            "base.local_tx",
             "writable",
             "references",
         ] {
             let mut wrong = original.clone();
-            wrong[field] = json!("wrong");
+            if field == "base.local_tx" {
+                let tx = original["base"]["local_tx"].as_i64().unwrap();
+                wrong["base"]["local_tx"] = json!(tx + 1);
+            } else {
+                wrong[field] = json!("wrong");
+            }
             private_json(&f.root.path().join("a.json"), &wrong);
             let home = f.hash();
             let mini = fs::read(f.mini("a")).unwrap();
             let (exit, v) = f.sd("a", &["create", "refused"]);
             assert_eq!(exit, 5, "{field}: {v}");
             assert_eq!(f.hash(), home);
-            assert_eq!(fs::read(f.mini("a")).unwrap(), mini);
+            assert!(
+                fs::read(f.mini("a")).unwrap() == mini,
+                "mini changed after refusing {field}"
+            );
         }
         let mut label = original;
         label["owner"] = json!("another-label");

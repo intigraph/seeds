@@ -17,6 +17,25 @@ fn read_descriptor(path: &std::path::Path) -> Result<Json> {
     .map_err(|e| SdError::refused(format!("invalid mini descriptor JSON: {e}")))
 }
 
+// Quipu's open_recorded can migrate an older store. Reject mismatches before
+// that writable open, then recheck against the handle that will run the command.
+fn precheck_bound_descriptor(path: &std::path::Path, descriptor: &Json) -> Result<()> {
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| SdError::refused(format!("cannot read mini identity: {e}")))?;
+    let recorded: String = db
+        .query_row(
+            "SELECT entry FROM mini_quipu_identity WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| SdError::refused(format!("cannot read recorded mini entry: {e}")))?;
+    let entry = serde_json::from_str(&recorded)
+        .map_err(|e| SdError::refused(format!("invalid recorded mini entry: {e}")))?;
+    MiniBackend::check_descriptor(&entry, descriptor)?;
+    Ok(())
+}
+
 pub(super) fn run(cli: &Cli) -> Outcome {
     let mut identity = json!({"store_id":null,"log_epoch":null,"base_cut":null});
     let live_mode = cli.mini_home.is_some();
@@ -66,6 +85,9 @@ pub(super) fn run(cli: &Cli) -> Outcome {
                 identity = json!({"store_id":entry.store_id,"log_epoch":entry.log_epoch,"base_cut":"UNBOUND"});
                 (Opened::Unbound(Box::new(mini)), Some(owner))
             } else {
+                if let Some(d) = &descriptor {
+                    precheck_bound_descriptor(path, d)?;
+                }
                 let mini = MiniQuipu::open_recorded(path)?;
                 let owner = descriptor
                     .as_ref()

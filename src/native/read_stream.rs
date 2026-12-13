@@ -291,6 +291,8 @@ pub fn eligible(command: &Command) -> bool {
 /// An unbounded page (`--limit 0`) stays on the reader and is refused there.
 pub fn primary_scope(command: &Command) -> bool {
     match command {
+        // The board replica deliberately excludes the operations log.
+        Command::Show(a) => a.operations_log,
         Command::List(a) => {
             let closed = a.all
                 || a.status.as_deref().is_some_and(|s| {

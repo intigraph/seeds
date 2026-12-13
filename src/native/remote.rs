@@ -5262,6 +5262,29 @@ mod tests {
     }
 
     #[test]
+    fn operations_log_timeout_is_unknown_without_board_fallback() {
+        let (base, seen) = recording_server_with_replies(
+            None,
+            vec![("408 Request Timeout", r#"{"error":"query timeout"}"#)],
+        );
+        let backend = RemoteBackend::connect(&base, "urn:board#part", None, None, &[]).unwrap();
+        let error = backend.operations_record("sd-one").unwrap_err();
+        assert!(error.message.contains("UNKNOWN"), "{error:?}");
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2, "health and one exact read");
+        let (_, body) = requests[1]
+            .1
+            .iter()
+            .find(|(k, _)| k == "test-body")
+            .unwrap();
+        let payload: Json = serde_json::from_str(body).unwrap();
+        let query = payload["query"].as_str().unwrap();
+        assert!(query.contains("GRAPH <urn:board#part-operations-log>"));
+        assert!(query.contains(&vocab::item_iri("sd-one")));
+        assert!(!query.contains("GRAPH <urn:board#part>"));
+    }
+
+    #[test]
     fn bounded_search_timeout_is_unknown_without_retry() {
         let (base, seen) = recording_server_with_replies(
             Some("v6"),

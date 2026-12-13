@@ -1189,6 +1189,7 @@ fn bounded_closed_inclusive_lists_are_primary_scope() {
     assert!(!scope(&["sd", "list", "--all", "--limit", "0"]));
     assert!(!scope(&["sd", "ready"]));
     assert!(!scope(&["sd", "show", "sd-1"]));
+    assert!(scope(&["sd", "show", "--operations-log", "sd-1"]));
 }
 
 /// aegis-az3d.2: time parked is not staleness of the cut answered after it.
@@ -2355,4 +2356,23 @@ fn strict_projection_rejects_incomplete_or_malformed_cells() {
     )
     .unwrap();
     assert!(query_terms::validate(r#"{"result":false}"#).is_err());
+}
+
+#[test]
+fn operations_log_show_checks_scope_and_board_binding_before_connect() {
+    let f = Fixture::new();
+    let mut cfg = f.cfg.clone();
+    cfg.read_stream_config = Some(f.config_path);
+    cfg.graph = Some("urn:test:unrelated".into());
+    for args in [
+        vec!["sd", "show", "--operations-log", "sd-1", "sd-2"],
+        vec!["sd", "--at", "1", "show", "--operations-log", "sd-1"],
+    ] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let err = super::super::run_with(&cli, &cfg).unwrap_err();
+        assert!(err.message.contains("one current ID"), "{err:?}");
+    }
+    let cli = Cli::try_parse_from(["sd", "show", "--operations-log", "sd-1"]).unwrap();
+    let err = super::super::run_with(&cli, &cfg).unwrap_err();
+    assert!(err.message.contains("binding mismatch"), "{err:?}");
 }

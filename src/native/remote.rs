@@ -1331,9 +1331,20 @@ impl RemoteBackend {
         }
     }
 
-    /// Run a SELECT and return its bindings.
+    /// Run a SELECT and return its bindings. An answer quipu cut short
+    /// refuses (PARTIAL): the callers here (a triple count, an id's
+    /// subjects, an item's claims, a legacy count) would otherwise read a
+    /// short answer as the whole one. A caller that can use a short answer
+    /// asks [`Self::select_marked`].
     fn select(&self, sparql: &str, at: Option<u64>) -> Result<Vec<BTreeMap<String, Obj>>> {
-        self.select_marked(sparql, at).map(|(rows, _)| rows)
+        let (rows, truncated) = self.select_marked(sparql, at)?;
+        if truncated {
+            return Err(SdError::failed(
+                "quipu /query answer was truncated; a short answer is never read as a complete one",
+            )
+            .with_details(json!({"category":"PARTIAL"})));
+        }
+        Ok(rows)
     }
 
     /// [`Self::select`], also returning whether quipu cut the result short
@@ -5007,6 +5018,34 @@ mod tests {
             took >= Duration::from_millis(900) && took < Duration::from_secs(4),
             "waited the 1s Retry-After: {took:?}"
         );
+    }
+
+    /// A truncated SELECT answer is never read as complete: a triple count,
+    /// an id's subjects and an item's claims all refuse it as PARTIAL, while
+    /// `select_marked` still hands the flag to a caller that can use it.
+    #[test]
+    fn a_truncated_select_refuses_instead_of_reading_as_complete() {
+        const CUT: &str =
+            r#"{"results":{"bindings":[{"n":{"type":"literal","value":"3"}}]},"truncated":true}"#;
+        let (base, _) = scripted_server(|_| ("200 OK", String::new(), CUT.to_string()));
+        let remote = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
+        let partial = |e: SdError| {
+            assert_eq!(e.details.as_ref().unwrap()["category"], "PARTIAL", "{e:?}");
+        };
+        partial(
+            remote
+                .select("SELECT * WHERE { ?s ?p ?o }", None)
+                .unwrap_err(),
+        );
+        partial(remote.count("urn:g", None).unwrap_err());
+        partial(remote.subjects_of_id("x-1").unwrap_err());
+        partial(remote.claims_of("x-1").unwrap_err());
+        partial(remote.legacy_items().unwrap_err());
+        let (rows, truncated) = remote
+            .select_marked("SELECT * WHERE { ?s ?p ?o }", None)
+            .unwrap();
+        assert!(truncated);
+        assert_eq!(rows.len(), 1);
     }
 
     #[test]

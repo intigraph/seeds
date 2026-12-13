@@ -11,17 +11,20 @@ pub fn validate_iri(value: &str) -> Result<()> {
         .map_err(|_| SdError::usage("blocker and graph must be absolute IRIs"))
 }
 
+/// Whether an answer may be short: any `truncated` other than an explicit
+/// `false` (a non-boolean flag included) is never read as complete.
+fn cut_short(response: &serde_json::Value) -> bool {
+    response
+        .get("truncated")
+        .is_some_and(|v| v != &serde_json::Value::Bool(false))
+}
+
 /// Observe an ASK. Missing/invalid/error responses remain UNKNOWN, not false.
 pub fn observe(backend: &dyn Backend, blocker: &Blocker, at: Option<u64>) -> State {
     let Ok(response) = backend.blocker_query(&blocker.ask, blocker.graph.as_deref(), at) else {
         return State::Unknown;
     };
-    if response.get("error").is_some()
-        || response
-            .get("truncated")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-    {
+    if response.get("error").is_some() || cut_short(&response) {
         return State::Unknown;
     }
     match response
@@ -48,11 +51,7 @@ pub fn resolve_name(backend: &dyn Backend, name: &str, graph: Option<&str>) -> R
         format!("SELECT DISTINCT ?node WHERE {{ {{ {pattern} }} UNION {{ GRAPH ?g {{ {pattern} }} }} }} LIMIT 2")
     };
     let response = backend.blocker_query(&query, graph, None)?;
-    if response
-        .get("truncated")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-    {
+    if cut_short(&response) {
         return Err(SdError::refused("blocker name lookup is incomplete"));
     }
     let rows = response["results"]["bindings"]
@@ -83,12 +82,7 @@ pub fn default_kind(backend: &dyn Backend, iri: &str, graph: Option<&str>) -> Re
     let rows = response["results"]["bindings"]
         .as_array()
         .ok_or_else(|| SdError::refused("blocker typing is unreadable"))?;
-    if rows.len() >= 64
-        || response
-            .get("truncated")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-    {
+    if rows.len() >= 64 || cut_short(&response) {
         return Err(SdError::refused("blocker typing is incomplete"));
     }
     let mut kinds = std::collections::BTreeSet::new();
@@ -145,7 +139,7 @@ pub fn discover_graph(backend: &dyn Backend, iri: &str) -> Result<Option<String>
     let rows = result["results"]["bindings"]
         .as_array()
         .ok_or_else(|| SdError::refused("named blocker discovery is unreadable"))?;
-    if rows.len() > 1 || (root_exists && !rows.is_empty()) || result["truncated"] == true {
+    if rows.len() > 1 || (root_exists && !rows.is_empty()) || cut_short(&result) {
         return Err(SdError::refused(
             "blocker occurs in multiple graphs; declare --blocker-graph",
         ));
@@ -178,4 +172,24 @@ pub fn ask_for(iri: &str, kind: &str) -> Result<String> {
         _ => return Err(SdError::usage("unknown done condition; use closed, merged, published, exists, decided or --ask")),
     };
     Ok(format!("ASK {{ {body} }}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn only_an_explicit_false_or_absent_flag_reads_as_complete() {
+        assert!(!super::cut_short(&json!({"boolean": true})));
+        assert!(!super::cut_short(&json!({"truncated": false})));
+        for flag in [
+            json!(true),
+            json!("yes"),
+            json!("false"),
+            json!(null),
+            json!(0),
+        ] {
+            assert!(super::cut_short(&json!({"truncated": flag})), "{flag}");
+        }
+    }
 }

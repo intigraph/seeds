@@ -1746,3 +1746,56 @@ fn small_list_reuses_full_facts_and_bounds_requests() {
         }
     }
 }
+
+// A best-effort closed-window read asks for at most cap + 1 DISTINCT ids, so
+// an over-cap window is answered without reading every id closed in it, and
+// the answer means what the uncapped read meant: the exact ids at or under
+// the cap, None over it. An alias subject repeating an id is one id, never
+// one that hides a real one past the cap.
+#[test]
+fn the_capped_closed_window_read_is_exact_at_the_cap_and_none_past_it() {
+    let Some(server) = quipu_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER");
+        return;
+    };
+    let graph = "https://seeds.local/project/closed-cap";
+    let remote = RemoteBackend::connect(&server.base, graph, None, None, &[]).unwrap();
+    let closed = |subject: &str, id: &str, at: &str| {
+        format!(
+            "<{subject}> a <{}> ; <{}> \"{id}\" ; <{}> \"closed\" ; <{}> \"{at}\" .\n",
+            term::work_item(),
+            term::identifier(),
+            term::status(),
+            term::closed_at()
+        )
+    };
+    let mut triples = String::new();
+    for n in 0..4 {
+        triples += &closed(&vocab::item_iri(&format!("c-{n}")), &format!("c-{n}"), "2026-12-10T00:00:00Z");
+    }
+    // An alias subject for c-0: the same id twice must count once.
+    triples += &closed("https://seeds.local/item/alias-of-c-0", "c-0", "2026-12-11T00:00:00Z");
+    // Closed before the window: never counted.
+    triples += &closed(&vocab::item_iri("old"), "old", "2026-10-01T00:00:00Z");
+    remote
+        .post(
+            "/update",
+            "application/sparql-update",
+            &format!("INSERT DATA {{ GRAPH <{graph}> {{ {triples} }} }}"),
+            true,
+        )
+        .unwrap();
+    let since = Some("2026-11-13");
+    let all = remote.closed_since_ids(since).unwrap().unwrap();
+    assert_eq!(all.len(), 4, "{all:?}");
+    // At or above the size: exactly the uncapped answer.
+    assert_eq!(remote.closed_since_ids_capped(since, 4).unwrap(), Some(all.clone()));
+    assert_eq!(remote.closed_since_ids_capped(since, 40).unwrap(), Some(all));
+    // Below it: None, even though the alias makes five rows for four ids.
+    assert_eq!(remote.closed_since_ids_capped(since, 3).unwrap(), None);
+    assert!(remote.snapshot_closed_since_capped(since, 3).unwrap().is_none());
+    assert_eq!(
+        remote.snapshot_closed_since_capped(since, 4).unwrap().unwrap().seeds.len(),
+        4
+    );
+}

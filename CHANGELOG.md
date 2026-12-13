@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.42.1] - 2026-12-13
+
+### Fixed
+
+- *(remote)* A shed read is the BUSY kind (exit 9), not a message prefix (#486) ([8cdba04](https://github.com/scbrown/seeds/commit/8cdba04bc05b7c2b5a0e420b04dba6d4414942dd))
+
+### Miscellaneous
+
+- *(intake)* Cleanup: ask the capped closed window for cap + 1 distinct ids (#488) ([25366b6](https://github.com/scbrown/seeds/commit/25366b652db42d8ee31651dd037dabc6674dcf46))
+
 ## [0.42.0] - 2026-12-13
 
 ### Added

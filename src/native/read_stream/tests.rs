@@ -2185,6 +2185,45 @@ fn write_snapshot_excludes_check_and_needs_a_staged_path() {
 }
 
 #[test]
+fn a_missing_pinned_parent_names_its_input_without_path_text() {
+    // An offline --write-snapshot once failed rc 5 saying only "local transport or pinned input
+    // unavailable" when the snapshot directory was absent.
+    let fx = Fixture::new();
+    let gone = fx._dir.path().join("absent-dir");
+    let mut packet: Value = serde_json::from_slice(&fs::read(&fx.config_path).unwrap()).unwrap();
+    let original = packet.clone();
+    let load = |packet: &Value| {
+        fs::write(&fx.config_path, encode(packet).unwrap()).unwrap();
+        Config::load(&fx.config_path, &fx.cfg)
+    };
+    for (key, label) in [("snapshot", "snapshot parent"), ("socket", "socket parent")] {
+        packet = original.clone();
+        packet[key] = json!(gone.join("x"));
+        let error = load(&packet).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains(&format!("pinned input unavailable: {label}")),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("absent-dir"), "{}", error.message);
+    }
+    let config = load(&original).unwrap();
+    let error = config
+        .write_offline_snapshot(&gone.join("image"))
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("pinned input unavailable: staged snapshot parent"),
+        "{}",
+        error.message
+    );
+    assert!(!error.message.contains("absent-dir"));
+}
+
+#[test]
 fn a_snapshot_path_must_be_absolute_in_a_private_directory() {
     let fx = Fixture::new();
     let mut packet: Value = serde_json::from_slice(&fs::read(&fx.config_path).unwrap()).unwrap();

@@ -1499,7 +1499,7 @@ fn capabilities_are_derived_and_classify_every_verb() {
         .iter()
         .map(|e| e["code"].as_i64().unwrap())
         .collect();
-    assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 20, 21]);
+    assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 20, 21]);
     assert_eq!(
         sb.json(&["capabilities", "--for", "comments add"])["operation"],
         "write"

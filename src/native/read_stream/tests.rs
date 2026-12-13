@@ -2356,3 +2356,152 @@ fn strict_projection_rejects_incomplete_or_malformed_cells() {
     .unwrap();
     assert!(query_terms::validate(r#"{"result":false}"#).is_err());
 }
+
+/// A configured read while the reader is still loading its bootstrap: the
+/// socket is not bound yet, so the client used to answer UNKNOWN, the same as
+/// a broken binding. With the reader's startup marker it is a typed, retryable
+/// BUSY (exit 9); without one (or with a dead or unsafe one) it stays UNKNOWN.
+#[test]
+fn a_read_while_the_reader_starts_is_busy_with_a_retry_hint_not_unknown() {
+    let f = Fixture::new();
+    let mut cfg = f.cfg.clone();
+    cfg.read_stream_config = Some(f.config_path.clone());
+    let show = Cli::try_parse_from(["sd", "--json", "show", "sd-a"]).unwrap();
+    let before = super::super::run_with(&show, &cfg).unwrap_err();
+    assert_eq!(before.kind, ErrorKind::Refused);
+    assert!(
+        before.message.starts_with("push read UNKNOWN"),
+        "{before:?}"
+    );
+
+    let at = SystemTime::now() - Duration::from_secs(12);
+    let guard = starting::announce_at(&f.config.socket, std::process::id(), at).unwrap();
+    let marker = starting::marker_path(&f.config.socket);
+    let mode = fs::symlink_metadata(&marker).unwrap().mode();
+    assert_eq!(mode & 0o077, 0, "the marker is private");
+    for args in [
+        vec!["sd", "--json", "show", "sd-a"],
+        vec!["sd", "list"],
+        vec!["sd", "ready"],
+    ] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let busy = super::super::run_with(&cli, &cfg).unwrap_err();
+        assert_eq!(busy.kind, ErrorKind::Busy, "{busy:?}");
+        assert_eq!(busy.exit_code(), 9);
+        assert!(busy.message.starts_with("push read BUSY"), "{busy:?}");
+        assert!(!busy.message.contains("UNKNOWN"));
+        let details = busy.details.unwrap();
+        assert_eq!(details["code"], "reader_starting");
+        assert_eq!(details["retryable"], true);
+        assert_eq!(details["retry_after_ms"], starting::RETRY_AFTER_MS);
+        assert!(details["starting_ms"].as_u64().unwrap() >= 12_000);
+    }
+    // A socket left behind that nobody listens on is the same "not yet".
+    drop(UnixListener::bind(&f.config.socket).unwrap());
+    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let busy = super::super::run_with(&show, &cfg).unwrap_err();
+    assert_eq!(busy.kind, ErrorKind::Busy, "{busy:?}");
+    fs::remove_file(&f.config.socket).unwrap();
+
+    // Ready (or failed): the marker is gone and the old answer is back.
+    drop(guard);
+    assert!(!marker.exists());
+    let after = super::super::run_with(&show, &cfg).unwrap_err();
+    assert!(after.message.starts_with("push read UNKNOWN"), "{after:?}");
+
+    // A marker whose process is gone is a dead start, not a busy one.
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let stale = starting::announce_at(&f.config.socket, dead, SystemTime::now()).unwrap();
+    let error = super::super::run_with(&show, &cfg).unwrap_err();
+    assert!(error.message.starts_with("push read UNKNOWN"), "{error:?}");
+    drop(stale);
+
+    // A marker that is not private to this UID is not trusted.
+    let open = starting::announce_at(&f.config.socket, std::process::id(), at).unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+    let error = super::super::run_with(&show, &cfg).unwrap_err();
+    assert!(error.message.starts_with("push read UNKNOWN"), "{error:?}");
+    drop(open);
+}
+
+/// BUSY lasts only until the reader is ready: once its socket is bound and
+/// the marker removed, the same read is served.
+#[test]
+fn a_busy_read_is_served_once_the_reader_is_ready() {
+    let mut f = Fixture::new();
+    f.prove(1, 3);
+    let guard = starting::announce(&f.config.socket).unwrap();
+    let cli = Cli::try_parse_from(["sd", "--json", "list"]).unwrap();
+    let busy = read(&cli, &f.cfg, &context(), &f.config_path).unwrap_err();
+    assert_eq!(busy.kind, ErrorKind::Busy, "{busy:?}");
+
+    let request = f.request(&["sd", "list"]);
+    let reply = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+    let expected = reply.result.stdout.clone();
+    let listener = UnixListener::bind(&f.config.socket).unwrap();
+    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(guard);
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        timeout(&stream).unwrap();
+        let _: Request = receive(&mut stream, MAX_REQUEST).unwrap();
+        send(&mut stream, &Ok::<_, String>(reply), MAX_REPLY).unwrap();
+    });
+    let got = read(&cli, &f.cfg, &context(), &f.config_path).unwrap();
+    assert_eq!(got.stdout, expected);
+    server.join().unwrap();
+}
+
+/// The reader announces its start before it loads, and a start that fails
+/// removes the marker, so a broken reader never reads as merely busy.
+#[test]
+fn a_failed_reader_start_leaves_no_startup_marker() {
+    let f = Fixture::new();
+    fs::write(&f.config.manifest, b"{}").unwrap();
+    assert!(run(&f.cfg, &f.config_path, false).is_err());
+    assert!(!starting::marker_path(&f.config.socket).exists());
+    assert!(!f.config.socket.exists());
+}
+
+/// A write never goes through the reader, so a starting reader cannot hold,
+/// queue or drop it: it goes to the primary at once, and a primary that does
+/// not take it fails loudly with its own code, never BUSY and never success.
+#[test]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn a_write_while_the_reader_starts_goes_to_the_primary_and_fails_loudly() {
+    let f = Fixture::new();
+    let _guard = starting::announce(&f.config.socket).unwrap();
+    let primary = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", primary.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = 0;
+        while let Ok(Some((mut stream, _))) =
+            crate::native::test_tcp::accept_until(&primary, deadline, || false)
+        {
+            seen += 1;
+            let mut head = [0u8; 4096];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.read(&mut head);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+            if seen >= 1 {
+                break;
+            }
+        }
+        seen
+    });
+    let mut cfg = f.cfg.clone();
+    cfg.location = Location::Url(url);
+    cfg.read_stream_config = Some(f.config_path.clone());
+    let cli = Cli::try_parse_from(["sd", "comments", "add", "sd-a", "note"]).unwrap();
+    assert!(cli.command.writes() && !eligible(&cli.command));
+    let error = super::super::run_with(&cli, &cfg).unwrap_err();
+    assert_ne!(error.kind, ErrorKind::Busy, "{error:?}");
+    assert!(!error.message.contains("push read"), "{error:?}");
+    assert_ne!(error.exit_code(), 0);
+    assert_eq!(server.join().unwrap(), 1, "the write reached the primary");
+}

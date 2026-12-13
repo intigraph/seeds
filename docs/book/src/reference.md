@@ -58,13 +58,14 @@ Exit codes are a contract. A code is never reused or renumbered.
 | 6 | configuration: contradictory or unreadable config (for example `store` and `url` both set) |
 | 7 | unreachable: the configured quipu server cannot be reached (seeds never falls back to a local store) |
 | 8 | indeterminate: a remote write's response was lost and a read-back does not show it; it may still land. Check the named ids before doing anything; do not simply retry |
+| 9 | busy: a local dependency is starting and cannot answer yet — today the push-read reader while it replays its bootstrap (`read-stream`). Nothing was read or written; retry after `error.details.retry_after_ms`. Distinct from a refused `push read UNKNOWN` (exit 5), which needs an operator |
 | 10-18 | **retired**: the v0 shell's per-verb "not yet implemented" codes. Never reused. |
 | 20 | not built: reserved for a configured capability that exists in the design but not in this build (no verb returns it today) |
 | 21 | elsewhere: a br verb whose capability lives in another tool of the stack (`query`, `upgrade`, `gate`, `scheduler`, `audit`, `robot-docs`); the message says where |
 
 In `--json` mode an error prints `{"error": {"code": "<NAME>", "message":
 "..."}}` on stdout, where `<NAME>` is `FAILED`, `USAGE`, `NOT_FOUND`,
-`CONFLICT`, `REFUSED`, `CONFIG`, `UNREACHABLE`, `INDETERMINATE`, `NOT_BUILT` or `ELSEWHERE`. The message
+`CONFLICT`, `REFUSED`, `CONFIG`, `UNREACHABLE`, `INDETERMINATE`, `BUSY`, `NOT_BUILT` or `ELSEWHERE`. The message
 always goes to stderr as well. An optional `error.details` object carries
 command-specific structured diagnostics; see [caller revision guards](storage.md#caller-revision-guards).
 

@@ -2749,3 +2749,201 @@ fn check_snapshot_needs_a_lag_bound_and_excludes_the_other_modes() {
         Command::ReadStream { check: false, write_snapshot: None, check_snapshot: Some(ref p), max_lag_tx: Some(5), .. }
             if p == Path::new("/s/i")));
 }
+
+/// A projection query request at `version` with `args`, as the client sends it.
+fn query_request(f: &Fixture, version: u32, command: &str, args: Value) -> Request {
+    Request {
+        version,
+        primary_url: f.config.primary_url.clone(),
+        graph: GRAPH.into(),
+        principal: f.config.principal.clone(),
+        command: command.into(),
+        args,
+        json: true,
+        format: None,
+        actor: "reader".into(),
+        now: context().now,
+        max_ms: 5000,
+        park_ms: None,
+        typed_directive: None,
+        debug_phases: false,
+        diagnostic: None,
+    }
+}
+
+/// The fixture reader's answer to a projection request.
+fn ask_reader(f: &mut Fixture, version: u32, command: &str, args: Value) -> Result<Reply> {
+    let request = query_request(f, version, command, args);
+    render(&mut f.board, &f.config, &f.cfg, request, 11)
+}
+
+/// The same strict query answered by the primary store directly, with push off.
+fn primary_terms(source: &QuipuBackend, text: &str) -> String {
+    let store = source.store();
+    let ctx = query_scope::context(None);
+    let result =
+        quipu::rdf_terms_v2::evaluate(|| quipu::sparql::query_temporal(store, text, &ctx)).unwrap();
+    let bytes = quipu::rdf_terms_v2::serialize_bounded(
+        store,
+        &result,
+        false,
+        quipu::rdf_terms_v2::MAX_RESPONSE_BYTES,
+    )
+    .unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn strict_item_and_context_reads_are_byte_equal_with_push_on_and_off() {
+    let mut f = Fixture::new();
+    f.prove(1, 10);
+    let item = vocab::item_iri(&f.id);
+    let ephemeral = vocab::ephemeral_graph(GRAPH);
+    // The item reader: every fact of one seed. The context reader: the facts
+    // around it, across both board graphs. Both are frozen at the fixture's cut.
+    let item_query = format!(
+        "SELECT ?p ?o WHERE {{ GRAPH <{GRAPH}> {{ <{item}> ?p ?o }} }} ORDER BY STR(?p) STR(?o)"
+    );
+    let context_query = format!(
+        "SELECT ?s ?p ?o WHERE {{ {{ GRAPH <{GRAPH}> {{ ?s ?p ?o }} }} UNION {{ GRAPH <{ephemeral}> {{ ?s ?p ?o }} }} }} ORDER BY STR(?s) STR(?p) STR(?o)"
+    );
+    for text in [&item_query, &context_query] {
+        let args = json!({"query":text,"term_format":"rdf-terms-v2"});
+        let pushed = ask_reader(&mut f, 2, "read-stream-query", args).unwrap();
+        assert_eq!(pushed.version, 2);
+        query_terms::validate(&pushed.result.stdout).unwrap();
+        assert_eq!(
+            pushed.result.stdout,
+            primary_terms(&f.source, text),
+            "push on/off differ for {text}"
+        );
+    }
+    // The item read is not vacuous: it names the seed's title and a typed time.
+    let pushed = ask_reader(
+        &mut f,
+        2,
+        "read-stream-query",
+        json!({"query":item_query,"term_format":"rdf-terms-v2"}),
+    )
+    .unwrap();
+    let value: Value = decode(pushed.result.stdout.as_bytes()).unwrap();
+    let cells: Vec<&Value> = value["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["o"])
+        .collect();
+    assert!(cells.contains(&&json!({"type":"literal","value":"before",
+        "datatype":"http://www.w3.org/2001/XMLSchema#string"})));
+    assert!(cells
+        .iter()
+        .any(|c| c["datatype"] == "http://www.w3.org/2001/XMLSchema#dateTime"));
+    assert!(cells.iter().any(|c| c["type"] == "uri"));
+}
+
+#[test]
+fn strict_cells_keep_term_kind_datatype_language_and_lexical_form() {
+    let mut f = Fixture::new();
+    f.prove(1, 10);
+    const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+    let text = format!(
+        r#"SELECT ?iri ?same ?when ?day ?count ?padded ?label ?plain WHERE {{ VALUES (?iri ?same ?when ?day ?count ?padded ?label ?plain) {{
+        (<urn:seed:a> "urn:seed:a" "2026-10-29T00:00:00Z"^^<{XSD}dateTime> "2026-10-29"^^<{XSD}date>
+         "42"^^<{XSD}integer> "007"^^<{XSD}integer> "graine"@fr "graine") }} }}"#
+    );
+    let reply = ask_reader(
+        &mut f,
+        2,
+        "read-stream-query",
+        json!({"query":text,"term_format":"rdf-terms-v2"}),
+    )
+    .unwrap();
+    query_terms::validate(&reply.result.stdout).unwrap();
+    let value: Value = decode(reply.result.stdout.as_bytes()).unwrap();
+    let literal =
+        |v: &str, t: &str| json!({"type":"literal","value":v,"datatype":format!("{XSD}{t}")});
+    assert_eq!(
+        value["rows"][0],
+        json!({
+            "iri": {"type":"uri","value":"urn:seed:a"},
+            "same": literal("urn:seed:a", "string"),
+            "when": literal("2026-10-29T00:00:00Z", "dateTime"),
+            "day": literal("2026-10-29", "date"),
+            "count": literal("42", "integer"),
+            "padded": literal("007", "integer"),
+            "label": {"type":"literal","value":"graine",
+                "datatype":"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString","xml:lang":"fr"},
+            "plain": literal("graine", "string"),
+        })
+    );
+}
+
+#[test]
+fn strict_reads_refuse_out_of_projection_scope_profiling_and_other_commands() {
+    let mut f = Fixture::new();
+    f.prove(1, 10);
+    // Out of the projection (ROOT, foreign, variable graphs) is UNKNOWN, never empty.
+    for text in [
+        "SELECT * WHERE { ?s ?p ?o }",
+        "ASK { ?s ?p ?o }",
+        "SELECT * WHERE { GRAPH <urn:foreign> { ?s ?p ?o } }",
+        "SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }",
+        "SELECT * FROM <urn:test:ipc-board> WHERE { ?s ?p ?o }",
+    ] {
+        let Err(refused) = ask_reader(
+            &mut f,
+            2,
+            "read-stream-query",
+            json!({"query":text,"term_format":"rdf-terms-v2"}),
+        ) else {
+            panic!("admitted {text}");
+        };
+        assert!(
+            refused.message.contains("UNKNOWN"),
+            "{text}: {}",
+            refused.message
+        );
+    }
+    let text = format!("SELECT * WHERE {{ GRAPH <{GRAPH}> {{ ?s ?p ?o }} }}");
+    for (version, command, args) in [
+        // Primary profiling is not a projection option in either representation.
+        (
+            2,
+            "read-stream-query",
+            json!({"query":text,"term_format":"rdf-terms-v2","profile":true}),
+        ),
+        (1, "read-stream-query", json!({"query":text,"profile":true})),
+        // The strict version is admitted only for projection queries.
+        (2, "show", json!({"ids":[f.id.clone()]})),
+    ] {
+        assert!(
+            ask_reader(&mut f, version, command, args).is_err(),
+            "{command} v{version}"
+        );
+    }
+}
+
+#[test]
+fn a_client_refuses_a_strict_reply_from_a_mismatched_or_legacy_reader() {
+    let mut f = Fixture::new();
+    f.prove(1, 10);
+    let text = format!("SELECT ?s WHERE {{ GRAPH <{GRAPH}> {{ ?s ?p ?o }} }} LIMIT 1");
+    let legacy = ask_reader(&mut f, 1, "read-stream-query", json!({"query":text})).unwrap();
+    // An installed reader that still answers in the legacy shape is not a v2 answer.
+    assert!(query_terms::validate(&legacy.result.stdout).is_err());
+    let strict = ask_reader(
+        &mut f,
+        2,
+        "read-stream-query",
+        json!({"query":text,"term_format":"rdf-terms-v2"}),
+    )
+    .unwrap();
+    // A different contract identifier is a version mismatch, not a looser parse.
+    let renamed =
+        strict
+            .result
+            .stdout
+            .replacen(quipu::rdf_terms_v2::CONTRACT, "quipu.query/rdf-terms-v3", 1);
+    assert!(query_terms::validate(&renamed).is_err());
+    query_terms::validate(&strict.result.stdout).unwrap();
+}

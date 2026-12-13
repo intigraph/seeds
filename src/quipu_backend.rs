@@ -135,6 +135,9 @@ impl QuipuBackend {
             writable: true,
             lane_caps: Default::default(),
             read_observer: None,
+            board_scope_only: false,
+            typed_directive: None,
+            memo: None,
         }
     }
 

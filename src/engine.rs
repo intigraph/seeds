@@ -1532,6 +1532,8 @@ pub fn stale(
             }
         })
         .filter(|s| s.updated_at.as_str() <= cutoff.as_str())
+        // Machine records (`ops`) and asks are never stale backlog.
+        .filter(|s| s.is_board_work())
         .cloned()
         .collect();
     seeds.sort_by(|a, b| (&a.updated_at, &a.id).cmp(&(&b.updated_at, &b.id)));
@@ -2437,6 +2439,8 @@ pub fn blocked(b: &dyn Backend, req: &BlockedReq, at: Option<u64>) -> Result<Blo
         .seeds
         .values()
         .filter(|s| s.status != "closed" && !s.is_tombstone())
+        // Machine records leave the backlog unless a type is named, as in `list`.
+        .filter(|s| !types.is_empty() || s.is_board_work())
     {
         let mut blockers = snap.open_blockers(s);
         let lapsed = req

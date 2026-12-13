@@ -162,19 +162,15 @@ fn bootstrap_cost() {
     // Restart path: snapshot the replica to a file, then resume from it.
     let file = spool.path().join("replica.snapshot");
     let started = Instant::now();
-    replica
-        .snapshot(|image| std::fs::write(&file, image))
-        .unwrap()
-        .unwrap();
+    std::fs::write(&file, b"").unwrap();
+    replica.snapshot(&file).unwrap();
     let size = std::fs::metadata(&file).unwrap().len();
     eprintln!("snapshot {size} bytes written in {:?}", started.elapsed());
     let tx = replica.applied_source_tx();
     drop(replica);
     let started = Instant::now();
-    let image = std::fs::read(&file).unwrap();
     let resumed =
-        StreamBoard::resume(GRAPH, cut.manifest.clone(), &binding, &public, &image).unwrap();
-    drop(image);
+        StreamBoard::resume(GRAPH, cut.manifest.clone(), &binding, &public, &file).unwrap();
     eprintln!("resume from snapshot in {:?}", started.elapsed());
     assert_eq!(resumed.applied_source_tx(), tx);
     assert!(resumed.stream_request().is_ok());

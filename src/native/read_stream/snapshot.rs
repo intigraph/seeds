@@ -71,12 +71,14 @@ impl Config {
     /// strictly under this pin; the cursor must equal the bootstrap's. A staged
     /// image that fails that check is removed, so it can never be installed.
     pub(super) fn write_offline_snapshot(&self, staged: &Path) -> Result<Offline> {
-        self.write_offline_snapshot_with(staged, |board, file| {
-            io(board.snapshot(|image| file.write_all(image).and_then(|()| file.sync_all()))?)
+        self.write_offline_snapshot_with(staged, |board, temp, file| {
+            board.snapshot(temp)?;
+            io(file.sync_all())
         })
     }
 
-    /// `--write-snapshot`, with the image bytes produced by `fill` (tests).
+    /// `--write-snapshot`, with the image produced by `fill` into the
+    /// temporary file it is given by path and open handle (tests).
     ///
     /// The staged path must not exist and must not name any input this
     /// command reads or the reader serves from. The image goes to a temporary
@@ -87,7 +89,7 @@ impl Config {
     pub(super) fn write_offline_snapshot_with(
         &self,
         staged: &Path,
-        fill: impl FnOnce(&StreamBoard, &mut fs::File) -> Result<()>,
+        fill: impl FnOnce(&StreamBoard, &Path, &mut fs::File) -> Result<()>,
     ) -> Result<Offline> {
         private_parent(staged, "staged snapshot")?;
         if fs::symlink_metadata(staged).is_ok() {
@@ -119,7 +121,7 @@ impl Config {
             .ok_or_else(|| SdError::refused("replica bootstrap has no committed cursor"))?;
         let writing = Instant::now();
         let (temp, mut file) = create_temp(staged, self.snapshot.as_deref())?;
-        let published = fill(&board, &mut file)
+        let published = fill(&board, &temp, &mut file)
             .and_then(|()| {
                 drop(file);
                 drop(board);
@@ -162,19 +164,27 @@ impl Config {
         if super::super::attest::sha256_hex(&pinned) != self.manifest_sha256 {
             return Err(unknown("bootstrap manifest differs from its operator pin"));
         }
+        // The image is copied into memory page by page from its path, never
+        // read into one buffer. The checked file must still be the one at
+        // that path, unchanged, once the copy is done.
         let (file, len) = private_open(path, MAX_BOOTSTRAP)?;
-        let mut image = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-        io(file.take(len + 1).read_to_end(&mut image))?;
-        if image.len() as u64 != len {
-            return Err(unknown("snapshot changed while it was read"));
-        }
-        StreamBoard::resume(
+        let board = StreamBoard::resume(
             &self.graph,
             decode(&pinned)?,
             &self.binding(),
             &self.stream_key,
-            &image,
-        )
+            path,
+        )?;
+        let checked = io(file.metadata())?;
+        let named = io(fs::symlink_metadata(path))?;
+        if checked.len() != len
+            || named.dev() != checked.dev()
+            || named.ino() != checked.ino()
+            || named.len() != len
+        {
+            return Err(unknown("snapshot changed while it was read"));
+        }
+        Ok(board)
     }
 }
 
@@ -202,12 +212,10 @@ fn path_exists(path: &Path) -> bool {
 /// Write the committed replica to `path` atomically: a new private file next
 /// to it, synced, then renamed over the old image.
 pub(super) fn write(board: &StreamBoard, path: &Path) -> Result<()> {
-    let (temp, mut file) = create_temp(path, None)?;
-    let written = board.snapshot(|image| file.write_all(image).and_then(|()| file.sync_all()));
+    let (temp, file) = create_temp(path, None)?;
+    let written = board.snapshot(&temp).and_then(|()| io(file.sync_all()));
     drop(file);
-    let result = written
-        .and_then(io)
-        .and_then(|()| io(fs::rename(&temp, path)));
+    let result = written.and_then(|()| io(fs::rename(&temp, path)));
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -264,6 +272,41 @@ pub(super) fn ends_lineage(outcome: &quipu::applier::Outcome) -> bool {
         outcome,
         O::Rebootstrap { .. } | O::Revoked { .. } | O::Stopped { .. }
     )
+}
+
+/// The serving loop's periodic image write, when one is due. Returns whether
+/// an image was written, or `None` when none was due. A failed write is
+/// logged and is never an error: the reader keeps serving, the previous
+/// image stays in place, and the next attempt waits a full interval.
+pub(super) fn refresh_if_due(
+    board: &StreamBoard,
+    path: &Path,
+    refresh: &mut Refresh,
+    now: u64,
+) -> Option<bool> {
+    if !refresh.due(now) {
+        return None;
+    }
+    let started = Instant::now();
+    let written = match write(board, path) {
+        Ok(()) => {
+            eprintln!(
+                "sd read-stream: snapshot written ms={}",
+                started.elapsed().as_millis()
+            );
+            true
+        }
+        Err(e) => {
+            eprintln!(
+                "sd read-stream: snapshot not written: {}",
+                refusal_reason(&e.message)
+            );
+            false
+        }
+    };
+    // A failed write retries at the next interval, not every pass.
+    refresh.written(now);
+    Some(written)
 }
 
 /// The periodic refresh: due when frames were applied since the last image

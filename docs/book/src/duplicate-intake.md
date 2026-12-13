@@ -96,6 +96,26 @@ canonical-name candidates are floored at 0.90, the same as local ones.
   so a failure is only a warning that the hints are UNKNOWN. Closed seeds, inbox pointers, ephemeral seeds and machine
   records are not re-hinted.
 
+### Where a slow create spends its time
+
+A single `sd create` that takes a second or more prints one
+`create_phase_span` line on stderr. `SEEDS_CREATE_SPANS=1` prints it on
+every create. Each phase is a separate wall span with a `_ms` and a `_calls`
+field:
+
+- `validate`: the dry-run create that checks the request (parent, deps, keys);
+- `dupes_active`: the duplicate gate's snapshot of active seeds;
+- `dupes_closed`: the hint window's bounded read of recently closed seeds;
+- `dupes_resolve`: the resolver round trip (embedding and name match);
+- `create`: the create itself (the write, or the second dry run);
+- `directive_wait`: the wait for the nearest-directive lookup, which runs on
+  its own thread from before the duplicate gate.
+
+`local_ms` is the rest, `create_total_ms` the whole, and the line also names
+how the directive lookup ran (`skip`, `thread` or `inline`), `dry_run` and
+`failed`. No title, description, id or query text enters it. Process startup
+and configuration are outside the span.
+
 `seeds:possibleDuplicateOf` and `seeds:duplicateHintState` are seeds' stopgap
 terms, like `seeds:workflowRun`. They are to be proposed to camayoc.
 

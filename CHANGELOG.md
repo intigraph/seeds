@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.43.1] - 2026-12-13
+
+### Added
+
+- *(mini)* Write proposals into standalone (UNBOUND) minis (#458) ([fbba507](https://github.com/scbrown/seeds/commit/fbba507a0a50b8de73b5d4c82da4ba63929f832d))
+
+### Testing
+
+- *(mini)* A refused out-of-scope graph leaves the home store untouched (#492) ([5c13cd6](https://github.com/scbrown/seeds/commit/5c13cd6f9d87c59cccda9e06f1fc5fca47e0fa42))
+
 ## [0.43.0] - 2026-12-13
 
 ### Added

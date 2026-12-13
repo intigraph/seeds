@@ -11,15 +11,25 @@ impl QuipuBackend {
         graph: &str,
         q: &crate::backend::SeedQuery,
     ) -> Result<BTreeSet<String>> {
-        // The selection reads only these two fields of the query.
+        self.indexed_subjects(graph, q, false)
+    }
+
+    /// For footer counts the issue type index replaces the WorkItem index.
+    /// Both hidden kinds share a status filter and a single graph read.
+    pub(super) fn indexed_subjects(
+        &self,
+        graph: &str,
+        q: &crate::backend::SeedQuery,
+        hidden_only: bool,
+    ) -> Result<BTreeSet<String>> {
         let key = (
             graph.to_string(),
-            format!("{:?}/{}", q.statuses, q.other_statuses),
+            format!("{hidden_only}/{:?}/{}", q.statuses, q.other_statuses),
         );
         if let Some(hit) = self.memo().and_then(|m| m.status(&key)) {
             return Ok(hit.as_ref().clone());
         }
-        let subjects = self.status_subjects_store(graph, q)?;
+        let subjects = self.status_subjects_store(graph, q, hidden_only)?;
         if let Some(mut m) = self.memo() {
             m.put_status(key, std::sync::Arc::new(subjects.clone()));
         }
@@ -30,15 +40,21 @@ impl QuipuBackend {
         &self,
         graph: &str,
         q: &crate::backend::SeedQuery,
+        hidden_only: bool,
     ) -> Result<BTreeSet<String>> {
         let _phase = self.phase(ReadPhase::SelectionQuery);
         let Some(g) = self.store.lookup(graph)? else {
             return Ok(BTreeSet::new());
         };
-        let Some(ty) = self.store.lookup(vocab::RDF_TYPE)? else {
-            return Ok(BTreeSet::new());
+        let (attribute, class) = if hidden_only {
+            (self.store.lookup(&term::issue_type())?, None)
+        } else {
+            let Some(class) = self.store.lookup(&term::work_item())? else {
+                return Ok(BTreeSet::new());
+            };
+            (self.store.lookup(vocab::RDF_TYPE)?, Some(class))
         };
-        let Some(class) = self.store.lookup(&term::work_item())? else {
+        let Some(ty) = attribute else {
             return Ok(BTreeSet::new());
         };
         let status = self.store.lookup(&term::status())?;
@@ -57,7 +73,14 @@ impl QuipuBackend {
             .store
             .current_facts_for_attributes_in_graph(&attributes, g)?
         {
-            if fact.attribute == ty && fact.value == Value::Ref(class) {
+            if fact.attribute == ty
+                && match class {
+                    Some(id) => fact.value == Value::Ref(id),
+                    None => {
+                        matches!(&fact.value, Value::Str(kind) if matches!(kind.as_str(), "ask" | "ops"))
+                    }
+                }
+            {
                 items.insert(fact.entity);
             }
             if Some(fact.attribute) == status {

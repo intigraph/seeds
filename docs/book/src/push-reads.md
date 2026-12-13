@@ -191,6 +191,17 @@ retry a failed v2 read through another representation. To roll back, restore
 the previous explicit reader configuration before downgrading either peer.
 The same graph restrictions apply and primary profiling remains unavailable.
 
+The supported scope is the board graph and its ephemeral graph, named as
+constants. A v2 query that reaches the default (ROOT) graph, another graph or a
+variable graph refuses as `UNKNOWN`; it never returns an empty result. Cells are
+not reinterpreted: an IRI and a string with the same text stay distinct, and a
+typed literal keeps its datatype and lexical form (`"007"^^xsd:integer` stays
+`007`). For the same query at the same cut, the reader's v2 bytes equal the
+primary store's v2 serialization, so item and context readers can switch the
+push route on or off without a change in output. The client accepts a reply
+only when its version and its `contract` both match the request. A legacy reply,
+or a reply under another contract, refuses.
+
 ## Live behavior and recovery
 
 The consumer uses only its separate Replicate-only bearer file for fixed

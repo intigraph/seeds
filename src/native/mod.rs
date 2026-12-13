@@ -15,6 +15,7 @@ pub mod attest;
 pub mod cli;
 mod command_context;
 pub mod config;
+mod create_spans;
 pub mod credentials;
 mod cutover;
 mod intake;
@@ -3131,7 +3132,12 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             };
             let mut preview = req.clone();
             preview.dry_run = true;
-            let validated = engine::create_outcome(b, ctx, &preview)?;
+            // Phase wall times, printed when the create is slow or fails.
+            let span = create_spans::Span::new(
+                a.dry_run,
+                std::env::var_os("SEEDS_CREATE_SPANS").is_some_and(|v| v == "1"),
+            );
+            let validated = create_spans::phase("validate", || engine::create_outcome(b, ctx, &preview))?;
             // Started before the duplicate gate so its /hybrid_search runs
             // alongside /resolve (aegis-n0wc); collected after the create.
             let directive = if validated.existed || a.silent {
@@ -3139,6 +3145,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             } else {
                 intake::start_directive_hint(b, &req)
             };
+            create_spans::directive_mode(directive.mode());
             let mut dupes = None;
             if !validated.existed {
                 let mode = intake::HintMode {
@@ -3152,7 +3159,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             let engine::Created { seed, tx, existed } = if validated.existed {
                 validated
             } else {
-                engine::create_outcome(b, ctx, &req)?
+                create_spans::phase("create", || engine::create_outcome(b, ctx, &req))?
             };
             let text = if a.silent {
                 seed.id.clone()
@@ -3174,11 +3181,12 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                 (Some((found, unknown)), false) => crate::intake::hint_lines(found, unknown.as_deref(), crate::intake::HintContext::Create),
                 _ => vec![],
             };
-            let directive = intake::finish_directive_hint(b, directive);
+            let directive = create_spans::phase("directive_wait", || intake::finish_directive_hint(b, directive));
             if !(existed || a.silent) { hints.extend(directive); }
             if !existed {
                 hints.extend(crate::repo_label::advisory(&seed.id, &seed.issue_type, &seed.labels));
             }
+            span.finish();
             Ok(ok(json, output::with_tx(seed.to_json(), tx), text, hints))
         }
         Command::Q(a) => {

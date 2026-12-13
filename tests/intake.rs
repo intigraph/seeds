@@ -184,3 +184,50 @@ fn shared_machine_template_does_not_treat_different_episode_ids_as_a_typo() {
         Some(5)
     );
 }
+
+#[test]
+fn create_phase_span_names_each_phase_and_stays_quiet_by_default() {
+    let s = Sandbox::new();
+    let quiet = s.run(&["create", "Measure the create path", "--dry-run", "--json"]);
+    assert!(quiet.status.success());
+    assert!(!String::from_utf8_lossy(&quiet.stderr).contains("create_phase_span"));
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sd"));
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", s.0.path())
+        .env("XDG_CONFIG_HOME", s.0.path())
+        .env("SEEDS_ACTOR", "fixture-author")
+        .env("SEEDS_PREFIX", "fixture")
+        .env("SEEDS_CREATE_SPANS", "1")
+        .arg("--store")
+        .arg(s.0.path().join("board.db"))
+        .args(["create", "Measure the create path", "--dry-run", "--json"])
+        .current_dir(s.0.path());
+    let forced = cmd.output().unwrap();
+    assert!(forced.status.success());
+    let stderr = String::from_utf8_lossy(&forced.stderr);
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("sd create: create_phase_span "))
+        .unwrap_or_else(|| panic!("no span line: {stderr}"));
+    for phase in [
+        "validate",
+        "dupes_active",
+        "dupes_closed",
+        "dupes_resolve",
+        "create",
+        "directive_wait",
+    ] {
+        assert!(line.contains(&format!(" {phase}_ms=")), "{line}");
+        assert!(line.contains(&format!(" {phase}_calls=1")), "{line}");
+    }
+    assert!(line.contains(" create_total_ms="), "{line}");
+    assert!(line.ends_with(" dry_run=true failed=false"), "{line}");
+    assert!(
+        !line.contains("Measure"),
+        "the title never enters the span: {line}"
+    );
+    // stdout stays the JSON contract.
+    let _: Value = serde_json::from_slice(&forced.stdout).unwrap();
+}

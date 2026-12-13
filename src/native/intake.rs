@@ -57,7 +57,7 @@ pub(super) fn admit(
     };
     // Bodies are never read here: they were 90% of the open seeds' bytes
     // (~5 MB on every create, aegis-10m).
-    let mut snap = b.snapshot_where_brief(&query)?;
+    let mut snap = super::create_spans::phase("dupes_active", || b.snapshot_where_brief(&query))?;
     // Hint mode also reads seeds closed inside the window, bounded in the
     // query (never every closed seed); the window is re-applied below.
     let now = hint.and_then(|h| crate::engine::epoch_of(h.now));
@@ -66,7 +66,9 @@ pub(super) fn admit(
     let mut closed_unknown = None;
     if let Some(now) = now {
         let cutoff = crate::engine::format_instant(now - crate::intake::HINT_CLOSED_DAYS * 86_400);
-        match b.snapshot_closed_since_capped(Some(&cutoff[..10]), crate::intake::HINT_CLOSED_CAP) {
+        match super::create_spans::phase("dupes_closed", || {
+            b.snapshot_closed_since_capped(Some(&cutoff[..10]), crate::intake::HINT_CLOSED_CAP)
+        }) {
             Ok(Some(closed)) => {
                 for (id, seed) in closed.seeds {
                     snap.seeds.entry(id).or_insert(seed);
@@ -109,7 +111,10 @@ pub(super) fn admit(
     // and the create proceeds with a warning (aegis-8dda.12); without hint
     // mode (quick and bulk creates) it still refuses.
     let mut unknown = None;
-    let remote = match b.creation_resolution(&req.title, req.description.as_deref()) {
+    let resolution = super::create_spans::phase("dupes_resolve", || {
+        b.creation_resolution(&req.title, req.description.as_deref())
+    });
+    let remote = match resolution {
         Ok(remote) => remote.unwrap_or_default(),
         Err(e) if hint.is_some() => {
             unknown = Some(e.message);
@@ -409,6 +414,17 @@ pub(super) enum DirectiveHint {
     Started(crate::backend::DirectiveHintsJob),
     /// The backend has no concurrent form; ask in line when finishing.
     Later(String),
+}
+
+impl DirectiveHint {
+    /// How the lookup runs, for the create phase span.
+    pub(super) fn mode(&self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::Started(_) => "thread",
+            Self::Later(_) => "inline",
+        }
+    }
 }
 
 pub(super) fn start_directive_hint(b: &dyn Backend, req: &CreateReq) -> DirectiveHint {

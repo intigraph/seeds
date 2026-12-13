@@ -215,6 +215,9 @@ fn unbound_mini_refuses_merge_live_mode_and_mismatched_descriptors() {
     assert!(String::from_utf8_lossy(&live.stdout).contains("live mode is unavailable"));
 
     for (key, bad) in [
+        ("fork_name", json!("someone-else")),
+        ("owner", json!("another-owner")),
+        ("home", json!("urn:other")),
         ("writable", json!([G])),
         ("references", json!(["urn:ref"])),
         ("state", json!("retired")),
@@ -231,19 +234,8 @@ fn unbound_mini_refuses_merge_live_mode_and_mismatched_descriptors() {
             &["--mini-descriptor", path.to_str().unwrap()],
             &["create", "x"],
         );
-        assert!(!o.status.success(), "{key} mismatch must refuse");
+        assert_eq!(o.status.code(), Some(5), "{key} mismatch must refuse");
     }
-    let mut d = f.descriptor();
-    d["fork_name"] = json!("someone-else");
-    let path = f.dir.path().join("bad-name.json");
-    std::fs::write(&path, serde_json::to_vec(&d).unwrap()).unwrap();
-    assert!(!f
-        .sd(
-            &["--mini-descriptor", path.to_str().unwrap()],
-            &["create", "x"]
-        )
-        .status
-        .success());
 
     // Without its descriptor the file is read as a bound mini: refused, never misread.
     let bare = f.sd(&[], &["create", "x"]);

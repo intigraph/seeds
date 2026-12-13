@@ -50,7 +50,17 @@ pub(super) fn run(cli: &Cli) -> Outcome {
                         ))
                     })
                 };
-                let mini = UnboundMini::open(path, field("owner")?, field("fork_name")?)?;
+                let mini = UnboundMini::open(path, field("owner")?, field("fork_name")?).map_err(
+                    |err| match err {
+                        quipu::Error::MiniQuipuRefused {
+                            reason: quipu::mini_quipu_refusal::Refusal::WrongOwner,
+                            message,
+                        } => SdError::refused(format!(
+                            "cannot verify unbound mini descriptor: {message}; nothing was written"
+                        )),
+                        other => SdError::from(other),
+                    },
+                )?;
                 let owner = UnboundBackend::check_descriptor(mini.entry(), d)?;
                 let entry = mini.entry();
                 identity = json!({"store_id":entry.store_id,"log_epoch":entry.log_epoch,"base_cut":"UNBOUND"});

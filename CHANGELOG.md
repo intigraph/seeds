@@ -4,6 +4,128 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-12-13
+
+### Added
+
+- *(read-stream)* Refuse a staged snapshot that lags the live head (#489) ([8eed340](https://github.com/scbrown/seeds/commit/8eed340c4f79c7ebd2b0340e86dfbd13f19c8729))
+
+## [0.42.1] - 2026-12-13
+
+### Fixed
+
+- *(remote)* A shed read is the BUSY kind (exit 9), not a message prefix (#486) ([8cdba04](https://github.com/scbrown/seeds/commit/8cdba04bc05b7c2b5a0e420b04dba6d4414942dd))
+
+### Miscellaneous
+
+- *(intake)* Cleanup: ask the capped closed window for cap + 1 distinct ids (#488) ([25366b6](https://github.com/scbrown/seeds/commit/25366b652db42d8ee31651dd037dabc6674dcf46))
+
+## [0.42.0] - 2026-12-13
+
+### Added
+
+- *(read-stream)* Opt into strict RDF terms for projection queries ([130aa80](https://github.com/scbrown/seeds/commit/130aa80af195219622d7c71928a23039e6f49605))
+- *(read-stream)* Answer BUSY (exit 9) while the reader is starting (#482) ([cfc9fe7](https://github.com/scbrown/seeds/commit/cfc9fe7f63d8dd17e4d54832c66d5231cc985de0))
+- *(show)* Read one operations-log record under the project binding (#483) ([782291a](https://github.com/scbrown/seeds/commit/782291a0cdcad0a5acfea39e0dd917c59e53bc64))
+
+### Documentation
+
+- *(storage)* Describe the busy class, its one jittered retry and no narrowing ([4324d4b](https://github.com/scbrown/seeds/commit/4324d4b56f51bc8a0e338eef9b7a23eeda816aaf))
+
+### Fixed
+
+- *(read-stream)* Name the pinned input whose parent directory is unavailable (#478) ([c591aed](https://github.com/scbrown/seeds/commit/c591aedd18c65eb0494c6a8cc3daae6e9e4392ae))
+- *(remote)* Sign each background read attempt exactly once (#480) ([1a13ae9](https://github.com/scbrown/seeds/commit/1a13ae9381cdd5caaeedade754acc3b1902a5f29))
+- *(read-stream)* Write and resume snapshot images page by page (#484) ([c88b71d](https://github.com/scbrown/seeds/commit/c88b71ddbb1bd91c1eb905a51ca1ad2fe34cc817))
+- *(remote)* A shed read is busy, retried once with jitter, never narrowed ([941c3c9](https://github.com/scbrown/seeds/commit/941c3c90d28982dffb2f13835649bf181d14b8f5))
+
+### Testing
+
+- *(views)* Pin ops records out of blocked and stale (#481) ([09c79c3](https://github.com/scbrown/seeds/commit/09c79c3907d33dc5ac3f2815eb0bec4674b1c1c3))
+
+### Perf
+
+- *(reads)* Select both hidden kinds in one index pass per graph (#476) ([f4cdef1](https://github.com/scbrown/seeds/commit/f4cdef14a6a1400574d2acd2c740e4b8358cbb96))
+
+## [0.41.0] - 2026-12-12
+
+### Added
+
+- *(read-stream)* Stage a restart image offline with --write-snapshot (#473) ([37a0fc3](https://github.com/scbrown/seeds/commit/37a0fc3c6c97fe615812c30dab478692a9c218b2))
+
+### Documentation
+
+- *(troubleshooting)* Point slow push reads at the phase timer (#474) ([c35e3f1](https://github.com/scbrown/seeds/commit/c35e3f105dfcf5f7a39f764a9cdb023a0ee1c7e2))
+
+### Perf
+
+- *(read-stream)* Resume a restarted reader from its replica snapshot (#470) ([024198a](https://github.com/scbrown/seeds/commit/024198a555da68a6dd447892f47f2b959d1dfcb8))
+- *(remote)* Read certified project summaries for info and stats (#472) ([4ba5e87](https://github.com/scbrown/seeds/commit/4ba5e87fb603e100c850dcf93128d716ac566ba8))
+
+## [0.40.1] - 2026-12-12
+
+### Perf
+
+- *(read-stream)* Memoize current-state reads between replica transactions (#468) ([ee56ba1](https://github.com/scbrown/seeds/commit/ee56ba145362cdbac1ffa70ac84c9a1a0885b30c))
+
+### Fixed
+
+- *(read-stream)* The push reader memoizes current-state store reads between replica transactions, so repeated `ready`/`list` reads of an unchanged replica no longer re-read every entity; answers are unchanged and a new transaction or applied frame drops the memo.
+
+## [0.40.0] - 2026-12-12
+
+### Fixed
+
+- *(ready)* Typed directive links are UNKNOWN on a board projection (#464) ([44fcf4a](https://github.com/scbrown/seeds/commit/44fcf4a97da232a3f8910e932dc5741329022f29))
+- *(ready)* Split directive evidence reads; hand typed links to the reader (#467) ([a985696](https://github.com/scbrown/seeds/commit/a985696f98fbda74b062cb8c90dac00770120cb8))
+
+### Fixed
+
+- *(ready)* Directive evidence is two separately bounded reads, board and typed, and board rows are packed. Before, the single response passed its 512 KiB bound on a large board, so `sd ready` against a remote primary applied no directive ordering at all
+- *(ready)* A push-read client reads typed operator Directive links with its own read principal, caches them for five minutes, and hands them to the reader, so projection pages are complete again. A failed or stale read leaves the page marked partial
+- *(ready)* On a push-read projection, typed operator Directive links are UNKNOWN instead of silently empty. Label evidence still orders the page, typed-only work keeps ordinary order, and the page is marked partial (`"directive_ordering": "partial"` on each `--json` row, plus a warning)
+
+## [0.39.0] - 2026-12-12
+
+### Added
+
+- *(comments)* Guide splitting and bound default show history (#407) ([d714041](https://github.com/scbrown/seeds/commit/d714041d57e7e6fe5f52493fe73ff6f34c1826b9))
+
+### Added
+
+- *(comments)* `sd comments add` warns on stderr once a seed has 20 or more comments or 20,000 or more comment characters, naming the split step; it never refuses. Thresholds are configurable under `[comments]`, and `--quiet-fence` silences it
+
+### Changed
+
+- *(show)* `sd show --json` now returns the last five comments by default, like text output, with a `comments_omitted {count, chars}` field; `--all-comments` restores the full history and the previous output
+
+## [0.38.6] - 2026-12-11
+
+### Added
+
+- *(history)* Read owner-qualified history on routed projects (#459) ([7b48b5f](https://github.com/scbrown/seeds/commit/7b48b5f34469752747c8e8f300385027801d71fc))
+
+### Fixed
+
+- *(list)* Account the hidden-kind footer inside the list span (#461) ([9f00122](https://github.com/scbrown/seeds/commit/9f00122811cca7e820f5dccf73e4de56c21aafe5))
+- *(history)* Test the routed admission gate and refuse pre-cutover seeds (#462) ([fa631ef](https://github.com/scbrown/seeds/commit/fa631efb924f17c399c76c0deb25ad19910b27b2))
+
+### Added
+
+- *(history)* Read owner-qualified history on routed projects when the server admits it; keep the explicit refusal otherwise
+
+### Fixed
+
+- *(list)* Count the hidden asks/ops footer inside the list diagnostic span, so its reads no longer mark every span `phase_accounting_valid=false`; time `ready_ids` and `claims_of` there too
+- *(list)* The hidden asks/ops count reads only the statuses it can count, not every closed ask/ops item
+- *(history)* On a routed project, a seed migrated at cutover (earliest owner version above revision 1) now refuses explicitly with `history_precutover_routed` and the legacy read command, instead of a generic continuity error
+
+## [0.38.5] - 2026-12-11
+
+### Added
+
+- *(labels)* Check repo:<owner>/<name> labels and advise when a work seed has none (#456) ([3a30906](https://github.com/scbrown/seeds/commit/3a30906a06c2ff2f4aa2b1c0e9b7f742e1b9345c))
+
 ## [0.38.4] - 2026-12-11
 
 ### Testing

@@ -754,13 +754,15 @@ fn remote_lane_cap_graph_refuses_a_truncated_or_oversized_read() {
 
 #[test]
 fn directive_rank_negotiates_the_decodable_wire_format() {
-    const STANDARD: &str = r#"{"results":{"bindings":[{"kind":{"type":"literal","value":"signal"},"source":{"type":"literal","value":"label"},"target":{"type":"literal","value":"https://seeds.local/item/control"}}]}}"#;
-    const DEFAULT: &str = r#"{"rows":[{"kind":"signal","source":"label","target":"https://seeds.local/item/control"}],"count":1,"truncated":false}"#;
+    const BOARD: &str =
+        r#"{"results":{"bindings":[{"e":{"type":"literal","value":"l control"}}]}}"#;
+    const TYPED: &str = r#"{"results":{"bindings":[{"target":{"type":"literal","value":"https://seeds.local/item/typed"}}]}}"#;
+    const DEFAULT: &str = r#"{"rows":[{"e":"l control"}],"count":1,"truncated":false}"#;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let worker = std::thread::spawn(move || {
         let mut captured = Vec::new();
-        for step in 0..2 {
+        for step in 0..3 {
             let (stream, _) = crate::native::test_tcp::accept_until(
                 &listener,
                 std::time::Instant::now() + std::time::Duration::from_secs(10),
@@ -787,8 +789,12 @@ fn directive_rank_negotiates_the_decodable_wire_format() {
             let headers = headers.to_ascii_lowercase();
             let body = if step == 0 {
                 "ok"
-            } else if headers.contains("accept: application/sparql-results+json\r\n") {
-                STANDARD
+            } else if !headers.contains("accept: application/sparql-results+json\r\n") {
+                DEFAULT
+            } else if step == 1 {
+                BOARD
+            } else if step == 2 {
+                TYPED
             } else {
                 DEFAULT
             };
@@ -805,13 +811,33 @@ fn directive_rank_negotiates_the_decodable_wire_format() {
     let backend = RemoteBackend::connect(&base, "urn:fixture", None, None, &[]).unwrap();
     let result = backend.directive_rank_evidence();
     let requests = worker.join().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(result.unwrap().unwrap().targets.contains("control"));
-    assert!(requests[1].contains("accept: application/sparql-results+json\r\n"));
+    assert_eq!(requests.len(), 3);
+    let evidence = result.unwrap().unwrap();
+    assert!(evidence.targets.contains("control"));
+    assert!(evidence.targets.contains("typed"));
+    assert!(!evidence.typed_unknown);
+    for request in &requests[1..] {
+        assert!(request.contains("accept: application/sparql-results+json\r\n"));
+    }
+}
+
+#[test]
+fn a_failed_typed_read_keeps_board_evidence_and_is_partial() {
+    const BOARD: &str = r#"{"results":{"bindings":[{"e":{"type":"literal","value":"l control"}},{"e":{"type":"literal","value":"p control.1 control"}}]}}"#;
+    let (base, worker) = server(vec![(200, "ok"), (200, BOARD), (500, "refused")]);
+    let backend = RemoteBackend::connect(&base, "urn:fixture", None, None, &[]).unwrap();
+    let evidence = backend.directive_rank_evidence().unwrap().unwrap();
+    assert!(evidence.typed_unknown);
+    assert!(evidence.targets.contains("control"));
+    assert!(evidence.parents["control.1"].contains("control"));
+    let requests = worker.join().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].contains("trackedBy"));
 }
 
 #[test]
 fn directive_rank_refusals_make_one_attempt_without_replaying() {
+    // A refused board read is UNKNOWN for the whole signal: no typed read.
     for code in [400, 403, 408, 500] {
         let (base, worker) = server(vec![(200, "ok"), (code, "refused")]);
         let backend = RemoteBackend::connect(&base, "urn:fixture", None, None, &[]).unwrap();

@@ -367,6 +367,14 @@ fn config_pairs(cfg: &Resolved) -> Vec<(&'static str, Json)> {
             .map_or(Json::Null, |p| Json::String(p.display().to_string()))
     };
     vec![
+        (
+            "comments.warn_count",
+            serde_json::json!(cfg.comment_warn_count),
+        ),
+        (
+            "comments.warn_chars",
+            serde_json::json!(cfg.comment_warn_chars),
+        ),
         ("quipu.store", serde_json::json!(store)),
         ("quipu.read_stream_config", path(&cfg.read_stream_config)),
         ("quipu.url", serde_json::json!(url)),
@@ -1278,25 +1286,31 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
         return ask_native::run(cli, cfg, args);
     }
     // Route selection is configuration, not a conclusion drawn from an HTTP
-    // error. Refuse before connecting, retained-fact access or local fallback.
-    if let Command::History { id, .. } = &cli.command {
-        if std::env::var_os("SEEDS_GRAPH_SET_PROFILE").is_some() {
-            // An explicit legacy read, never a fallback after a routed failure.
-            // Require both coordinates so an unset variable cannot select a
-            // default store or the routed project's graph by accident.
-            let command = format!(
-                "env -u SEEDS_GRAPH_SET_PROFILE sd --quipu \"${{SEEDS_LEGACY_QUIPU_URL:?set the legacy Quipu URL}}\" --graph \"${{SEEDS_LEGACY_GRAPH:?set the legacy graph IRI}}\" history -- {}",
-                attest::sh_quote(id),
-            );
-            return Err(SdError::usage(format!(
-                "history is not available on routed projects yet; read pre-cutover history from the legacy store with: {command}"
-            ))
-            .with_details(serde_json::json!({
-                "code": "history_unsupported_routed",
-                "legacy_command": command,
-            })));
+    // error: a routed project never falls back to legacy history. Its server
+    // must admit owner-qualified history; anything short of that admission
+    // (unreachable, legacy-only, wrong owner) keeps the explicit refusal.
+    let routed_history = match &cli.command {
+        Command::History {
+            id, retained_facts, ..
+        } if std::env::var_os("SEEDS_GRAPH_SET_PROFILE").is_some() => {
+            if *retained_facts || !matches!(cfg.location, Location::Url(_)) {
+                return Err(routed_history_refusal(id, None));
+            }
+            // A profile this user cannot read can never be admitted: refuse
+            // before any request rather than contacting the routed server.
+            let profile = std::env::var_os("SEEDS_GRAPH_SET_PROFILE").unwrap_or_default();
+            let readable = std::fs::read(&profile)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .is_some_and(|v| v.is_object());
+            if !readable {
+                return Err(routed_history_refusal(id, None));
+            }
+            result::take_routed_history();
+            Some(id.clone())
         }
-    }
+        _ => None,
+    };
     transfer::validate_selection(&cli.command)?;
     retained_history_cli::validate(cli, cfg)?;
     // Admit before opening the backend: even connection/provenance reads
@@ -1363,7 +1377,20 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
         ..cfg.clone()
     };
     #[cfg(unix)]
-    if let Command::ReadStream { config, check } = &cli.command {
+    if let Command::ReadStream {
+        config,
+        check,
+        write_snapshot,
+        check_snapshot,
+        max_lag_tx,
+    } = &cli.command
+    {
+        if let (Some(staged), Some(max_lag_tx)) = (check_snapshot, max_lag_tx) {
+            return read_stream::check_snapshot(cfg, config, staged, *max_lag_tx);
+        }
+        if let Some(staged) = write_snapshot {
+            return read_stream::write_snapshot(cfg, config, staged);
+        }
         return read_stream::run(cfg, config, *check);
     }
     #[cfg(unix)]
@@ -1389,8 +1416,64 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
             ))
         }
         Location::Store(path) => run_local(cli, cfg, &ctx, path),
-    }?;
+    };
+    let o = match routed_history {
+        Some(id) if !result::take_routed_history() => {
+            o.map_err(|e| routed_history_refusal(&id, Some(&e)))?
+        }
+        _ => o?,
+    };
     Ok(with_notes(o, note.into_iter().collect()))
+}
+
+/// Routed history this server did not admit: name the legacy read instead.
+/// An explicit legacy read, never a fallback after a routed failure.
+/// Require both coordinates so an unset variable cannot select a
+/// default store or the routed project's graph by accident.
+fn legacy_history_command(id: &str) -> String {
+    format!(
+        "env -u SEEDS_GRAPH_SET_PROFILE sd --quipu \"${{SEEDS_LEGACY_QUIPU_URL:?set the legacy Quipu URL}}\" --graph \"${{SEEDS_LEGACY_GRAPH:?set the legacy graph IRI}}\" history -- {}",
+        attest::sh_quote(id),
+    )
+}
+
+/// Admitted routed history whose earliest owner version is above revision 1:
+/// the seed was migrated at cutover and its earlier versions are only in the
+/// legacy store. Refuse explicitly (never print the routed part as every
+/// version); any other history failure is returned unchanged.
+fn routed_precutover_refusal(id: &str, e: SdError) -> SdError {
+    let Some(earliest) = e
+        .details
+        .as_ref()
+        .filter(|d| d["code"] == "history_earliest_version_not_initial")
+        .and_then(|d| d["earliest_revision"].as_u64())
+    else {
+        return e;
+    };
+    let command = legacy_history_command(id);
+    SdError::usage(format!(
+        "{id} was migrated to this routed owner at revision {earliest}; its earlier versions are only in the pre-cutover legacy store. Read them with: {command}"
+    ))
+    .with_details(serde_json::json!({
+        "code": "history_precutover_routed",
+        "earliest_routed_revision": earliest,
+        "legacy_command": command,
+    }))
+}
+
+fn routed_history_refusal(id: &str, capability: Option<&SdError>) -> SdError {
+    let command = legacy_history_command(id);
+    let mut details = serde_json::json!({
+        "code": "history_unsupported_routed",
+        "legacy_command": command,
+    });
+    if let Some(e) = capability {
+        details["capability"] = serde_json::json!(e.to_string());
+    }
+    SdError::usage(format!(
+        "history is not available on routed projects yet; read pre-cutover history from the legacy store with: {command}"
+    ))
+    .with_details(details)
 }
 
 /// The bearer for writes to `url`, if one is configured AND may go there: a
@@ -1749,7 +1832,44 @@ fn identity_outcome(json: bool, cfg: &Resolved) -> Result<Outcome> {
     }
 }
 
+/// The read-stream client's typed Directive side-read: this caller's own
+/// remote read principal and bounds, never a board read.
+#[cfg(unix)]
+pub(super) fn directive_typed_side_read(
+    cfg: &Resolved,
+    url: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    remote::RemoteBackend::connect_with_ca(
+        url,
+        cfg.graph(),
+        token(cfg, url, cfg.location_from_project)?,
+        signer(cfg, url, cfg.location_from_project)?,
+        &cfg.allow_plain_http_hosts,
+        cfg.ca_file.as_deref(),
+        cfg.ca_sha256.as_deref(),
+    )?
+    .with_read_token(
+        read_token(cfg, url, cfg.location_from_project)?,
+        &cfg.allow_plain_http_hosts,
+    )?
+    .directive_typed_targets()
+}
+
 fn run_remote(cli: &Cli, cfg: &Resolved, ctx: &Ctx, url: &str) -> Result<Outcome> {
+    if let Command::Show(a) = &cli.command {
+        if a.operations_log {
+            if cli.at.is_some() || a.ids.len() != 1 {
+                return Err(SdError::usage(
+                    "show --operations-log requires one current ID and no --at",
+                ));
+            }
+            // Preserve the configured board binding even though its replica has no log.
+            #[cfg(unix)]
+            if let Some(path) = &cfg.read_stream_config {
+                read_stream::Config::load(path, cfg)?;
+            }
+        }
+    }
     // pendant_of currently assembles an unpinned snapshot in a local scratch
     // store. Do not silently turn a historical export into a current one.
     // Refuse before connect, vocabulary probes, or any destination write.
@@ -1901,6 +2021,13 @@ fn run_connected_inner(
     }
     if transfer::selected(&cli.command) {
         return transfer::run(cli, cfg, ctx, remote);
+    }
+    if let Command::Show(a) = &cli.command {
+        if a.operations_log {
+            let snapshot = remote.operations_record(&a.ids[0])?;
+            let view = engine::view(&snapshot, &a.ids[0])?;
+            return show::render(a, vec![view], None, cli.wants_json(), &ctx.now);
+        }
     }
     if let Command::Archive(a) = &cli.command {
         return archive_cli::archive(cli.wants_json(), ctx, remote, a);
@@ -2738,7 +2865,13 @@ const VOCABULARY_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_
 
 /// Whether a failed vocabulary check timed out (quipu's HTTP 408, its own
 /// query timeout, or the client's), rather than answering badly.
+///
+/// A busy read (quipu shed it before starting) is NOT a timeout,
+/// whatever status or body it carries: the gate never asks a busy server again.
 fn check_timed_out(e: &SdError) -> bool {
+    if remote::is_query_busy(e) {
+        return false;
+    }
     let m = e.message.to_ascii_lowercase();
     m.contains("http 408") || m.contains("query timeout") || m.contains("timed out")
 }
@@ -2769,6 +2902,14 @@ fn vocabulary_check(
                  be warming up after a restart. Nothing was read or written; retry the \
                  command. ({})",
                 VOCABULARY_RETRY_BACKOFF.as_secs(),
+                e.message
+            );
+            Err(e)
+        }
+        Err(mut e) if remote::is_query_busy(&e) => {
+            e.message = format!(
+                "{label}: quipu is busy and did not start the old-vocabulary check; nothing \
+                 was read or written. Retry the command later. ({})",
                 e.message
             );
             Err(e)
@@ -3113,7 +3254,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             };
             if !json && cli.format.as_deref() != Some("csv") && req.filter.issue_type.is_none() {
                 // The footer is advisory: a failed count warns and never fails the listing.
-                match engine::hidden_kind_count(b, &engine::HiddenKindReq::List(req.clone()), at) {
+                match engine::hidden_kind_count(&measured, &engine::HiddenKindReq::List(req.clone()), at) {
                     Ok(n) if n > 0 => text.push_str(&format!("\n{n} asks/ops hidden (-t ask to show)")),
                     Ok(_) => {}
                     Err(e) => warnings.push(format!("hidden asks/ops count unavailable: {e}")),
@@ -3163,7 +3304,22 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                     Err(e) => warnings.push(format!("hidden asks/ops count unavailable: {e}")),
                 }
             }
-            Ok(ok(json, output::seeds_json(&p.issues), text, warnings))
+            let mut rows = output::seeds_json(&p.issues);
+            if p.directive_partial {
+                warnings.push(
+                    "ready: directive ordering is PARTIAL: typed operator Directive links are \
+                     UNKNOWN here, so only label evidence ordered this page"
+                        .to_string(),
+                );
+                for row in rows.as_array_mut().into_iter().flatten() {
+                    row["directive_ordering"] = serde_json::json!("partial");
+                }
+            } else if let Some(age) = p.directive_typed_age_s {
+                warnings.push(format!(
+                    "ready: typed operator Directive links are from a cached side-read {age} s old"
+                ));
+            }
+            Ok(ok(json, rows, text, warnings))
         }
         Command::Search(a) => {
             let req = engine::SearchReq {
@@ -3307,13 +3463,18 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             if at.is_some() {
                 return Err(SdError::usage("history lists every version; it takes no --at"));
             }
-            let entries = engine::history(b, id)?;
+            // A routed project's transactions are local to its owner.
+            let owner = b.routed_history_owner()?;
+            let entries = match engine::history(b, id) {
+                Err(e) if owner.is_some() => return Err(routed_precutover_refusal(id, e)),
+                other => other?,
+            };
             // wu's triage ruling: history NAMES its meaning, because br's verb of
             // the same name manages local backup files.
             let meaning = "transaction history: every version of the seed in quipu, \
                            with the tx that wrote it (read any one with --at <tx>); \
                            not br's local backup files";
-            let value = serde_json::json!({
+            let mut value = serde_json::json!({
                 "meaning": meaning,
                 "id": id,
                 "versions": entries.iter().map(|e| {
@@ -3332,6 +3493,10 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                     o
                 }).collect::<Vec<_>>(),
             });
+            if let Some(owner) = owner {
+                // Each version's tx is this owner's local_tx.
+                value["owner"] = owner;
+            }
             let mut lines = vec![format!("{id}: {meaning}")];
             for e in &entries {
                 lines.push(format!(
@@ -4009,6 +4174,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                 file,
                 message,
                 author,
+                quiet_fence,
             } => {
                 let given = [!text.is_empty(), file.is_some(), message.is_some()]
                     .iter()
@@ -4029,13 +4195,27 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                         "a comment needs non-empty text; use: sd comments add <ID> --message <TEXT> (or --file <PATH>)",
                     ));
                 }
+                let warnings = if *quiet_fence {
+                    vec![]
+                } else {
+                    match engine::comment_list(b, id, None) {
+                        Ok(comments) => {
+                            let count = comments.len();
+                            let chars: usize = comments.iter().map(|c| c.text.chars().count()).sum();
+                            if count >= cfg.comment_warn_count || chars >= cfg.comment_warn_chars {
+                                vec![format!("warning: {id} already has {count} comments ({chars} chars); split and link: sd create --parent {id} <title> for a child, or sd dep add <sibling-id> {id} --type related for a sibling. Keep one summary on the parent; put run reports and long logs on the linked seed or an evidence record. Use --quiet-fence after splitting.")]
+                            } else { vec![] }
+                        }
+                        Err(e) => vec![format!("comment fence unavailable: {}", e.message)],
+                    }
+                };
                 let (c, tx) = engine::comment_add(b, ctx, id, &body, author.as_deref())?;
                 let text = format!("added comment {} to {}{}", c.index, c.seed, tx_note(tx));
                 Ok(ok(
                     json,
                     output::with_tx(c.to_json(), Some(tx)),
                     text,
-                    vec![],
+                    warnings,
                 ))
             }
             CommentsCommand::List { id } => {
@@ -4539,6 +4719,28 @@ mod vocabulary_check_tests {
         // And the retry's answer is still honoured when it finds old data.
         let (r, ..) = run(vec![Err(timeout()), Ok(true)]);
         assert!(r.unwrap_err().message.contains("holds old-vocabulary data"));
+    }
+
+    /// 0.39 retried an exhausted 429 here as a timeout, turning
+    /// one logical read into six requests. Busy is surfaced on the first pass,
+    /// even when its body or a background 408 mentions a timeout.
+    #[test]
+    fn a_busy_check_is_not_retried_as_a_timeout() {
+        for message in [
+            "quipu read not started (busy): quipu /query is busy (HTTP 429) after 1 retry; retry after 2s: {}",
+            "quipu read not started (busy): quipu /query is busy (HTTP 408); retry after 2s (after 1 retries): query timed out",
+        ] {
+            let busy = SdError::new(crate::error::ErrorKind::Busy, message)
+                .with_details(serde_json::json!({"code": "read_not_started", "retry_after_ms": 2000}));
+            let (r, calls, slept) = run(vec![Err(busy)]);
+            let e = r.unwrap_err();
+            assert_eq!((calls, slept.len()), (1, 0), "{message}");
+            assert!(e.message.contains("quipu is busy and did not start"), "{}", e.message);
+            assert!(!e.message.contains("timed out twice"), "{}", e.message);
+            // The gate rewords the message but keeps the class: exit 9.
+            assert_eq!(e.kind, crate::error::ErrorKind::Busy);
+            assert!(remote::is_query_busy(&e), "{e:?}");
+        }
     }
 
     #[test]

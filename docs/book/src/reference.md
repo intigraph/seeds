@@ -58,13 +58,14 @@ Exit codes are a contract. A code is never reused or renumbered.
 | 6 | configuration: contradictory or unreadable config (for example `store` and `url` both set) |
 | 7 | unreachable: the configured quipu server cannot be reached (seeds never falls back to a local store) |
 | 8 | indeterminate: a remote write's response was lost and a read-back does not show it; it may still land. Check the named ids before doing anything; do not simply retry |
+| 9 | busy: a read could not start yet. Either a local dependency is starting (the push-read reader replaying its bootstrap, `read-stream`; `error.details.code` is `reader_starting`), or quipu shed the read before starting it and still did after its one retry (`error.details.code` is `read_not_started`, with `http_status` and `retry_after_s`). Nothing was read or written; retry after `error.details.retry_after_ms`, and never ask again for less. Distinct from a refused `push read UNKNOWN` (exit 5), which needs an operator |
 | 10-18 | **retired**: the v0 shell's per-verb "not yet implemented" codes. Never reused. |
 | 20 | not built: reserved for a configured capability that exists in the design but not in this build (no verb returns it today) |
 | 21 | elsewhere: a br verb whose capability lives in another tool of the stack (`query`, `upgrade`, `gate`, `scheduler`, `audit`, `robot-docs`); the message says where |
 
 In `--json` mode an error prints `{"error": {"code": "<NAME>", "message":
 "..."}}` on stdout, where `<NAME>` is `FAILED`, `USAGE`, `NOT_FOUND`,
-`CONFLICT`, `REFUSED`, `CONFIG`, `UNREACHABLE`, `INDETERMINATE`, `NOT_BUILT` or `ELSEWHERE`. The message
+`CONFLICT`, `REFUSED`, `CONFIG`, `UNREACHABLE`, `INDETERMINATE`, `BUSY`, `NOT_BUILT` or `ELSEWHERE`. The message
 always goes to stderr as well. An optional `error.details` object carries
 command-specific structured diagnostics; see [caller revision guards](storage.md#caller-revision-guards).
 
@@ -125,9 +126,12 @@ remaining filters and claim checks retain their existing semantics.
 
 ### Current state and comment history
 
-On a routed project (`SEEDS_GRAPH_SET_PROFILE`), `sd history ID` exits 2 with
-`history_unsupported_routed`. Pre-cutover versions remain in the legacy store.
-The refusal includes a shell command with the item ID filled in, also available
+On a routed project (`SEEDS_GRAPH_SET_PROFILE`), `sd history ID` lists the
+versions written on the routed owner when its server admits owner-qualified
+history (see [the graph-set client](graph-set-client.md)); each `tx` is the
+owner's `local_tx`. A server that does not admit it makes `sd history` exit 2
+with `history_unsupported_routed`. Pre-cutover versions remain in the legacy
+store either way. The refusal includes a shell command with the item ID filled in, also available
 as `error.details.legacy_command` in JSON. Set `SEEDS_LEGACY_QUIPU_URL` and
 `SEEDS_LEGACY_GRAPH` to the operator-configured legacy server and graph, then run
 that command. It uses the existing read-only `sd --quipu URL --graph IRI history ID`
@@ -136,16 +140,18 @@ the command never selects a default destination when either is empty. Legacy
 history does not include versions written after the routing cutover.
 
 `sd show ID` displays the description and notes as current state, followed by
-five recent comments. JSON retains the complete comment history by default,
-including every existing seed, dependency and comment field. Each show row adds
-`comments_total` and `comments_folded`. Only an explicit `--comments-limit N`
-bounds JSON; a nonzero folded count means that array is incomplete.
+five recent comments in both text and JSON. Each show row includes
+`comments_total`, `comments_folded` and `comments_omitted: {count, chars}`.
+Character counts measure Unicode scalar values in comment text, not UTF-8 bytes.
+Text reports `N earlier comments (M chars) omitted; use --all-comments`.
 
 Use `sd show ID --comments-limit N` for a different bound (zero hides all), or
-`sd show ID --all-comments` for the complete history. `sd comments list ID`
-remains complete. These read options also respect `--at`; they change no stored
-comment, author, index or timestamp. Existing machine consumers of default
-`show --json` continue to receive complete history.
+`sd show ID --all-comments` for the complete history. The latter preserves the
+legacy full-history output, including its JSON key set (without
+`comments_omitted`). Full-history machine consumers must request that flag.
+`sd comments list ID` remains complete. These options respect `--at` and
+change no stored comment, author, index or timestamp. Exports remain complete.
+See [Keep seeds small](getting-started.md#keep-seeds-small) for split guidance.
 
 After more than twenty comments, consolidate the current scope with
 `sd rescope ID --spec-file current.md --quote 'original request' --summary 'current scope'`.

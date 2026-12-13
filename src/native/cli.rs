@@ -112,6 +112,24 @@ pub enum Command {
         /// Validate the pinned input packet without network or socket activity
         #[arg(long)]
         check: bool,
+        /// Replay the pinned cut once, write its restart image to this staged
+        /// path (never the packet's active `snapshot`), verify it resumes, then
+        /// exit: no network, socket, stream or credential read
+        #[arg(long, value_name = "STAGED_IMAGE", conflicts_with = "check")]
+        write_snapshot: Option<std::path::PathBuf>,
+        /// Pre-install gate for a staged image: resume it offline under the
+        /// pin, read the live head from the serving reader, and refuse when
+        /// the image lags it by more than --max-lag-tx. Installs nothing
+        #[arg(
+            long,
+            value_name = "STAGED_IMAGE",
+            conflicts_with_all = ["check", "write_snapshot"],
+            requires = "max_lag_tx"
+        )]
+        check_snapshot: Option<std::path::PathBuf>,
+        /// Most source transactions a staged image may lag the live head
+        #[arg(long, value_name = "TX", requires = "check_snapshot")]
+        max_lag_tx: Option<u64>,
     },
     /// Execute a bounded SELECT/ASK from JSON stdin on the admitted push projection
     #[cfg(unix)]
@@ -741,10 +759,14 @@ pub struct CreateArgs {
 #[derive(Debug, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShowArgs {
+    /// Read one exact ID and its comments from this remote project's operations log
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub operations_log: bool,
     /// Seed id(s)
     #[arg(required = true)]
     pub ids: Vec<String>,
-    /// Recent comments to display (text defaults to 5; JSON defaults to all).
+    /// Recent comments to display (text and JSON default to 5).
     /// An explicit zero hides all comments, including in JSON.
     #[arg(long, conflicts_with = "all_comments")]
     #[serde(default)]
@@ -1547,6 +1569,9 @@ pub enum CommentsCommand {
         /// Author (default: the actor)
         #[arg(long)]
         author: Option<String>,
+        /// Suppress the split-and-link warning after splitting the work
+        #[arg(long)]
+        quiet_fence: bool,
     },
     /// List a seed's comments
     List {

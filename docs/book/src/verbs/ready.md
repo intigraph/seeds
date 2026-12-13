@@ -61,3 +61,19 @@ Native remote reads have a two-second timeout, a 512 KiB response bound and
 no retries. A partial, malformed, unsupported, over-bound or failed read
 preserves ordinary ordering and successful readiness. Historical reads and
 explicit alternate sorts do not request current directive evidence.
+
+Directive evidence is two bounded reads: label and parent edges from the
+board graphs, and typed operator Directive links, which live outside the
+board. A failed board read leaves ordinary order. A failed, overflowing or
+stale typed read is UNKNOWN, never an empty answer: the label and parent
+evidence still orders the page, typed-only work keeps ordinary order, and the
+page is marked. Each `--json` row then carries `"directive_ordering":
+"partial"`, and a warning says the ordering is partial.
+
+A push-read projection holds only the board graphs, and its reader holds only
+a replication credential, so the client reads the typed links itself: one
+bounded read with its own read principal, cached for five minutes under the
+user cache directory (`$XDG_CACHE_HOME/seeds`). It hands the target IDs (at
+most 1024) to the reader with the ready request, and a note gives their age.
+A reader older than this hand-off refuses it; the client then resends without
+it, and that page is marked partial.

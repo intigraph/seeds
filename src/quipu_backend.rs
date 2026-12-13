@@ -20,6 +20,7 @@ use crate::model::{Fact, Obj, Snapshot};
 use crate::validate;
 use crate::vocab::{self, term};
 
+mod read_memo;
 mod read_phases;
 mod status_defaults;
 pub use read_phases::{ReadObserver, ReadPhase};
@@ -35,6 +36,14 @@ pub struct QuipuBackend {
     writable: bool,
     lane_caps: crate::model::LaneCapSettings,
     read_observer: Option<ReadObserver>,
+    /// The store holds only the board graphs (a push projection), so typed
+    /// Directive links are out of scope: UNKNOWN, never an empty answer.
+    board_scope_only: bool,
+    /// A client's typed Directive side-read for the current board-only read.
+    typed_directive: Option<(BTreeSet<String>, u64)>,
+    /// Current-state read memo; only the push reader turns it on
+    /// ([`QuipuBackend::set_read_memo`]).
+    memo: read_memo::Slot,
 }
 
 // Mini handles expose only immutable Store access. Mutation is dispatched below.
@@ -108,6 +117,9 @@ impl QuipuBackend {
             writable: true,
             lane_caps: Default::default(),
             read_observer: None,
+            board_scope_only: false,
+            typed_directive: None,
+            memo: None,
         }
     }
 
@@ -150,6 +162,54 @@ impl QuipuBackend {
         self.read_observer = observer;
     }
 
+    /// Declare that this store holds only the board and its ephemeral graph.
+    /// Advisory reads that need other graphs then report UNKNOWN for that part.
+    pub fn set_board_scope_only(&mut self, board_only: bool) {
+        self.board_scope_only = board_only;
+    }
+
+    /// Memo current-state store reads between replica transactions (the push
+    /// reader). Answers are identical with or without it; see `read_memo`.
+    /// Read-only backends only: a writer's own commits do not pass through
+    /// `store_mut`, so it never memoizes.
+    pub fn set_read_memo(&mut self, on: bool) {
+        self.memo = (on && !self.writable).then(Default::default);
+    }
+
+    /// Start a read: keep the memo only if the store is still at the
+    /// transaction head it was filled at.
+    pub fn sync_read_memo(&self) -> Result<()> {
+        if let Some(memo) = &self.memo {
+            let head = self.store.transaction_head()?;
+            memo.lock().unwrap_or_else(|e| e.into_inner()).at(head);
+        }
+        Ok(())
+    }
+
+    fn memo(&self) -> Option<std::sync::MutexGuard<'_, read_memo::Memo>> {
+        self.memo
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// A current-state query, through the memo when it is on.
+    fn current_rows(&self, sparql: &str) -> Result<std::sync::Arc<quipu::sparql::QueryResult>> {
+        if let Some(hit) = self.memo().and_then(|m| m.rows(sparql)) {
+            return Ok(hit);
+        }
+        let rows = std::sync::Arc::new(query_temporal(&self.store, sparql, &Self::ctx(None)?)?);
+        if let Some(mut m) = self.memo() {
+            m.put_rows(sparql, rows.clone());
+        }
+        Ok(rows)
+    }
+
+    /// Typed Directive targets a client read from the primary, with their age
+    /// in seconds, for board-only reads. `None` leaves them UNKNOWN.
+    pub fn set_typed_directive(&mut self, typed: Option<(BTreeSet<String>, u64)>) {
+        self.typed_directive = typed;
+    }
+
     fn phase(&self, phase: ReadPhase) -> read_phases::Guard {
         read_phases::Guard::new(self.read_observer, phase)
     }
@@ -178,6 +238,9 @@ impl QuipuBackend {
             writable: true,
             lane_caps: Default::default(),
             read_observer: None,
+            board_scope_only: false,
+            typed_directive: None,
+            memo: None,
         })
     }
 
@@ -196,6 +259,9 @@ impl QuipuBackend {
             writable: true,
             lane_caps: Default::default(),
             read_observer: None,
+            board_scope_only: false,
+            typed_directive: None,
+            memo: None,
         })
     }
 
@@ -207,6 +273,9 @@ impl QuipuBackend {
             writable: false,
             lane_caps: Default::default(),
             read_observer: None,
+            board_scope_only: false,
+            typed_directive: None,
+            memo: None,
         }
     }
 
@@ -236,6 +305,9 @@ impl QuipuBackend {
 
     /// The underlying store, mutably (for loading a pendant into it).
     pub fn store_mut(&mut self) -> &mut Store {
+        if let Some(memo) = &mut self.memo {
+            memo.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.store.owned_mut().expect("owned backend")
     }
 
@@ -313,6 +385,17 @@ impl QuipuBackend {
     /// The current facts of one entity in the project graph, as seeds facts.
     /// `None` when it holds none.
     fn facts_of(&self, g: i64, iri: &str) -> Result<Option<Vec<Fact>>> {
+        if let Some(hit) = self.memo().and_then(|m| m.facts(g, iri)) {
+            return Ok(hit.map(|f| f.as_ref().clone()));
+        }
+        let found = self.facts_of_store(g, iri)?;
+        if let Some(mut m) = self.memo() {
+            m.put_facts(g, iri, found.clone().map(std::sync::Arc::new));
+        }
+        Ok(found)
+    }
+
+    fn facts_of_store(&self, g: i64, iri: &str) -> Result<Option<Vec<Fact>>> {
         let Some(e) = self.store.lookup(iri)? else {
             return Ok(None);
         };
@@ -420,7 +503,7 @@ impl QuipuBackend {
         let q = format!("SELECT DISTINCT ?s WHERE {{ GRAPH <{graph}> {{ {pattern} }} }}");
         let result = {
             let _phase = self.phase(ReadPhase::SelectionQuery);
-            query_temporal(&self.store, &q, &Self::ctx(None)?)?
+            self.current_rows(&q)?
         };
         let _phase = self.phase(ReadPhase::SelectionDecode);
         let mut out = BTreeSet::new();
@@ -447,7 +530,6 @@ impl QuipuBackend {
     /// edge), so no blocker status is missed. The parity tests pin both.
     fn ready_ids_current(&self) -> Result<Vec<String>> {
         let g = &self.graph_iri;
-        let ctx = Self::ctx(None)?;
         let open = format!(
             "SELECT ?item ?id WHERE {{ GRAPH <{g}> {{ ?item <{}> \"open\" . ?item a <{}> ; <{}> ?id }} }}",
             term::status(),
@@ -462,7 +544,7 @@ impl QuipuBackend {
             term::work_item()
         );
         let mut blocked = BTreeSet::new();
-        for row in query_temporal(&self.store, &edges, &ctx)?.rows() {
+        for row in self.current_rows(&edges)?.rows() {
             let (Some(Value::Ref(item)), Some(bs)) = (row.get("item"), row.get("bs")) else {
                 continue;
             };
@@ -471,7 +553,8 @@ impl QuipuBackend {
                 blocked.insert(*item);
             }
         }
-        let mut ids: Vec<String> = query_temporal(&self.store, &open, &ctx)?
+        let mut ids: Vec<String> = self
+            .current_rows(&open)?
             .rows()
             .iter()
             .filter_map(|r| match (r.get("item"), r.get("id")) {
@@ -510,6 +593,31 @@ impl QuipuBackend {
         let mut snapshot = Snapshot::from_graphs(&graphs[0], &graphs[1]);
         snapshot.tx = u64::try_from(self.store.transaction_head()?).unwrap_or(0);
         Ok(snapshot)
+    }
+}
+
+/// The statuses a hidden asks/ops count can include, as a selection superset
+/// (`None`: any status). A default listing never counts closed items, nor
+/// deferred ones unless asked; readiness counts only open, lapsed-blocked and
+/// deferred items. An explicit status filter or `--all` keeps every status.
+fn hidden_kind_statuses(req: &crate::engine::HiddenKindReq) -> (Option<BTreeSet<String>>, bool) {
+    match req {
+        crate::engine::HiddenKindReq::List(r) if r.filter.status.is_none() && !r.all => (
+            Some(
+                crate::model::STATUSES
+                    .iter()
+                    .filter(|s| **s != "closed" && (r.deferred || **s != "deferred"))
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            ),
+            // Statuses outside the known set are neither closed nor deferred.
+            true,
+        ),
+        crate::engine::HiddenKindReq::List(_) => (None, false),
+        crate::engine::HiddenKindReq::Ready(..) => (
+            Some(["open", "blocked", "deferred"].map(String::from).into()),
+            false,
+        ),
     }
 }
 
@@ -843,7 +951,7 @@ impl Backend for QuipuBackend {
                         "SELECT ?c WHERE {{ GRAPH <{graph}> {{ ?c <{}> <{iri}> }} }}",
                         term::comment_on()
                     );
-                    let result = query_temporal(&self.store, &query, &Self::ctx(None)?)?;
+                    let result = self.current_rows(&query)?;
                     for row in result.rows() {
                         if let Some(Value::Ref(c)) = row.get("c") {
                             let comment = self.store.resolve(*c)?;
@@ -887,16 +995,31 @@ impl Backend for QuipuBackend {
         // Select only hidden kinds through bound patterns in both graphs.
         // Hydrate the union after selection so ephemeral overlays retain the
         // same precedence as a whole snapshot, including changed kinds.
+        //
+        // Narrow by status where the count cannot include a status: closed
+        // asks/ops accumulate without bound, and hydrating every one of them
+        // to print a footer dominated `sd list` on a large board. Each graph
+        // matches on its own status fact, so an item whose effective status
+        // is eligible is still selected from whichever graph supplies it; the
+        // oracle below reapplies every filter to the hydrated union.
+        let (statuses, other_statuses) = hidden_kind_statuses(req);
         let mut subjects = BTreeSet::new();
-        for kind in ["ask", "ops"] {
-            let query = crate::backend::SeedQuery {
-                issue_type: Some(kind.into()),
-                ..Default::default()
-            };
-            let pattern = vocab::seed_query_pattern(&query)
-                .ok_or_else(|| SdError::failed("hidden kind has no query pattern"))?;
-            for graph in [&self.graph_iri, &vocab::ephemeral_graph(&self.graph_iri)] {
-                subjects.extend(self.subjects_matching(graph, &pattern)?);
+        let mut query = crate::backend::SeedQuery {
+            statuses,
+            other_statuses,
+            ..Default::default()
+        };
+        for graph in [&self.graph_iri, &vocab::ephemeral_graph(&self.graph_iri)] {
+            if self.store.attachments().is_empty() {
+                subjects.extend(self.indexed_subjects(graph, &query, true)?);
+            } else {
+                // Attached stores need the query engine's cross-file view.
+                for kind in ["ask", "ops"] {
+                    query.issue_type = Some(kind.into());
+                    let pattern = vocab::seed_query_pattern(&query)
+                        .ok_or_else(|| SdError::failed("hidden kind has no query pattern"))?;
+                    subjects.extend(self.subjects_matching(graph, &pattern)?);
+                }
             }
         }
         let mut snap = self.snapshot_of(&subjects)?;
@@ -1132,40 +1255,47 @@ impl Backend for QuipuBackend {
     }
 
     fn directive_rank_evidence(&self) -> Result<Option<crate::directive_rank::Evidence>> {
-        let result = query_temporal(
+        use crate::directive_rank::{MAX_ROWS, MAX_TYPED};
+        let ctx = Self::ctx(None)?;
+        let string = |row: &quipu::sparql::Bindings, key: &str| match row.get(key) {
+            Some(Value::Str(v)) => Some(v.clone()),
+            _ => None,
+        };
+        let mut evidence = crate::directive_rank::Evidence::default();
+        let board = query_temporal(
             &self.store,
-            &crate::directive_rank::query(&self.graph_iri),
-            &Self::ctx(None)?,
+            &crate::directive_rank::board_query(&self.graph_iri),
+            &ctx,
         )?;
-        let rows = result.rows();
-        if rows.len() > crate::directive_rank::MAX_ROWS {
+        if board.rows().len() > MAX_ROWS {
             return Err(SdError::failed("directive rank row bound"));
         }
-        let mut evidence = crate::directive_rank::Evidence::default();
-        for row in rows {
-            let string = |key| match row.get(key) {
-                Some(Value::Str(v)) => Some(v.as_str()),
-                _ => None,
-            };
-            let (Some(kind), Some(source), Some(target)) =
-                (string("kind"), string("source"), string("target"))
-            else {
-                return Err(SdError::failed("directive rank malformed row"));
-            };
-            let Some(target) = crate::directive_rank::item_id(target) else {
-                continue;
-            };
-            match kind {
-                "signal" => {
-                    evidence.targets.insert(target);
+        for row in board.rows() {
+            let packed =
+                string(row, "e").ok_or_else(|| SdError::failed("directive rank malformed row"))?;
+            evidence.add_board(&packed)?;
+        }
+        if self.board_scope_only {
+            // Typed links live outside a board projection: a client's bounded
+            // side-read, or UNKNOWN. Never an empty answer.
+            match &self.typed_directive {
+                Some((targets, age_s)) => {
+                    evidence.targets.extend(targets.iter().cloned());
+                    evidence.typed_age_s = Some(*age_s);
                 }
-                "parent" => {
-                    if let Some(child) = crate::directive_rank::item_id(source) {
-                        evidence.parents.entry(child).or_default().insert(target);
-                    }
-                }
-                _ => return Err(SdError::failed("directive rank malformed kind")),
+                None => evidence.typed_unknown = true,
             }
+            return Ok(Some(evidence));
+        }
+        let typed = query_temporal(&self.store, &crate::directive_rank::typed_query(), &ctx)?;
+        if typed.rows().len() > MAX_TYPED {
+            evidence.typed_unknown = true;
+            return Ok(Some(evidence));
+        }
+        for row in typed.rows() {
+            let target = string(row, "target")
+                .ok_or_else(|| SdError::failed("directive rank malformed row"))?;
+            evidence.add_typed(&target);
         }
         Ok(Some(evidence))
     }

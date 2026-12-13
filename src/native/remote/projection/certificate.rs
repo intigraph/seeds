@@ -2,7 +2,7 @@
 //! types still need the positive scoped proof; a certificate never implies them.
 use super::*;
 
-fn clean(value: &Json, tx: u64, total: usize, identifier: bool) -> Result<bool> {
+pub(super) fn clean(value: &Json, tx: u64, total: usize, identifier: bool) -> Result<bool> {
     let Some(cert) = value.get("certificate") else {
         return Ok(false);
     };
@@ -53,6 +53,9 @@ impl RemoteBackend {
         let Some(list) = self.projection_read(json!({"action":"list"}))? else {
             return Ok(None);
         };
+        if project::supports_summary(&list)? {
+            return Ok(self.project_summary(&list, None)?.map(|s| (s.total, s.tx)));
+        }
         let boards = list["declared"]
             .as_array()
             .ok_or_else(invalid)?

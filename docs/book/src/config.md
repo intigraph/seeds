@@ -307,3 +307,18 @@ user-level only: a cloned project's `.seeds/config.toml` cannot change your
 trust roots or file digest. There is no CA environment-variable override.
 For an isolated job, its protected launcher must carry the reviewed user-config
 directory into that job identity and retain the job's own enrolled signing key.
+
+## Comment growth guidance
+
+```toml
+[comments]
+warn_count = 20
+warn_chars = 20000
+```
+
+Before adding a comment, warn if either existing count reaches its threshold.
+Characters count Unicode scalar values in comment text. Each key resolves from
+the project file, then the user file, then the defaults above. Zero means always
+warn; thresholds never refuse a write. `sd config list` exposes the resolved
+values. After splitting to a linked seed, `sd comments add --quiet-fence`
+suppresses the advisory check. See [Keep seeds small](getting-started.md#keep-seeds-small).

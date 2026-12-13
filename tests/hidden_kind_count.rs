@@ -8,11 +8,15 @@ use seeds::quipu_backend::{QuipuBackend, ReadPhase};
 use std::cell::Cell;
 
 thread_local! {
+    static SELECTIONS: Cell<usize> = const { Cell::new(0) };
     static WHOLE_READS: Cell<usize> = const { Cell::new(0) };
     static FACT_READS: Cell<usize> = const { Cell::new(0) };
 }
 
 fn observe(phase: ReadPhase, begin: bool) {
+    if begin && matches!(phase, ReadPhase::SelectionQuery) {
+        SELECTIONS.with(|n| n.set(n.get() + 1));
+    }
     if begin && matches!(phase, ReadPhase::FactsRead) {
         FACT_READS.with(|n| n.set(n.get() + 1));
     }
@@ -86,6 +90,24 @@ fn local_hidden_counts_preserve_model_without_reading_comments() {
             )
             .unwrap();
         }
+    }
+    // Closed asks/ops accumulate without bound. A default listing or readiness
+    // count can never include them, so they must not be hydrated for it.
+    for _ in 0..30 {
+        let closed = engine::create(
+            &mut b,
+            &c,
+            &CreateReq {
+                title: "closed history".into(),
+                issue_type: Some("ops".into()),
+                labels: vec!["selected".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .0
+        .id;
+        engine::close(&mut b, &c, &[closed], Some("history"), false).unwrap();
     }
     engine::dep_add(&mut b, &c, &ids[1], &ids[6], "blocks").unwrap();
     engine::dep_add(&mut b, &c, &ids[5], &ids[0], "parent-child").unwrap();
@@ -214,15 +236,27 @@ fn local_hidden_counts_preserve_model_without_reading_comments() {
     WHOLE_READS.with(|n| n.set(0));
     b.set_read_observer(Some(observe));
     for (request, expected) in requests.iter().zip(expected) {
+        SELECTIONS.with(|n| n.set(0));
         FACT_READS.with(|n| n.set(0));
         assert_eq!(
             engine::hidden_kind_count(&b, request, None).unwrap(),
             expected,
             "{request:?}"
         );
+        assert_eq!(
+            SELECTIONS.with(Cell::get),
+            2,
+            "one selection per graph: {request:?}"
+        );
+        // Requests that may count closed items (--all, --status closed) still
+        // read them; every other request reads only eligible statuses.
+        let bound = match request {
+            HiddenKindReq::List(r) if r.all || r.filter.status.is_some() => 160,
+            _ => 40,
+        };
         assert!(
-            FACT_READS.with(Cell::get) < 40,
-            "footer hydrated visible history: {request:?}"
+            FACT_READS.with(Cell::get) < bound,
+            "footer hydrated visible or closed history: {request:?}"
         );
     }
     assert_eq!(

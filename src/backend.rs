@@ -626,6 +626,13 @@ pub trait Backend {
         Ok(None)
     }
 
+    /// On a routed (graph-set) project: admit owner-qualified history on this
+    /// server and name the owner `{store_id, log_epoch}` its transactions are
+    /// local to, or refuse. `None` means the project is not routed.
+    fn routed_history_owner(&self) -> Result<Option<serde_json::Value>> {
+        Ok(None)
+    }
+
     /// Resolve a history search probe to its next committed source transaction.
     /// `None` is a proven upper bound, not a current-state snapshot. Legacy/local
     /// backends support arbitrary historical bounds; remote backends must resolve

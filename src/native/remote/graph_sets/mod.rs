@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 mod attempt;
+mod history;
 mod intent;
 mod journal;
 mod proof;
@@ -125,6 +126,8 @@ pub(super) struct Mode {
     intent: std::cell::RefCell<Option<intent::Intent>>,
     recovered_prior: std::cell::RefCell<Vec<Value>>,
     completed: std::cell::RefCell<Option<Value>>,
+    /// The owner's published head, once owner-qualified history is admitted.
+    history_head: std::cell::Cell<Option<u64>>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -237,6 +240,7 @@ impl Mode {
             intent: Default::default(),
             recovered_prior: Default::default(),
             completed: Default::default(),
+            history_head: Default::default(),
         };
         mode.preflight(remote)?;
         Ok(mode)

@@ -852,6 +852,46 @@ fn operations_log_moves_only_closed_ops_with_comments_and_roundtrips() {
         before
     );
     assert_eq!(r.operations_log_ids(&ids).unwrap(), ids);
+    // Exercise the CLI against the original project binding after the move.
+    use crate::native::{cli::Cli, config, run_with};
+    use clap::Parser;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config::resolve(&config::Inputs {
+        cwd: dir.path().to_owned(),
+        env_url: Some(server.base.clone()),
+        env_graph: Some(r.graph.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    let show = |args: &[&str]| run_with(&Cli::try_parse_from(args).unwrap(), &cfg);
+    let found = show(&["sd", "--json", "show", "--operations-log", &machine]).unwrap();
+    let rows: serde_json::Value = serde_json::from_str(&found.stdout).unwrap();
+    assert_eq!(rows[0]["operations_log"], true);
+    assert_eq!(rows[0]["id"], machine);
+    assert_eq!(rows[0]["close_reason"], "record moved");
+    assert_eq!(rows[0]["comments"][0]["text"], "retained evidence");
+    assert_eq!(rows[0]["comments_total"], 1);
+    for args in [
+        vec!["sd", "show", &machine],
+        vec!["sd", "show", "--operations-log", &ordinary],
+    ] {
+        assert_eq!(
+            show(&args).unwrap_err().kind,
+            crate::error::ErrorKind::NotFound
+        );
+    }
+    let folded = show(&[
+        "sd",
+        "show",
+        "--operations-log",
+        "--comments-limit",
+        "0",
+        &machine,
+    ])
+    .unwrap();
+    assert!(folded.stdout.contains("Operations log (read-only)"));
+    assert!(!folded.stdout.contains("retained evidence"));
+
     let next = create(&mut r, &c, "machine record", None);
     assert_ne!(next, machine, "an operations-log record still owns its ID");
     let mut log = RemoteBackend::connect(
@@ -878,6 +918,20 @@ fn operations_log_moves_only_closed_ops_with_comments_and_roundtrips() {
         from_log, ordinary,
         "log creation must also respect work-board IDs"
     );
+
+    // Both a closed migration and an active producer record are readable
+    // without adding either to the work board or its active counts.
+    let active = show(&["sd", "--json", "show", "--operations-log", &from_log]).unwrap();
+    let rows: serde_json::Value = serde_json::from_str(&active.stdout).unwrap();
+    assert_eq!(rows[0]["status"], "open");
+    let stats = engine::stats(&r, &c, engine::StatsReq::default(), None).unwrap();
+    assert_eq!(
+        (stats.total, stats.open, stats.closed, stats.ops),
+        (2, 1, 1, 0)
+    );
+    let ready = engine::ready(&r, &c, &engine::ReadyReq::default(), None).unwrap();
+    assert_eq!(ready.issues.len(), 1);
+    assert_eq!(ready.issues[0].id, next);
 
     r.archive_move_scoped(&c, &ids, false, true).unwrap();
     assert_eq!(r.family_facts_for_test(&r.graph.clone(), &ids), before);

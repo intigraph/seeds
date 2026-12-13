@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     backend::{Claims, Ctx},
-    error::{Result, SdError},
+    error::{ErrorKind, Result, SdError},
     projection::SourceBinding,
 };
 use clap::Parser;
@@ -30,9 +30,13 @@ use std::{
 pub(super) mod debug_phases;
 mod freshness_metrics;
 mod query_scope;
+mod query_terms;
 mod refusals;
+mod snapshot;
 mod spans;
+mod starting;
 mod transport;
+mod typed_side;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -147,15 +151,29 @@ fn private_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 fn socket_parent(path: &Path) -> Result<()> {
+    private_parent(path, "socket")
+}
+fn private_parent(path: &Path, what: &str) -> Result<()> {
     if !path.is_absolute() {
-        return Err(unknown("absolute local socket required"));
+        return Err(unknown(&format!("absolute local {what} required")));
     }
-    let meta = io(fs::symlink_metadata(
+    // Name which pinned input is unavailable: an operator could not
+    // tell a missing snapshot directory from a missing socket directory. `what`
+    // is a fixed label; no path or OS text crosses this boundary. The prefix
+    // keeps the refusal class (transport_unavailable).
+    let meta = fs::symlink_metadata(
         path.parent()
-            .ok_or_else(|| unknown("socket parent missing"))?,
-    ))?;
+            .ok_or_else(|| unknown(&format!("{what} parent missing")))?,
+    )
+    .map_err(|_| {
+        unknown(&format!(
+            "local transport or pinned input unavailable: {what} parent"
+        ))
+    })?;
     if !meta.is_dir() || meta.uid() != uid() || meta.mode() & 0o077 != 0 {
-        return Err(unknown("socket parent must be private to this UID"));
+        return Err(unknown(&format!(
+            "{what} parent must be private to this UID"
+        )));
     }
     Ok(())
 }
@@ -179,6 +197,11 @@ pub struct Config {
     pub bootstrap: PathBuf,
     pub socket: PathBuf,
     pub max_freshness_ms: u64,
+    /// Private file the reader keeps its committed replica image in, so a
+    /// restart resumes it instead of replaying the bootstrap (snapshot.rs).
+    /// Absent: every start replays the pinned bootstrap.
+    #[serde(default)]
+    pub snapshot: Option<PathBuf>,
 }
 impl Config {
     pub fn load(path: &Path, cfg: &Resolved) -> Result<Self> {
@@ -204,6 +227,9 @@ impl Config {
             ));
         }
         socket_parent(&c.socket)?;
+        if let Some(snapshot) = &c.snapshot {
+            private_parent(snapshot, "snapshot")?;
+        }
         Ok(c)
     }
     fn binding(&self) -> SourceBinding {
@@ -266,6 +292,8 @@ pub fn eligible(command: &Command) -> bool {
 /// An unbounded page (`--limit 0`) stays on the reader and is refused there.
 pub fn primary_scope(command: &Command) -> bool {
     match command {
+        // The board replica deliberately excludes the operations log.
+        Command::Show(a) => a.operations_log,
         Command::List(a) => {
             let closed = a.all
                 || a.status.as_deref().is_some_and(|s| {
@@ -297,6 +325,11 @@ struct Request {
     park_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     debug_phases: bool,
+    /// The client's typed Directive side-read for a default-ordered ready.
+    /// Absent is typed UNKNOWN. An older reader refuses the field, and the
+    /// client then resends without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    typed_directive: Option<typed_side::Typed>,
     #[serde(skip)]
     diagnostic: Option<debug_phases::Pending>,
 }
@@ -374,6 +407,7 @@ fn read_diagnostic(
 ) -> Result<Outcome> {
     let mut diagnostic = debug_phases::Client::new(enabled);
     let c = Config::load(path, cfg)?;
+    let mut version = 1;
     let args = match &cli.command {
         Command::List(a) => serde_json::to_value(a),
         Command::Ready(a) => serde_json::to_value(a),
@@ -385,30 +419,51 @@ fn read_diagnostic(
             if bytes.len() > 60 * 1024 {
                 return Err(unknown("query input exceeds budget"));
             }
-            let args: QueryArgs = decode(&bytes)?;
+            let args = query_terms::parse(&bytes)?;
+            version = args.version();
             serde_json::to_value(args)
         }
         _ => return Err(unknown("operation is not a board read")),
     }
     .map_err(|_| unknown("read argument encoding failed"))?;
-    let meta = io(fs::symlink_metadata(&c.socket))?;
+    // No socket yet, or a socket nobody listens on: BUSY while the reader
+    // announces its start, otherwise the UNKNOWN it always was.
+    let meta = fs::symlink_metadata(&c.socket).map_err(|e| {
+        if starting::absent(&e) {
+            starting::not_ready(&c.socket, SystemTime::now())
+        } else {
+            unknown("local transport or pinned input unavailable")
+        }
+    })?;
     if !meta.file_type().is_socket() || meta.uid() != uid() || meta.mode() & 0o077 != 0 {
         return Err(unknown("socket is not private to its admitted UID"));
     }
     // Only a valid, bound reply above the client freshness cap is retried.
-    // Reuse decoded arguments (including stdin queries), never poll the primary.
+    // Reuse decoded arguments (including stdin queries), never poll the
+    // primary for board state. The one primary read is the bounded, cached
+    // typed Directive side-read (typed_side), and only for a default ready.
+    let mut typed = typed_side::wanted(cli)
+        .then(|| typed_side::load(cfg, &c))
+        .flatten();
     let mut warnings = Vec::new();
-    for attempt in 0..2 {
+    let mut attempt = 0;
+    loop {
         let started = Instant::now();
         let mut span = spans::Client::new(cli.command.name(), started);
-        let mut stream = io(UnixStream::connect(&c.socket))?;
+        let mut stream = UnixStream::connect(&c.socket).map_err(|e| {
+            if starting::absent(&e) {
+                starting::not_ready(&c.socket, SystemTime::now())
+            } else {
+                unknown("local transport or pinned input unavailable")
+            }
+        })?;
         span.connected();
         timeout(&stream)?;
         io(stream.set_read_timeout(Some(reply_timeout(cfg.read_park_ms))))?;
         send(
             &mut stream,
             &Request {
-                version: 1,
+                version,
                 primary_url: c.primary_url.clone(),
                 graph: c.graph.clone(),
                 principal: c.principal.clone(),
@@ -423,6 +478,7 @@ fn read_diagnostic(
                 diagnostic: None,
                 park_ms: (cfg.read_park_ms != super::config::DEFAULT_READ_PARK_MS)
                     .then_some(cfg.read_park_ms),
+                typed_directive: typed.clone(),
             },
             MAX_REQUEST,
         )?;
@@ -443,18 +499,11 @@ fn read_diagnostic(
         let result = (|| {
             let mut reply = reply.map_err(|reason| relayed_refusal(&reason))?;
             let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if reply.version != 1
-        || reply.primary_url != c.primary_url
-        || reply.graph != c.graph
-        || reply.principal != c.principal
-        || reply.store_id != c.store_id
-        || reply.log_epoch != c.log_epoch
-        || reply.scope_digest != c.scope_digest
-        || reply.policy_digest != c.policy_digest
-        // Two processes' millisecond truncations may each lose up to 1 ms.
-        || reply.held_ms > elapsed.saturating_add(2)
-            {
+            if !binds(&reply, &c, version, elapsed) {
                 return Err(unknown("IPC binding or end-to-end freshness mismatch"));
+            }
+            if version == 2 {
+                query_terms::validate(&reply.result.stdout)?;
             }
             let end_to_end = end_to_end_ms(reply.bound_ms, reply.held_ms, elapsed);
             if end_to_end > c.max_freshness_ms {
@@ -483,8 +532,19 @@ fn read_diagnostic(
         if result.is_ok() {
             span.succeeded();
         }
+        // An older reader refuses the unknown typed field as invalid input.
+        // Resend once without it: typed is then UNKNOWN and the page partial.
+        if typed.is_some()
+            && result
+                .as_ref()
+                .is_err_and(|e| e.message.contains("invalid bounded protocol input"))
+        {
+            typed = None;
+            continue;
+        }
         let mut result = result?;
         if over_cap && attempt == 0 {
+            attempt += 1;
             continue;
         }
         diagnostic.succeeded();
@@ -494,7 +554,20 @@ fn read_diagnostic(
         }
         return Ok(result);
     }
-    unreachable!("the second admitted read returns or fails")
+}
+
+/// A reply belongs to this admitted binding and its held time fits the round trip.
+fn binds(reply: &Reply, c: &Config, version: u32, elapsed: u64) -> bool {
+    reply.version == version
+        && reply.primary_url == c.primary_url
+        && reply.graph == c.graph
+        && reply.principal == c.principal
+        && reply.store_id == c.store_id
+        && reply.log_epoch == c.log_epoch
+        && reply.scope_digest == c.scope_digest
+        && reply.policy_digest == c.policy_digest
+        // Two processes' millisecond truncations may each lose up to 1 ms.
+        && reply.held_ms <= elapsed.saturating_add(2)
 }
 
 /// The answer's staleness when the client has it: the reader's bound at its
@@ -512,7 +585,7 @@ fn render(
     request: Request,
     now: u64,
 ) -> Result<Reply> {
-    if request.version != 1
+    if !(request.version == 1 || (request.version == 2 && request.command == "read-stream-query"))
         || request.primary_url != c.primary_url
         || request.graph != c.graph
         || request.principal != c.principal
@@ -524,12 +597,15 @@ fn render(
         return Err(unknown("read request differs from admitted binding"));
     }
     if request.command == "read-stream-query" {
-        let args: QueryArgs = decode(&encode(&request.args)?)?;
+        let args = query_terms::parse(&encode(&request.args)?)?;
+        if request.version != args.version() {
+            return Err(unknown("projection query version mismatch"));
+        }
         let (value, p, bound) = board.read(now, request.max_ms, |backend, tx| {
-            query_scope::evaluate(backend, &c.graph, tx, &args.query)
+            args.render(backend, &c.graph, tx)
         })?;
         return Ok(Reply {
-            version: 1,
+            version: request.version,
             primary_url: c.primary_url.clone(),
             graph: c.graph.clone(),
             principal: c.principal.clone(),
@@ -542,8 +618,7 @@ fn render(
             bound_ms: bound,
             held_ms: 0,
             result: Outcome {
-                stdout: serde_json::to_string(&value)
-                    .map_err(|_| unknown("query encoding failed"))?,
+                stdout: value,
                 stderr: String::new(),
                 code: 0,
             },
@@ -575,7 +650,14 @@ fn render(
         prefix: cfg.prefix.clone(),
         claims: Claims::default(),
     };
+    // Only a ready read consumes a client's typed side-read; anything else,
+    // or an inadmissible hand-off, leaves typed links UNKNOWN.
+    let typed = matches!(cli.command, Command::Ready(_))
+        .then_some(request.typed_directive)
+        .flatten()
+        .and_then(typed_side::Typed::admitted);
     let (result, p, bound) = board.read(now, request.max_ms, |backend, local_tx| {
+        backend.set_typed_directive(typed);
         // The applier writes this store only on this thread, so the cut
         // progress() just read IS the head: a current-state read answers the
         // same as one pinned at local_tx, and only a current-state read takes
@@ -587,7 +669,11 @@ fn render(
             .ok()
             .and_then(|h| u64::try_from(h).ok());
         cli.at = (head != Some(local_tx)).then_some(local_tx);
-        match super::dispatch(&cli, cfg, &ctx, backend) {
+        let dispatched = super::dispatch(&cli, cfg, &ctx, backend);
+        // The backend outlives this request: never let one client's typed
+        // links answer another's read.
+        backend.set_typed_directive(None);
+        match dispatched {
             Ok(outcome) => Ok(outcome),
             // Fresh, complete coverage can prove a caller's missing ID or bad
             // selector. Preserve the ordinary CLI contract; projection/store
@@ -952,10 +1038,147 @@ fn open_stream(
     Ok(incoming)
 }
 
+/// `--check-snapshot STAGED --max-lag-tx N`: the pre-install gate for a staged
+/// image. A resumed image is served at once and then catches up through the
+/// stream, so how far it lags the live head is how long that catch-up takes.
+/// The reader cannot refuse an old image at start (its only fallback is the
+/// pinned cut, older still), so the refusal belongs here, before install.
+///
+/// Resumes the image offline under this pin to read its source_tx (memory
+/// like a resume; nothing written), reads the live head from the SERVING
+/// reader's bound, fresh reply, and refuses when the lag exceeds N. A head
+/// that cannot be read is UNKNOWN, never a pass. N is a flag, not a packet
+/// key: older readers refuse unknown packet keys, the rollback target too.
+/// Replies carry no source commit time, so the bound is in transactions.
+pub fn check_snapshot(
+    cfg: &Resolved,
+    path: &Path,
+    staged: &Path,
+    max_lag_tx: u64,
+) -> Result<Outcome> {
+    let c = Config::load(path, cfg)?;
+    let image = c
+        .resume(staged)?
+        .applied_source_tx()
+        .and_then(|tx| u64::try_from(tx).ok())
+        .ok_or_else(|| unknown("snapshot image has no applied source_tx"))?;
+    let head = serving_head(&c)?;
+    if image > head {
+        return Err(unknown(
+            "snapshot image is ahead of the serving reader's head",
+        ));
+    }
+    let lag = head - image;
+    if lag > max_lag_tx {
+        return Err(SdError::refused(format!(
+            "snapshot lags the live head by {lag} tx (image source_tx {image}, head {head}), \
+             more than --max-lag-tx {max_lag_tx}: re-stage it"
+        )));
+    }
+    Ok(super::ok(
+        true,
+        json!({
+            "snapshot": staged,
+            "image_source_tx": image,
+            "head_source_tx": head,
+            "lag_tx": lag,
+            "max_lag_tx": max_lag_tx,
+            "installed": false,
+        }),
+        format!("snapshot within bound: lags the live head by {lag} tx (<= {max_lag_tx})"),
+        vec![],
+    ))
+}
+
+/// The live head as the serving reader proves it: one bounded scoped ASK over
+/// the admitted socket, accepted only when the reply carries this exact
+/// binding and its end-to-end freshness fits the admitted bound. The request
+/// is version 1 with every optional field unset, which older readers decode.
+fn serving_head(c: &Config) -> Result<u64> {
+    let meta = fs::symlink_metadata(&c.socket)
+        .map_err(|_| unknown("live head: serving reader socket unavailable"))?;
+    if !meta.file_type().is_socket() || meta.uid() != uid() || meta.mode() & 0o077 != 0 {
+        return Err(unknown("socket is not private to its admitted UID"));
+    }
+    let started = Instant::now();
+    let mut stream = UnixStream::connect(&c.socket)
+        .map_err(|_| unknown("live head: serving reader socket unavailable"))?;
+    timeout(&stream)?;
+    send(
+        &mut stream,
+        &Request {
+            version: 1,
+            primary_url: c.primary_url.clone(),
+            graph: c.graph.clone(),
+            principal: c.principal.clone(),
+            command: "read-stream-query".into(),
+            args: json!({"query": format!("ASK {{ GRAPH <{}> {{ ?s ?p ?o }} }}", c.graph)}),
+            json: true,
+            format: None,
+            actor: "snapshot-check".into(),
+            now: String::new(),
+            max_ms: c.max_freshness_ms,
+            park_ms: None,
+            debug_phases: false,
+            typed_directive: None,
+            diagnostic: None,
+        },
+        MAX_REQUEST,
+    )?;
+    let reply: std::result::Result<Reply, String> = receive(&mut stream, MAX_REPLY)?;
+    let reply = reply.map_err(|reason| relayed_refusal(&reason))?;
+    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if !binds(&reply, c, 1, elapsed) {
+        return Err(unknown(
+            "live head: reply differs from the admitted binding",
+        ));
+    }
+    if end_to_end_ms(reply.bound_ms, reply.held_ms, elapsed) > c.max_freshness_ms {
+        return Err(unknown(
+            "live head: reply is not fresh within the admitted bound",
+        ));
+    }
+    Ok(reply.source_tx)
+}
+
+/// `--write-snapshot STAGED`: replay the pinned cut once and write its restart
+/// image to a staged path, then resume that image under the same pin and check
+/// its cursor before exiting 0. No transport, socket, stream or credential
+/// read, so it can run beside a serving reader on a copy of the pinned cut;
+/// the operator then installs the image at the packet's `snapshot` path and
+/// the next start resumes in seconds instead of replaying.
+pub fn write_snapshot(cfg: &Resolved, path: &Path, staged: &Path) -> Result<Outcome> {
+    let c = Config::load(path, cfg)?;
+    if snapshot::same_image_path(path, staged) {
+        return Err(SdError::refused(
+            "--write-snapshot refuses a staged path that names the packet",
+        ));
+    }
+    let written = c.write_offline_snapshot(staged)?;
+    Ok(super::ok(
+        true,
+        json!({
+            "snapshot": written.path,
+            "replay_ms": written.replay_ms,
+            "write_ms": written.write_ms,
+            "bytes": written.bytes,
+            "source_tx": written.source_tx,
+            "verified": "resumed",
+            "network": false,
+            "socket": false,
+        }),
+        format!(
+            "snapshot written and resumed: {} bytes at source_tx {} (replay {} ms, write {} ms)",
+            written.bytes, written.source_tx, written.replay_ms, written.write_ms
+        ),
+        vec![],
+    ))
+}
+
 pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
     let c = Config::load(path, cfg)?;
-    let mut board = c.bootstrap()?;
     if check {
+        c.bootstrap()?;
         return Ok(super::ok(
             true,
             json!({"checked":true,"network":false,"socket":false,"readiness":"not activated"}),
@@ -963,6 +1186,22 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
             vec![],
         ));
     }
+    // Readers that arrive before the socket is bound are told BUSY, not
+    // UNKNOWN; the marker goes when this start succeeds or fails.
+    let starting = starting::announce(&c.socket)?;
+    let loading = Instant::now();
+    let (mut board, origin) = c.startup_board()?;
+    eprintln!(
+        "sd read-stream: replay_load source={} ms={} source_tx={}",
+        match origin {
+            snapshot::Origin::Snapshot => "snapshot",
+            snapshot::Origin::Bootstrap => "bootstrap",
+        },
+        loading.elapsed().as_millis(),
+        board
+            .applied_source_tx()
+            .map_or_else(|| "UNKNOWN".into(), |t| t.to_string()),
+    );
     // Dedicated replication credential only; no writer key, ordinary bearer,
     // /identity request, enrollment or fallback. Principal/source admission is
     // supplied by the reviewed pinned operator packet, not inferred here.
@@ -973,6 +1212,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
         fs::Permissions::from_mode(0o600),
     ))?;
     io(listener.set_nonblocking(true))?;
+    drop(starting);
     // The socket is deliberately retained on failure, requiring explicit normal
     // service recovery rather than silently replacing another consumer.
     let mut incoming = Some(open_stream(&remote, &board)?);
@@ -993,6 +1233,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
     let mut parked_total: u64 = 0;
     let mut stats_at: u64 = 0;
     let mut refusals = refusals::Refusals::default();
+    let mut refresh = snapshot::Refresh::new(0);
     loop {
         let (now, changed) = clock.sample();
         if changed {
@@ -1017,6 +1258,12 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                 match stream.try_recv() {
                     Ok(Ok((event, data, received))) => {
                         if let Ok(outcome) = board.apply_frame(&event, &data, now) {
+                            if let Some(path) = &c.snapshot {
+                                if snapshot::ends_lineage(&outcome) {
+                                    snapshot::discard(path);
+                                }
+                            }
+                            refresh.applied();
                             if let quipu::applier::Outcome::ProofAccepted { t_send_ms } = outcome {
                                 if let Some(elapsed) = received.checked_duration_since(clock.origin)
                                 {
@@ -1112,6 +1359,9 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                     live.on_demand_sent(now);
                 }
             }
+        }
+        if let Some(path) = c.snapshot.as_ref() {
+            snapshot::refresh_if_due(&board, path, &mut refresh, now);
         }
         if now.saturating_sub(stats_at) >= STATS_EVERY_MS {
             stats_at = now;

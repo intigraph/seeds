@@ -145,22 +145,34 @@ the same way. A count that cannot be read (a query error, no answer, a
 malformed or missing number) refuses too: the check fails closed, never as a
 clean ledger. A timeout (the first query on a large graph right after a quipu
 restart can outrun the server's query budget) is retried once after 2 s, then
-refused with a message saying the store may be warming up.
+refused with a message saying the store may be warming up. A busy answer
+(below) is not a timeout and is never retried by this check, whatever status
+or body it carries: it is refused at once with a message saying quipu is busy
+and did not start the check, and to retry the command later.
 
 A read that quipu sheds under load (HTTP 429 to `POST /query` or a `GET`
-read) is asked again after its `Retry-After` (delta seconds or an HTTP-date),
-each wait capped at 5 s, at most twice. A read still shed after that fails as a
-busy error in the query-timeout class (`"quipu query timed out: ..."`, details
-`{"http_status":429,"retry_after_s":N}`), so a caller that asks again for less
-on a timeout does so here too; it is never a refusal. A write answered 429 is
-not replayed: nothing was written, and the error carries `http_status: 429`.
+read) is asked again **once**, after its `Retry-After` (delta seconds or an
+HTTP-date, capped at 5 s; absent or invalid waits 1 s) plus a random 0-50% of
+that wait as jitter, so readers shed together do not return together. The
+retry is never earlier than the server asked. A read still shed after that
+fails as a **busy** error, its own class and never the query-timeout class:
+kind `BUSY` (exit 9), with details
+`{"code":"read_not_started","retryable":true,"http_status":429,"retry_after_s":N,"retry_after_ms":M}`.
+Match the kind and `details.code`, not the message; the message (it starts
+`"quipu read not started (busy): ..."`) is for people and may be reworded. The server evaluated nothing, so no
+caller narrows, halves, falls back to a longer read or re-runs a check on a
+busy error; it surfaces it. The one exception is the archive count, which reads
+busy as unknown, as it does a timeout, with no further request. A busy error is
+never a refusal. A write answered 429 is not replayed: nothing was written, and
+the error carries `http_status: 429`.
 
 Non-interactive pollers can opt in with `SEEDS_PRIORITY=background`. Quipu
 reads then carry `X-Quipu-Priority: background`; writes never carry it.
 Background reads retry **once** on 429, or on 503/408 with `Retry-After`,
-using the same delta-seconds/HTTP-date parser and 5 s wait cap. An absent or
-invalid 429 delay waits 1 s. A second busy answer is an error (UNKNOWN), never
-an empty result. Unset or unrecognized priority keeps interactive behavior.
+using the same delta-seconds/HTTP-date parser, 5 s wait cap and 0-50% jitter.
+An absent or invalid 429 delay waits 1 s. A second busy answer is a busy error
+(UNKNOWN, the `"quipu read not started (busy): ..."` class), never an empty
+result. Unset or unrecognized priority keeps interactive behavior.
 This setting does not enable server shedding or configure any poller.
 
 A comment is its own entity, `https://seeds.local/item/<id>/comment/<n>`, typed
@@ -362,6 +374,19 @@ optimization. Missing certificates and incompatible data retain the normalized
 read paths. Stats goes directly to its existing status aggregate when it cannot
 use the certificate, without adding a board-sized compatibility discovery.
 
-This does not precompute every stats field or exact comment count. Ready work,
-lead time, breakdowns and activity keep their existing definitions and reads.
+When the server advertises the `summary` action on `/projections`, Seeds can
+read `board_items` alone. Its key must be the status predicate and its
+`identifier` column must contain the actual identifier. Optional scalar columns
+`type`, `priority` and `assignee` map to the issue type, priority and agent
+predicates. Requested breakdowns share the status snapshot when the columns
+match and the graph has no tombstones. If `board` carries more requested
+columns, Seeds reads its summary and validates the identifier certificate
+on `board_items` at the same transaction and row count. A truncated or inconsistent answer
+cannot supply partial counts.
+
+The open count gives the ready count only in the absence of dependency and
+deferral facts. Otherwise Seeds still checks blocker status and time. Labels,
+lead time and activity retain their own queries. The snapshot guarantee covers
+the projected counts, not every field of the command. The server reads the
+selected graph's projection rows and the response size depends on group count.
 Certificates are checked per call; Seeds maintains no client-side summary cache.

@@ -31,6 +31,7 @@ permissions. Its JSON fields are:
 | `bootstrap` | Absolute path to the private bootstrap SSE frames |
 | `socket` | Absolute Unix socket path in a UID-owned private directory |
 | `max_freshness_ms` | Required bound, from 1 through 5000 milliseconds |
+| `snapshot` | Optional absolute path, in a UID-owned private directory, for the replica's restart image (see below) |
 
 These trust inputs must come from the reviewed upstream admission process.
 They are not learned from an untrusted response. The manifest must cover the
@@ -50,6 +51,116 @@ Run `sd read-stream --config /absolute/private/reader.json --check` first. It
 validates the pinned local inputs without opening a socket or network connection.
 This check does not prove live authorization or freshness.
 
+## Restart from a snapshot
+
+Replaying the bootstrap cut writes every fact through the shared applier's
+guarded write path. That runs at about 10,000 facts per second, so a board of
+about 2.1 million facts takes minutes to replay. The socket does not exist
+until the replay finishes, so each reader restart is a read outage of that
+length. Measured on a synthetic cut of real seed facts:
+
+| Board | Replay the cut | Resume from a snapshot |
+|---|---|---|
+| 200,000 facts | 12 s | — |
+| 1,000,000 facts | 88–98 s | 0.43 s (540 MB image, written in 1.3 s) |
+
+With `snapshot` set, the reader writes its committed replica to that file once
+the bootstrap completes. While it runs, it rewrites the file at most every 15
+minutes, and only after it has applied frames. Each write goes to a new private
+file with a unique temporary name, created exclusively, synced and then renamed
+over the old one. A failed write removes only that temporary file; no other
+file next to the image is ever removed. A failed write is logged
+(`snapshot not written`) and never stops the reader: it keeps serving, the
+previous image stays, and the next write waits a full interval. A restart opens that
+image and resumes the signed stream from the image's own cursor. It replays the
+cut only when there is no usable image. Reads stay refused until a fresh signed
+proof arrives, just as after a bootstrap. The startup log line
+`sd read-stream: replay_load source=snapshot|bootstrap ms=… source_tx=…`
+says which path ran and how long it took.
+
+The image has the same trust as the packet. It must be a private regular file
+owned by this UID, and symlinks are never followed. It resumes only under the
+exact pin it was written under: stream key, source, epoch, scope, policy and
+manifest hash, all checked against the applier's persisted admission. It also
+needs a committed bootstrap at or past the pinned watermark. If any of these
+checks fail, the reader logs the reason, replays the pinned cut and writes a
+fresh image. A signed rebootstrap, revocation or epoch end on the stream
+deletes the image, so a restart never resumes a lineage the source has ended.
+Pinning a new cut therefore never needs the old image removed by hand. A
+chunked source transaction is buffered outside the store until its commit
+barrier, so no image holds part of one; the resumed stream replays it from the
+image's cursor.
+
+The image is copied between the in-memory replica and the file page by page,
+with SQLite's online backup API, in both directions. It never passes through
+one buffer, so its size is not bounded by SQLite's limit on a single
+allocation (about 2 GiB), and loading it does not hold it twice in memory.
+
+`--check` always validates the pinned bootstrap and ignores the snapshot.
+
+### Stage the image offline
+
+The first start with `snapshot` set still replays the whole cut, and a cut that
+replays close to the readiness ceiling can fail that start. To avoid that,
+build the image beside the serving reader instead:
+
+```text
+sd read-stream --config /absolute/private/reader.json --write-snapshot /absolute/private/staging/replica.snapshot
+```
+
+`--write-snapshot` loads the packet, replays the pinned cut in full (it never
+reads an existing image) and writes the image to a temporary file it creates
+exclusively in the staged directory. It drops the replica, resumes that image
+under the same pin and checks that its cursor equals the bootstrap's. Only then
+does it publish the image to the staged path with `link()`, which never
+replaces an existing file. It opens no stream, socket or network connection and
+reads no credential, so it can run on a copy of the same pinned cut while the
+reader serves. On any error (a write error, an image that does not resume, or a
+file that appeared at the staged path meanwhile) it exits non-zero and nothing
+is published; only its own temporary file is removed. The output reports
+`replay_ms`, `write_ms`, `bytes` and `source_tx`.
+
+The staged path must be absolute, in a directory private to this UID, and must
+not exist yet (no file, directory or symlink, even dangling). It must not name
+any input the command reads or the reader serves from: the packet, manifest,
+bootstrap, credential file, socket or the active `snapshot` image, however the
+path is spelled. It cannot be combined with `--check`.
+
+To use the image, install it at the packet's `snapshot` path (a private 0600
+file owned by the reader's UID) before the reader starts. That start logs `replay_load source=snapshot`.
+
+### Check a staged image before installing it
+
+A resumed image serves at once and then catches up through the signed stream
+from its own `source_tx`, so the further it lags the live head, the longer that
+catch-up. The reader itself cannot refuse an old image at start: its only
+fallback is the pinned bootstrap cut, which is older still. Check the staged
+image before installing it instead:
+
+```text
+sd read-stream --config /absolute/private/reader.json --check-snapshot /absolute/private/staging/replica.snapshot --max-lag-tx 50000
+```
+
+`--check-snapshot` resumes the staged image offline under the packet's pin to
+read its `source_tx`. Like any resume, this holds the image in memory. It then
+asks the serving reader for the live head with one scoped `ASK` over the
+packet's private socket. The answer is accepted only under the packet's exact
+binding and within its freshness bound. The check refuses, exiting non-zero,
+when the head minus the image's `source_tx` exceeds `--max-lag-tx`; then re-stage
+the image. A head that cannot be read (no serving reader, another binding, a
+stale reply, or a reader refusal) is `UNKNOWN` and never a pass. The command
+writes, moves and installs nothing, and it reports `image_source_tx`,
+`head_source_tx` and `lag_tx`.
+
+The bound is a flag rather than a packet key because readers refuse unknown
+packet keys, including an older reader you may roll back to. It is in
+transactions because a reader reply carries no source commit time. To bound
+the catch-up time, divide by a measured catch-up rate.
+
+An image written by `--write-snapshot` is always at the pinned cut's
+`source_tx`, so its lag is the pin's age. If the lag is too large, cut a newer
+pin, not a newer image of the same pin.
+
 ## Read-only projection queries
 
 `sd read-stream-query` accepts a JSON object with one `query` string on stdin
@@ -61,6 +172,24 @@ services, dataset/BASE overrides, updates and unsupported algebra refuse. Scope
 checks descend into EXISTS, filters, ordering and aggregates. Query time and
 intermediate rows are bounded; a budget failure refuses rather than returning
 a truncated empty answer. JSON results retain full term values.
+
+### Opt into RDF terms
+
+A query alone keeps the legacy IPC v1 representation. To request v2, include
+`"term_format":"rdf-terms-v2"` beside `query`. The reader returns the
+`quipu.query/rdf-terms-v2` contract within the existing proof envelope.
+SELECT rows include every declared column, with null for unbound cells.
+URI and blank node cells have a type and value. Literal cells also carry
+a datatype and language literals carry `xml:lang`. Blank node labels are
+local to the response. ASK returns a boolean result. The maximum v2 result
+size is 1 MiB and the row limit is 10,000.
+
+Upgrade the reader and CLI first. Verify both with an explicit v2 request
+and check the response contract before selecting this route. A refusal,
+missing capability or version mismatch means the answer is unknown. Never
+retry a failed v2 read through another representation. To roll back, restore
+the previous explicit reader configuration before downgrading either peer.
+The same graph restrictions apply and primary profiling remains unavailable.
 
 ## Live behavior and recovery
 

@@ -167,10 +167,29 @@ impl Fixture {
             now: context().now,
             max_ms: 5000,
             park_ms: None,
+            typed_directive: None,
             debug_phases: false,
             diagnostic: None,
         }
     }
+}
+
+/// The projection cannot see typed Directive links, so its ready rows say the
+/// ordering is partial; the source store sees every graph and does not. Check
+/// that marker, then compare the rest exactly.
+fn unmark_partial(cli: &Cli, stdout: &str) -> String {
+    if !matches!(cli.command, Command::Ready(_)) {
+        return stdout.to_string();
+    }
+    // Text output carries no per-row marker (the warning goes to stderr).
+    let Ok(mut rows) = serde_json::from_str::<Value>(stdout) else {
+        return stdout.to_string();
+    };
+    for row in rows.as_array_mut().unwrap() {
+        let marker = row.as_object_mut().unwrap().remove("directive_ordering");
+        assert_eq!(marker, Some(json!("partial")), "{row}");
+    }
+    rows.to_string()
 }
 
 #[test]
@@ -196,7 +215,7 @@ fn actual_shared_applier_renders_existing_board_plate_ready_and_show_outputs() {
         let got = render(&mut f.board, &f.config, &f.cfg, r, 4).unwrap();
         let cli = Cli::try_parse_from(args).unwrap();
         let expected = super::super::dispatch(&cli, &f.cfg, &context(), &mut f.source).unwrap();
-        assert_eq!(got.result.stdout, expected.stdout);
+        assert_eq!(unmark_partial(&cli, &got.result.stdout), expected.stdout);
         assert_eq!(got.result.code, expected.code);
         assert_eq!(got.source_tx, f.source.snapshot(None).unwrap().tx);
     }
@@ -325,7 +344,7 @@ fn large_signed_replica_read_latency() {
         );
         let cli = Cli::try_parse_from(args).unwrap();
         let expected = super::super::dispatch(&cli, &f.cfg, &context(), &mut f.source).unwrap();
-        assert_eq!(got.result.stdout, expected.stdout);
+        assert_eq!(unmark_partial(&cli, &got.result.stdout), expected.stdout);
         assert_eq!(f.challenge_calls - challenges_before, 0);
         eprintln!(
             "synthetic signed replica {command} {format}: {} ms; warm_read_challenges=0",
@@ -511,6 +530,7 @@ fn projection_query_preserves_rows_and_refuses_uncovered_scope() {
         now: context().now,
         max_ms: 5000,
         park_ms: None,
+        typed_directive: None,
         debug_phases: false,
         diagnostic: None,
     };
@@ -1153,6 +1173,25 @@ fn memory_line_reads_the_proc_status_fields_and_marks_missing_ones() {
     );
 }
 
+#[test]
+fn operations_log_show_checks_scope_and_board_binding_before_connect() {
+    let f = Fixture::new();
+    let mut cfg = f.cfg.clone();
+    cfg.read_stream_config = Some(f.config_path);
+    cfg.graph = Some("urn:test:unrelated".into());
+    for args in [
+        vec!["sd", "show", "--operations-log", "sd-1", "sd-2"],
+        vec!["sd", "--at", "1", "show", "--operations-log", "sd-1"],
+    ] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let err = super::super::run_with(&cli, &cfg).unwrap_err();
+        assert!(err.message.contains("one current ID"), "{err:?}");
+    }
+    let cli = Cli::try_parse_from(["sd", "show", "--operations-log", "sd-1"]).unwrap();
+    let err = super::super::run_with(&cli, &cfg).unwrap_err();
+    assert!(err.message.contains("binding mismatch"), "{err:?}");
+}
+
 /// aegis-az3d.2: a bounded closed-inclusive list goes to the primary; an
 /// open-scope read, a show, or an unbounded page stays on the reader.
 #[test]
@@ -1169,6 +1208,7 @@ fn bounded_closed_inclusive_lists_are_primary_scope() {
     assert!(!scope(&["sd", "list", "--all", "--limit", "0"]));
     assert!(!scope(&["sd", "ready"]));
     assert!(!scope(&["sd", "show", "sd-1"]));
+    assert!(scope(&["sd", "show", "--operations-log", "sd-1"]));
 }
 
 /// aegis-az3d.2: time parked is not staleness of the cut answered after it.
@@ -1660,6 +1700,9 @@ fn debug_phases_preserves_outputs_and_reports_refusals_over_private_ipc() {
                     .stdout,
             )
         };
+        // Rendering `expected` warmed the read memo; diagnose a cold read so
+        // every phase it reports is one the read actually ran.
+        f.board.drop_read_memo();
         let listener = UnixListener::bind(&f.config.socket).unwrap();
         fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
         let server = thread::spawn(move || {
@@ -1798,4 +1841,911 @@ fn single_slow_unparked_render_does_not_retry() {
     let result = read_diagnostic(&cli, &f.cfg, &context(), &f.config_path, false).unwrap();
     server.join().unwrap();
     assert!(!result.stderr.contains("retrying"), "{}", result.stderr);
+}
+
+#[test]
+fn a_typed_hand_off_completes_projection_ready_for_that_read_only() {
+    let mut f = Fixture::new();
+    f.prove(1, 3);
+    let args = ["sd", "--json", "ready"];
+    let cli = Cli::try_parse_from(args).unwrap();
+    let expected = super::super::dispatch(&cli, &f.cfg, &context(), &mut f.source).unwrap();
+    let mut request = f.request(&args);
+    request.typed_directive = Some(typed_side::Typed {
+        targets: vec!["sd-elsewhere".into()],
+        age_s: 12,
+    });
+    let got = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+    // Typed evidence known: the same rows as a store holding every graph.
+    assert_eq!(got.result.stdout, expected.stdout);
+    assert!(got.result.stderr.contains("cached side-read 12 s old"));
+    // A stale hand-off is not admitted, and none leaks into the next read.
+    for typed in [
+        Some(typed_side::Typed {
+            targets: vec![],
+            age_s: typed_side::TTL_S + 1,
+        }),
+        None,
+    ] {
+        let mut request = f.request(&args);
+        request.typed_directive = typed;
+        let got = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+        assert_eq!(unmark_partial(&cli, &got.result.stdout), expected.stdout);
+        assert!(got.result.stderr.contains("PARTIAL"));
+    }
+}
+
+#[test]
+fn a_restart_resumes_the_snapshot_and_falls_back_to_the_pinned_bootstrap() {
+    let mut fx = Fixture::new();
+    let path = fx._dir.path().join("replica.snapshot");
+    fx.config.snapshot = Some(path.clone());
+    let start = |c: &Config| {
+        let (board, origin) = c.startup_board().unwrap();
+        (board.applied_source_tx(), origin)
+    };
+    let pinned = fx.board.applied_source_tx();
+    // First start: no image yet. Replay the cut, then write a private image.
+    assert!(matches!(start(&fx.config), (tx, snapshot::Origin::Bootstrap) if tx == pinned));
+    let meta = fs::symlink_metadata(&path).unwrap();
+    assert!(meta.is_file() && meta.mode() & 0o777 == 0o600);
+    // A restart resumes it.
+    assert!(matches!(start(&fx.config), (tx, snapshot::Origin::Snapshot) if tx == pinned));
+    // A damaged image falls back to the cut and is replaced by a good one.
+    fs::write(&path, b"not a store").unwrap();
+    assert!(matches!(
+        start(&fx.config),
+        (_, snapshot::Origin::Bootstrap)
+    ));
+    assert!(matches!(start(&fx.config), (_, snapshot::Origin::Snapshot)));
+    // An image readable by others is not trusted.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(
+        start(&fx.config),
+        (_, snapshot::Origin::Bootstrap)
+    ));
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    // A symlinked image is never followed; the write replaces the link itself.
+    let elsewhere = fx._dir.path().join("elsewhere");
+    fs::rename(&path, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    assert!(matches!(
+        start(&fx.config),
+        (_, snapshot::Origin::Bootstrap)
+    ));
+    assert!(fs::symlink_metadata(&path).unwrap().is_file());
+    // A stream that ends the lineage deletes the image: the next start replays.
+    snapshot::discard(&path);
+    assert!(fs::symlink_metadata(&path).is_err());
+    assert!(matches!(
+        start(&fx.config),
+        (_, snapshot::Origin::Bootstrap)
+    ));
+    // Without a snapshot configured, every start replays the cut.
+    fx.config.snapshot = None;
+    assert!(matches!(
+        start(&fx.config),
+        (_, snapshot::Origin::Bootstrap)
+    ));
+}
+
+/// A packet copy with one field changed, loaded through the normal path.
+fn packet_with(fx: &Fixture, name: &str, change: impl FnOnce(&mut Value)) -> Config {
+    let mut packet: Value = serde_json::from_slice(&fs::read(&fx.config_path).unwrap()).unwrap();
+    change(&mut packet);
+    let path = fx._dir.path().join(name);
+    fs::write(&path, encode(&packet).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    Config::load(&path, &fx.cfg).unwrap()
+}
+
+/// A fresh private staging directory under the fixture.
+fn staging(fx: &Fixture) -> PathBuf {
+    let dir = fx._dir.path().join("staging");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+/// A non-empty private file with known bytes.
+fn sentinel(path: &Path) -> Vec<u8> {
+    let bytes = format!("sentinel {}", path.display()).into_bytes();
+    fs::write(path, &bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    bytes
+}
+
+/// No temporary file is left in `dir`.
+fn no_temps(dir: &Path, case: &str) {
+    let temps: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(temps.is_empty(), "{case}: temporary left: {temps:?}");
+}
+
+/// An image that writes cleanly but is not a store.
+fn not_a_store(_: &StreamBoard, _: &Path, file: &mut fs::File) -> Result<()> {
+    file.write_all(b"written, not a store")
+        .map_err(|e| SdError::refused(e.to_string()))
+}
+
+#[test]
+fn an_offline_image_resumes_at_the_bootstrap_cursor_without_network_or_socket() {
+    let fx = Fixture::new();
+    let staged = staging(&fx).join("replica.snapshot");
+    let active = fx._dir.path().join("replica.snapshot");
+    packet_with(&fx, "live.json", |p| p["snapshot"] = json!(active));
+    let live_path = fx._dir.path().join("live.json");
+    let live = Config::load(&live_path, &fx.cfg).unwrap();
+    // The fixture's credential file does not exist and its URL is closed: any
+    // credential read or network call would fail this.
+    let out = write_snapshot(&fx.cfg, &live_path, &staged).unwrap();
+    let pinned = fx.config.bootstrap().unwrap().applied_source_tx().unwrap();
+    assert_eq!(out.code, 0);
+    let data: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(data["source_tx"], json!(pinned));
+    assert_eq!(data["verified"], json!("resumed"));
+    assert_eq!(
+        (&data["network"], &data["socket"]),
+        (&json!(false), &json!(false))
+    );
+    assert!(!fx.config.socket.exists(), "no socket is bound");
+    assert!(!fx.config.replication_credential_file.exists());
+    let meta = fs::symlink_metadata(&staged).unwrap();
+    assert!(meta.is_file() && meta.mode() & 0o777 == 0o600 && meta.nlink() == 1);
+    assert_eq!(data["bytes"], json!(meta.len()));
+    assert!(!active.exists(), "the active image path is not touched");
+    no_temps(staged.parent().unwrap(), "success");
+    // Installed at the active path, the serving start resumes it.
+    fs::rename(&staged, &active).unwrap();
+    let (board, origin) = live.startup_board().unwrap();
+    assert!(matches!(origin, snapshot::Origin::Snapshot));
+    assert_eq!(board.applied_source_tx(), Some(pinned));
+}
+
+#[test]
+fn an_offline_write_never_replaces_or_removes_an_input() {
+    // malcolm's review fixture: each input the command reads, given as the
+    // staged path, must be refused and left byte-for-byte unchanged.
+    for name in ["packet", "manifest", "bootstrap", "credential"] {
+        let fx = Fixture::new();
+        let destination = match name {
+            "packet" => fx.config_path.clone(),
+            "manifest" => fx.config.manifest.clone(),
+            "bootstrap" => fx.config.bootstrap.clone(),
+            _ => fx.config.replication_credential_file.clone(),
+        };
+        if name == "credential" {
+            sentinel(&destination);
+        }
+        let before = fs::read(&destination).unwrap();
+        assert!(!before.is_empty());
+        let out = write_snapshot(&fx.cfg, &fx.config_path, &destination);
+        assert!(out.is_err(), "{name}: accepted as a staged path");
+        assert_eq!(fs::read(&destination).ok(), Some(before), "{name}: changed");
+        no_temps(fx._dir.path(), name);
+    }
+    // Inputs that do not exist yet are refused by name: the credential, the
+    // socket and the active image, however the path is spelled.
+    let fx = Fixture::new();
+    let active = fx._dir.path().join("replica.snapshot");
+    let live = packet_with(&fx, "live.json", |p| p["snapshot"] = json!(active));
+    let sub = staging(&fx);
+    for staged in [
+        live.replication_credential_file.clone(),
+        live.socket.clone(),
+        active.clone(),
+        sub.join("..").join("replica.snapshot"),
+    ] {
+        let e = live.write_offline_snapshot(&staged).unwrap_err();
+        assert!(e.message.contains("names a reader input"), "{}", e.message);
+        assert!(!staged.exists(), "{} was created", staged.display());
+    }
+}
+
+#[test]
+fn an_existing_staged_path_is_refused_and_left_untouched() {
+    let fx = Fixture::new();
+    let dir = staging(&fx);
+    // A file, a hard link to the active image, a directory, and symlinks
+    // (live and dangling) to the active image.
+    let active = fx._dir.path().join("replica.snapshot");
+    let live = packet_with(&fx, "live.json", |p| p["snapshot"] = json!(active));
+    let file = dir.join("stale.snapshot");
+    let stale = sentinel(&file);
+    assert!(live.write_offline_snapshot(&file).is_err());
+    assert_eq!(fs::read(&file).unwrap(), stale);
+    let unborn = dir.join("dangling.snapshot");
+    std::os::unix::fs::symlink(&active, &unborn).unwrap();
+    assert!(live.write_offline_snapshot(&unborn).is_err());
+    assert!(!active.exists(), "a dangling link was not followed");
+    let image = sentinel(&active);
+    let hard = dir.join("hard.snapshot");
+    fs::hard_link(&active, &hard).unwrap();
+    let soft = dir.join("soft.snapshot");
+    std::os::unix::fs::symlink(&active, &soft).unwrap();
+    let sub = dir.join("sub.snapshot");
+    fs::create_dir(&sub).unwrap();
+    for staged in [&hard, &soft, &sub] {
+        let e = live.write_offline_snapshot(staged).unwrap_err();
+        assert!(e.message.contains("existing staged path"), "{}", e.message);
+    }
+    assert_eq!(fs::read(&active).unwrap(), image);
+    assert!(fs::symlink_metadata(&sub).unwrap().is_dir());
+    no_temps(&dir, "existing");
+}
+
+#[test]
+fn an_offline_image_does_not_resume_under_another_pin_or_when_damaged() {
+    let fx = Fixture::new();
+    let staged = staging(&fx).join("replica.snapshot");
+    let tx = fx.config.write_offline_snapshot(&staged).unwrap().source_tx;
+    assert_eq!(fx.config.verify_image(&staged, tx).unwrap(), tx);
+    assert!(fx.config.verify_image(&staged, tx + 1).is_err());
+    // Another stream key is another pin.
+    let other = packet_with(&fx, "other-key.json", |p| {
+        p["stream_key"] = json!("ab".repeat(32))
+    });
+    assert!(other.resume(&staged).is_err());
+    // A manifest that no longer matches its operator pin.
+    let repinned = packet_with(&fx, "other-pin.json", |p| {
+        p["manifest_sha256"] = json!("00".repeat(32))
+    });
+    assert!(repinned.resume(&staged).is_err());
+    // Truncated, then corrupted.
+    let image = fs::read(&staged).unwrap();
+    fs::write(&staged, &image[..image.len() / 2]).unwrap();
+    assert!(fx.config.resume(&staged).is_err());
+    let mut bad = image.clone();
+    for b in bad.iter_mut().skip(100).step_by(97) {
+        *b ^= 0xff;
+    }
+    fs::write(&staged, &bad).unwrap();
+    assert!(fx.config.resume(&staged).is_err());
+}
+
+#[test]
+fn a_failed_offline_write_publishes_nothing_and_removes_only_its_temp() {
+    let fx = Fixture::new();
+    let dir = staging(&fx);
+    let staged = dir.join("replica.snapshot");
+    // The active image is named what the first writer derived as the staged
+    // path's partial; a foreign partial sits beside it. Both are inputs that
+    // no path may touch.
+    let active = dir.join("replica.snapshot.partial");
+    let live = packet_with(&fx, "live.json", |p| p["snapshot"] = json!(active));
+    let foreign = dir.join("other.snapshot.partial");
+    let (active_bytes, foreign_bytes) = (sentinel(&active), sentinel(&foreign));
+    let manifest = fs::read(&live.manifest).unwrap();
+    let intact = |case: &str| {
+        assert_eq!(fs::read(&active).unwrap(), active_bytes, "{case}: active");
+        assert_eq!(
+            fs::read(&foreign).unwrap(),
+            foreign_bytes,
+            "{case}: foreign"
+        );
+        assert_eq!(
+            fs::read(&live.manifest).unwrap(),
+            manifest,
+            "{case}: manifest"
+        );
+        no_temps(&dir, case);
+    };
+    // An image that writes but does not resume: nothing is published.
+    let e = live
+        .write_offline_snapshot_with(&staged, not_a_store)
+        .unwrap_err();
+    assert!(e.message.contains("not a store image"), "{}", e.message);
+    assert!(!staged.exists());
+    intact("verify failure");
+    // A write error.
+    let e = live
+        .write_offline_snapshot_with(&staged, |_, _, _| Err(SdError::refused("disk full")))
+        .unwrap_err();
+    assert!(e.message.contains("disk full"));
+    assert!(!staged.exists());
+    intact("write error");
+    // A bootstrap failure (the manifest no longer matches its pin).
+    let broken = packet_with(&fx, "broken.json", |p| {
+        p["snapshot"] = json!(active);
+        p["manifest_sha256"] = json!("00".repeat(32));
+    });
+    assert!(broken.write_offline_snapshot(&staged).is_err());
+    assert!(!staged.exists());
+    intact("bootstrap failure");
+    // A file that appears at the staged path after the check (a racing
+    // writer) is never replaced: publication is link(), not rename().
+    let raced = live
+        .write_offline_snapshot_with(&staged, |board, temp, _| {
+            sentinel(&staged);
+            board.snapshot(temp)
+        })
+        .unwrap_err();
+    assert!(
+        raced.message.to_lowercase().contains("exists"),
+        "{}",
+        raced.message
+    );
+    assert_eq!(
+        fs::read(&staged).unwrap(),
+        format!("sentinel {}", staged.display()).into_bytes()
+    );
+    fs::remove_file(&staged).unwrap();
+    intact("raced destination");
+    // A staged path outside a private directory is refused before any replay.
+    let open = fx._dir.path().join("open");
+    fs::create_dir(&open).unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(live
+        .write_offline_snapshot(&open.join("x.snapshot"))
+        .is_err());
+    assert!(!open.join("x.snapshot").exists());
+    // Success, then the serving writer, which still replaces its own image.
+    live.write_offline_snapshot(&staged).unwrap();
+    intact("success");
+    let board = live.bootstrap().unwrap();
+    let serving = dir.join("serving.snapshot");
+    snapshot::write(&board, &serving).unwrap();
+    snapshot::write(&board, &serving).unwrap();
+    intact("serving write");
+}
+
+#[test]
+fn write_snapshot_excludes_check_and_needs_a_staged_path() {
+    let base = ["sd", "read-stream", "--config", "/p/reader.json"];
+    assert!(
+        Cli::try_parse_from(base.iter().chain(&["--check", "--write-snapshot", "/s/i"])).is_err()
+    );
+    assert!(Cli::try_parse_from(base.iter().chain(&["--write-snapshot"])).is_err());
+    let cli = Cli::try_parse_from(base.iter().chain(&["--write-snapshot", "/s/i"])).unwrap();
+    assert!(matches!(cli.command,
+        Command::ReadStream { check: false, write_snapshot: Some(ref p), .. } if p == Path::new("/s/i")));
+}
+
+#[test]
+fn a_missing_pinned_parent_names_its_input_without_path_text() {
+    // An offline --write-snapshot once failed rc 5 saying only "local transport or pinned input
+    // unavailable" when the snapshot directory was absent.
+    let fx = Fixture::new();
+    let gone = fx._dir.path().join("absent-dir");
+    let mut packet: Value = serde_json::from_slice(&fs::read(&fx.config_path).unwrap()).unwrap();
+    let original = packet.clone();
+    let load = |packet: &Value| {
+        fs::write(&fx.config_path, encode(packet).unwrap()).unwrap();
+        Config::load(&fx.config_path, &fx.cfg)
+    };
+    for (key, label) in [("snapshot", "snapshot parent"), ("socket", "socket parent")] {
+        packet = original.clone();
+        packet[key] = json!(gone.join("x"));
+        let error = load(&packet).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains(&format!("pinned input unavailable: {label}")),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("absent-dir"), "{}", error.message);
+    }
+    let config = load(&original).unwrap();
+    let error = config
+        .write_offline_snapshot(&gone.join("image"))
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("pinned input unavailable: staged snapshot parent"),
+        "{}",
+        error.message
+    );
+    assert!(!error.message.contains("absent-dir"));
+}
+
+#[test]
+fn a_snapshot_path_must_be_absolute_in_a_private_directory() {
+    let fx = Fixture::new();
+    let mut packet: Value = serde_json::from_slice(&fs::read(&fx.config_path).unwrap()).unwrap();
+    let load = |packet: &Value| {
+        fs::write(&fx.config_path, encode(packet).unwrap()).unwrap();
+        Config::load(&fx.config_path, &fx.cfg)
+    };
+    packet["snapshot"] = json!(fx._dir.path().join("replica.snapshot"));
+    assert!(load(&packet).unwrap().snapshot.is_some());
+    packet["snapshot"] = json!("relative.snapshot");
+    assert!(load(&packet).is_err());
+    let open = fx._dir.path().join("open");
+    fs::create_dir(&open).unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+    packet["snapshot"] = json!(open.join("replica.snapshot"));
+    assert!(load(&packet).is_err());
+}
+
+#[test]
+fn snapshot_refresh_waits_for_applied_frames_and_the_interval() {
+    let mut refresh = snapshot::Refresh::new(0);
+    assert!(
+        !refresh.due(snapshot::REFRESH_EVERY_MS * 2),
+        "nothing applied"
+    );
+    refresh.applied();
+    assert!(!refresh.due(snapshot::REFRESH_EVERY_MS - 1));
+    assert!(refresh.due(snapshot::REFRESH_EVERY_MS));
+    refresh.written(snapshot::REFRESH_EVERY_MS);
+    assert!(
+        !refresh.due(snapshot::REFRESH_EVERY_MS * 3),
+        "clean after a write"
+    );
+    use quipu::applier::Outcome as O;
+    assert!(!snapshot::ends_lineage(&O::Buffered { source_tx: 1 }));
+}
+
+#[test]
+fn a_failed_snapshot_write_is_not_fatal_to_the_serving_loop_or_startup() {
+    let mut fx = Fixture::new();
+    let dir = staging(&fx);
+    let every = snapshot::REFRESH_EVERY_MS;
+    // The image path names a non-empty directory: every write fails.
+    let path = dir.join("replica.snapshot");
+    fs::create_dir(&path).unwrap();
+    let kept = sentinel(&path.join("kept"));
+    let mut refresh = snapshot::Refresh::new(0);
+    assert_eq!(
+        snapshot::refresh_if_due(&fx.board, &path, &mut refresh, every),
+        None,
+        "nothing applied"
+    );
+    refresh.applied();
+    assert_eq!(
+        snapshot::refresh_if_due(&fx.board, &path, &mut refresh, every),
+        Some(false)
+    );
+    // The loop goes on: the board still holds its cursor, nothing at the path
+    // changed, no temporary is left, and the retry waits a full interval.
+    assert_eq!(
+        fx.board.applied_source_tx(),
+        fx.config.bootstrap().unwrap().applied_source_tx()
+    );
+    assert_eq!(fs::read(path.join("kept")).unwrap(), kept);
+    no_temps(&dir, "failed refresh");
+    refresh.applied();
+    assert_eq!(
+        snapshot::refresh_if_due(&fx.board, &path, &mut refresh, every * 2 - 1),
+        None
+    );
+    // Once the path is writable again, the next due write lands and resumes.
+    fs::remove_dir_all(&path).unwrap();
+    assert_eq!(
+        snapshot::refresh_if_due(&fx.board, &path, &mut refresh, every * 2),
+        Some(true)
+    );
+    let tx = fx.board.applied_source_tx().unwrap();
+    assert_eq!(fx.config.verify_image(&path, tx).unwrap(), tx);
+    // A starting reader whose image cannot be written still serves its cut.
+    let blocked = dir.join("blocked.snapshot");
+    fs::create_dir(&blocked).unwrap();
+    sentinel(&blocked.join("kept"));
+    fx.config.snapshot = Some(blocked.clone());
+    let (board, origin) = fx.config.startup_board().unwrap();
+    assert!(matches!(origin, snapshot::Origin::Bootstrap));
+    assert_eq!(board.applied_source_tx(), Some(tx));
+    assert!(fs::symlink_metadata(&blocked).unwrap().is_dir());
+    no_temps(&dir, "failed startup write");
+}
+
+#[test]
+fn strict_query_requires_matching_versions_and_preserves_the_legacy_reply() {
+    let mut f = Fixture::new();
+    f.prove(1, 10);
+    let text = r#"SELECT ?iri ?literal WHERE { VALUES (?iri ?literal) { (<https://schema.org/name> "https://schema.org/name") } }"#;
+    let primary_url = f.config.primary_url.clone();
+    let principal = f.config.principal.clone();
+    let request = |version, args| Request {
+        version,
+        primary_url: primary_url.clone(),
+        graph: GRAPH.into(),
+        principal: principal.clone(),
+        command: "read-stream-query".into(),
+        args,
+        json: true,
+        format: None,
+        actor: "reader".into(),
+        now: context().now,
+        max_ms: 5000,
+        park_ms: None,
+        typed_directive: None,
+        debug_phases: false,
+        diagnostic: None,
+    };
+    let legacy = json!({"query":text});
+    let typed = json!({"query":text,"term_format":"rdf-terms-v2"});
+    let before = render(
+        &mut f.board,
+        &f.config,
+        &f.cfg,
+        request(1, legacy.clone()),
+        11,
+    )
+    .unwrap();
+    for bad in [
+        request(1, typed.clone()),
+        request(2, legacy.clone()),
+        request(2, json!({"query":text,"term_format":"unknown"})),
+        request(
+            2,
+            json!({"query":text,"term_format":"rdf-terms-v2","profile":true}),
+        ),
+        request(
+            2,
+            json!({"query":"ASK { ?s ?p ?o }","term_format":"rdf-terms-v2"}),
+        ),
+    ] {
+        assert!(render(&mut f.board, &f.config, &f.cfg, bad, 11).is_err());
+    }
+    let reply = render(&mut f.board, &f.config, &f.cfg, request(2, typed), 11).unwrap();
+    assert_eq!(reply.version, 2);
+    query_terms::validate(&reply.result.stdout).unwrap();
+    let result: Value = decode(reply.result.stdout.as_bytes()).unwrap();
+    let row = &result["rows"][0];
+    assert_eq!(row["iri"]["type"], "uri");
+    assert_eq!(row["literal"]["type"], "literal");
+    assert_eq!(row["iri"]["value"], row["literal"]["value"]);
+    let after = render(&mut f.board, &f.config, &f.cfg, request(1, legacy), 11).unwrap();
+    assert_eq!(after.version, 1);
+    assert_eq!(before.result.stdout, after.result.stdout);
+}
+
+#[test]
+fn strict_projection_rejects_incomplete_or_malformed_cells() {
+    let contract = quipu::rdf_terms_v2::CONTRACT;
+    let select = |row: Value| {
+        json!({"contract":contract,"result_kind":"select","count":2,
+        "columns":["x"],"rows":[row,row],"truncated":false})
+        .to_string()
+    };
+    for cell in [
+        json!(null),
+        json!({"type":"bnode","value":"b1"}),
+        json!({"type":"literal","value":"hello","xml:lang":"en","datatype":"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"}),
+        json!({"type":"literal","value":"not-a-number","datatype":"http://www.w3.org/2001/XMLSchema#integer"}),
+    ] {
+        query_terms::validate(&select(json!({"x":cell}))).unwrap();
+    }
+    for row in [
+        json!({}),
+        json!({"x":null,"extra":null}),
+        json!({"x":"urn:item"}),
+        json!({"x":{"type":"uri","value":"not an iri"}}),
+        json!({"x":{"type":"literal","value":"x"}}),
+        json!({"x":{"type":"literal","value":"x","datatype":"urn:type","xml:lang":null}}),
+        json!({"x":{"type":"bnode","value":"b1","datatype":"urn:type"}}),
+    ] {
+        assert!(query_terms::validate(&select(row)).is_err());
+    }
+    query_terms::validate(
+        &json!({"contract":contract,"result_kind":"ask","result":false}).to_string(),
+    )
+    .unwrap();
+    assert!(query_terms::validate(r#"{"result":false}"#).is_err());
+}
+
+/// A configured read while the reader is still loading its bootstrap: the
+/// socket is not bound yet, so the client used to answer UNKNOWN, the same as
+/// a broken binding. With the reader's startup marker it is a typed, retryable
+/// BUSY (exit 9); without one (or with a dead or unsafe one) it stays UNKNOWN.
+#[test]
+fn a_read_while_the_reader_starts_is_busy_with_a_retry_hint_not_unknown() {
+    let f = Fixture::new();
+    let mut cfg = f.cfg.clone();
+    cfg.read_stream_config = Some(f.config_path.clone());
+    let show = Cli::try_parse_from(["sd", "--json", "show", "sd-a"]).unwrap();
+    let before = super::super::run_with(&show, &cfg).unwrap_err();
+    assert_eq!(before.kind, ErrorKind::Refused);
+    assert!(
+        before.message.starts_with("push read UNKNOWN"),
+        "{before:?}"
+    );
+
+    let at = SystemTime::now() - Duration::from_secs(12);
+    let guard = starting::announce_at(&f.config.socket, std::process::id(), at).unwrap();
+    let marker = starting::marker_path(&f.config.socket);
+    let mode = fs::symlink_metadata(&marker).unwrap().mode();
+    assert_eq!(mode & 0o077, 0, "the marker is private");
+    for args in [
+        vec!["sd", "--json", "show", "sd-a"],
+        vec!["sd", "list"],
+        vec!["sd", "ready"],
+    ] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let busy = super::super::run_with(&cli, &cfg).unwrap_err();
+        assert_eq!(busy.kind, ErrorKind::Busy, "{busy:?}");
+        assert_eq!(busy.exit_code(), 9);
+        assert!(busy.message.starts_with("push read BUSY"), "{busy:?}");
+        assert!(!busy.message.contains("UNKNOWN"));
+        let details = busy.details.unwrap();
+        assert_eq!(details["code"], "reader_starting");
+        assert_eq!(details["retryable"], true);
+        assert_eq!(details["retry_after_ms"], starting::RETRY_AFTER_MS);
+        assert!(details["starting_ms"].as_u64().unwrap() >= 12_000);
+    }
+    // A socket left behind that nobody listens on is the same "not yet".
+    drop(UnixListener::bind(&f.config.socket).unwrap());
+    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let busy = super::super::run_with(&show, &cfg).unwrap_err();
+    assert_eq!(busy.kind, ErrorKind::Busy, "{busy:?}");
+    fs::remove_file(&f.config.socket).unwrap();
+
+    // Ready (or failed): the marker is gone and the old answer is back.
+    drop(guard);
+    assert!(!marker.exists());
+    let after = super::super::run_with(&show, &cfg).unwrap_err();
+    assert!(after.message.starts_with("push read UNKNOWN"), "{after:?}");
+
+    // A marker whose process is gone is a dead start, not a busy one.
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let stale = starting::announce_at(&f.config.socket, dead, SystemTime::now()).unwrap();
+    let error = super::super::run_with(&show, &cfg).unwrap_err();
+    assert!(error.message.starts_with("push read UNKNOWN"), "{error:?}");
+    drop(stale);
+
+    // A marker that is not private to this UID is not trusted.
+    let open = starting::announce_at(&f.config.socket, std::process::id(), at).unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+    let error = super::super::run_with(&show, &cfg).unwrap_err();
+    assert!(error.message.starts_with("push read UNKNOWN"), "{error:?}");
+    drop(open);
+}
+
+/// BUSY lasts only until the reader is ready: once its socket is bound and
+/// the marker removed, the same read is served.
+#[test]
+fn a_busy_read_is_served_once_the_reader_is_ready() {
+    let mut f = Fixture::new();
+    f.prove(1, 3);
+    let guard = starting::announce(&f.config.socket).unwrap();
+    let cli = Cli::try_parse_from(["sd", "--json", "list"]).unwrap();
+    let busy = read(&cli, &f.cfg, &context(), &f.config_path).unwrap_err();
+    assert_eq!(busy.kind, ErrorKind::Busy, "{busy:?}");
+
+    let request = f.request(&["sd", "list"]);
+    let reply = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+    let expected = reply.result.stdout.clone();
+    let listener = UnixListener::bind(&f.config.socket).unwrap();
+    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(guard);
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        timeout(&stream).unwrap();
+        let _: Request = receive(&mut stream, MAX_REQUEST).unwrap();
+        send(&mut stream, &Ok::<_, String>(reply), MAX_REPLY).unwrap();
+    });
+    let got = read(&cli, &f.cfg, &context(), &f.config_path).unwrap();
+    assert_eq!(got.stdout, expected);
+    server.join().unwrap();
+}
+
+/// The reader announces its start before it loads, and a start that fails
+/// removes the marker, so a broken reader never reads as merely busy.
+#[test]
+fn a_failed_reader_start_leaves_no_startup_marker() {
+    let f = Fixture::new();
+    fs::write(&f.config.manifest, b"{}").unwrap();
+    assert!(run(&f.cfg, &f.config_path, false).is_err());
+    assert!(!starting::marker_path(&f.config.socket).exists());
+    assert!(!f.config.socket.exists());
+}
+
+/// A write never goes through the reader, so a starting reader cannot hold,
+/// queue or drop it: it goes to the primary at once, and a primary that does
+/// not take it fails loudly with its own code, never BUSY and never success.
+#[test]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn a_write_while_the_reader_starts_goes_to_the_primary_and_fails_loudly() {
+    let f = Fixture::new();
+    let _guard = starting::announce(&f.config.socket).unwrap();
+    let primary = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", primary.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = 0;
+        while let Ok(Some((mut stream, _))) =
+            crate::native::test_tcp::accept_until(&primary, deadline, || false)
+        {
+            seen += 1;
+            let mut head = [0u8; 4096];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.read(&mut head);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+            if seen >= 1 {
+                break;
+            }
+        }
+        seen
+    });
+    let mut cfg = f.cfg.clone();
+    cfg.location = Location::Url(url);
+    cfg.read_stream_config = Some(f.config_path.clone());
+    let cli = Cli::try_parse_from(["sd", "comments", "add", "sd-a", "note"]).unwrap();
+    assert!(cli.command.writes() && !eligible(&cli.command));
+    let error = super::super::run_with(&cli, &cfg).unwrap_err();
+    assert_ne!(error.kind, ErrorKind::Busy, "{error:?}");
+    assert!(!error.message.contains("push read"), "{error:?}");
+    assert_ne!(error.exit_code(), 0);
+    assert_eq!(server.join().unwrap(), 1, "the write reached the primary");
+}
+
+/// The request the snapshot gate sends to a serving reader.
+fn head_query(f: &Fixture) -> Request {
+    Request {
+        version: 1,
+        primary_url: f.config.primary_url.clone(),
+        graph: f.config.graph.clone(),
+        principal: f.config.principal.clone(),
+        command: "read-stream-query".into(),
+        args: json!({"query": format!("ASK {{ GRAPH <{}> {{ ?s ?p ?o }} }}", f.config.graph)}),
+        json: true,
+        format: None,
+        actor: "snapshot-check".into(),
+        now: String::new(),
+        max_ms: f.config.max_freshness_ms,
+        park_ms: None,
+        debug_phases: false,
+        typed_directive: None,
+        diagnostic: None,
+    }
+}
+
+/// The fixture reader's real answer to the gate's request.
+fn answer_head(f: &mut Fixture, now: u64) -> Reply {
+    let query = head_query(f);
+    render(&mut f.board, &f.config, &f.cfg, query, now).unwrap()
+}
+
+/// A serving reader that answers one request with `reply` and returns what it was asked.
+fn serve_once(f: &Fixture, reply: std::result::Result<Reply, String>) -> thread::JoinHandle<Value> {
+    let _ = fs::remove_file(&f.config.socket);
+    let listener = UnixListener::bind(&f.config.socket).unwrap();
+    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        timeout(&stream).unwrap();
+        let asked: Value = receive(&mut stream, MAX_REQUEST).unwrap();
+        send(&mut stream, &reply, MAX_REPLY).unwrap();
+        asked
+    })
+}
+
+#[test]
+fn a_staged_image_is_refused_past_its_lag_bound_and_passes_within_it() {
+    let mut f = Fixture::new();
+    let staged = staging(&f).join("replica.snapshot");
+    write_snapshot(&f.cfg, &f.config_path, &staged).unwrap();
+    let image = u64::try_from(f.config.bootstrap().unwrap().applied_source_tx().unwrap()).unwrap();
+    let bytes = fs::read(&staged).unwrap();
+    // The source moves past the pinned cut; the serving reader proves its head.
+    for (nonce, now, title) in [(2, 2, "a"), (3, 4, "b"), (4, 6, "c")] {
+        engine::update(
+            &mut f.source,
+            &context(),
+            std::slice::from_ref(&f.id),
+            &UpdateReq {
+                title: Some(title.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        f.prove(nonce, now);
+    }
+    let head = answer_head(&mut f, 8).source_tx;
+    assert!(head > image, "the head {head} moved past the image {image}");
+    let lag = head - image;
+
+    // Exactly at the bound: passes, reports both cursors, installs nothing.
+    let reply = answer_head(&mut f, 8);
+    let server = serve_once(&f, Ok(reply));
+    let out = check_snapshot(&f.cfg, &f.config_path, &staged, lag).unwrap();
+    let asked = server.join().unwrap();
+    let data: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(
+        (
+            &data["image_source_tx"],
+            &data["head_source_tx"],
+            &data["lag_tx"],
+            &data["installed"]
+        ),
+        (&json!(image), &json!(head), &json!(lag), &json!(false))
+    );
+    // The serving reader was asked one version-1 scoped ASK with no optional fields,
+    // the shape an older reader decodes (its Request denies unknown fields).
+    assert_eq!(asked["version"], json!(1));
+    assert_eq!(asked["command"], json!("read-stream-query"));
+    for absent in ["park_ms", "debug_phases", "typed_directive"] {
+        assert!(asked.get(absent).is_none(), "{absent} was sent");
+    }
+
+    // One past the bound: refused as a lag, not as UNKNOWN.
+    let reply = answer_head(&mut f, 8);
+    let server = serve_once(&f, Ok(reply));
+    let refused = check_snapshot(&f.cfg, &f.config_path, &staged, lag - 1).unwrap_err();
+    server.join().unwrap();
+    assert!(
+        refused
+            .message
+            .contains(&format!("lags the live head by {lag} tx")),
+        "{}",
+        refused.message
+    );
+    assert!(refused.message.contains("re-stage") && !refused.message.contains("UNKNOWN"));
+
+    assert_eq!(
+        fs::read(&staged).unwrap(),
+        bytes,
+        "the staged image is unchanged"
+    );
+    no_temps(staged.parent().unwrap(), "check");
+}
+
+#[test]
+fn an_unreadable_live_head_is_unknown_never_a_pass() {
+    let mut f = Fixture::new();
+    let staged = staging(&f).join("replica.snapshot");
+    write_snapshot(&f.cfg, &f.config_path, &staged).unwrap();
+    f.prove(2, 2);
+    let huge = u64::MAX;
+    // No serving reader at all.
+    let e = check_snapshot(&f.cfg, &f.config_path, &staged, huge).unwrap_err();
+    assert!(
+        e.message.contains("UNKNOWN") && e.message.contains("socket unavailable"),
+        "{}",
+        e.message
+    );
+    // A reply under another binding, a stale bound and a relayed refusal: each UNKNOWN,
+    // even with an unlimited lag bound.
+    let mut foreign = answer_head(&mut f, 3);
+    foreign.store_id.push('x');
+    let mut stale = answer_head(&mut f, 3);
+    stale.bound_ms = f.config.max_freshness_ms + 1;
+    for (case, reply) in [
+        ("binding", Ok(foreign)),
+        ("stale", Ok(stale)),
+        (
+            "refused",
+            Err("push read UNKNOWN: proof expired".to_string()),
+        ),
+    ] {
+        let server = serve_once(&f, reply);
+        let e = check_snapshot(&f.cfg, &f.config_path, &staged, huge).unwrap_err();
+        server.join().unwrap();
+        assert!(e.message.contains("UNKNOWN"), "{case}: {}", e.message);
+    }
+}
+
+#[test]
+fn check_snapshot_needs_a_lag_bound_and_excludes_the_other_modes() {
+    let base = ["sd", "read-stream", "--config", "/p/reader.json"];
+    let parse = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra));
+    assert!(parse(&["--check-snapshot", "/s/i"]).is_err(), "no bound");
+    assert!(
+        parse(&["--max-lag-tx", "5"]).is_err(),
+        "bound without image"
+    );
+    assert!(parse(&["--check", "--check-snapshot", "/s/i", "--max-lag-tx", "5"]).is_err());
+    assert!(parse(&[
+        "--write-snapshot",
+        "/s/j",
+        "--check-snapshot",
+        "/s/i",
+        "--max-lag-tx",
+        "5"
+    ])
+    .is_err());
+    let cli = parse(&["--check-snapshot", "/s/i", "--max-lag-tx", "5"]).unwrap();
+    assert!(matches!(cli.command,
+        Command::ReadStream { check: false, write_snapshot: None, check_snapshot: Some(ref p), max_lag_tx: Some(5), .. }
+            if p == Path::new("/s/i")));
 }

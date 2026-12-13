@@ -478,10 +478,51 @@ fn is_query_refusal(e: &SdError) -> bool {
         && e.details.as_ref().map(|d| d["http_status"].as_u64()) != Some(Some(429))
 }
 
+/// Prefix of the error for a read quipu shed before starting it (HTTP 429,
+/// or a background 408/503 carrying `Retry-After`) and still shed after its
+/// one retry. It is its OWN class, never [`QUERY_TIMEOUT`]: the
+/// server evaluated nothing, so asking again for less (narrowing, halving,
+/// the long way round, a second gate pass) only adds load to a server that
+/// already said it is full. Callers surface it; none asks again.
+const QUERY_BUSY: &str = "quipu read not started (busy)";
+
+/// `details.code` of a read quipu shed before starting it, beside the local
+/// reader's `reader_starting`: both are [`ErrorKind::Busy`] (exit 9).
+pub(crate) const READ_NOT_STARTED: &str = "read_not_started";
+
+/// Whether a read failed because quipu was busy and never started it. Keyed
+/// on the machine-readable kind and `details.code`, never on the message, so
+/// a caller that rewords or wraps the message keeps the class.
+pub(crate) fn is_query_busy(e: &SdError) -> bool {
+    e.kind == ErrorKind::Busy
+        && e.details
+            .as_ref()
+            .and_then(|d| d.get("code"))
+            .and_then(Json::as_str)
+            == Some(READ_NOT_STARTED)
+}
+
 /// The most a single HTTP 429 `Retry-After` makes a read wait.
 const BUSY_WAIT_CAP: Duration = Duration::from_secs(5);
-/// How many times a read answered HTTP 429 is asked again.
-const BUSY_RETRIES: usize = 2;
+/// How many times a read answered HTTP 429 is asked again: one logical read
+/// is at most two requests, the same as a 408 costs a gated caller
+/// (0.39 sent six through the vocabulary gate).
+const BUSY_RETRIES: usize = 1;
+
+/// `wait` plus up to half of it again, chosen by `permille` (0..1000), so
+/// readers shed together do not come back together. Never earlier than the
+/// server asked.
+fn with_jitter(wait: Duration, permille: u64) -> Duration {
+    wait + wait * u32::try_from(permille.min(999)).unwrap_or(0) / 2000
+}
+
+/// [`with_jitter`] with fresh entropy (the midpoint if none is available).
+fn jittered(wait: Duration) -> Duration {
+    let mut b = [0u8; 2];
+    let permille =
+        getrandom::getrandom(&mut b).map_or(500, |()| u64::from(u16::from_le_bytes(b)) % 1000);
+    with_jitter(wait, permille)
+}
 
 /// How long a 429's `Retry-After` (delta seconds or an HTTP-date) asks a
 /// reader to wait, capped at [`BUSY_WAIT_CAP`]. Absent or unreadable is 1s.
@@ -537,8 +578,8 @@ fn http_date(value: &str) -> Option<std::time::SystemTime> {
 }
 
 /// The error for a read quipu still shed with HTTP 429 after
-/// [`BUSY_RETRIES`] waits: in the [`QUERY_TIMEOUT`] class, so a caller that
-/// asks again for less on a timeout does so here too.
+/// [`BUSY_RETRIES`] waits: in the [`QUERY_BUSY`] class, so no caller narrows
+/// or asks again.
 fn busy_error(what: &str, response: ureq::Response) -> SdError {
     let code = response.status();
     let retries = if super::config::background_reads() {
@@ -554,14 +595,20 @@ fn busy_error(what: &str, response: ureq::Response) -> SdError {
         .take(500)
         .collect();
     let message = if super::config::background_reads() {
-        format!("{QUERY_TIMEOUT}: quipu {what} is busy (HTTP {code}); retry after {}s (after {retries} retries): {body}", wait.as_secs())
+        format!("{QUERY_BUSY}: quipu {what} is busy (HTTP {code}); retry after {}s (after {retries} retries): {body}", wait.as_secs())
     } else {
         format!(
-            "{QUERY_TIMEOUT}: quipu {what} is busy (HTTP 429) after {BUSY_RETRIES} retries: {body}"
+            "{QUERY_BUSY}: quipu {what} is busy (HTTP 429) after {BUSY_RETRIES} retry; retry after {}s: {body}",
+            wait.as_secs()
         )
     };
-    SdError::failed(message)
-        .with_details(json!({"http_status": code, "retry_after_s": wait.as_secs()}))
+    SdError::new(ErrorKind::Busy, message).with_details(json!({
+        "code": READ_NOT_STARTED,
+        "retryable": true,
+        "http_status": code,
+        "retry_after_s": wait.as_secs(),
+        "retry_after_ms": u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+    }))
 }
 
 /// [`status_error`] for a read: a 429 that outlasted its retries is
@@ -675,10 +722,10 @@ fn retry_read(
                 attempt += 1;
             }
             Err(ureq::Error::Status(429, r)) if busy < BUSY_RETRIES => {
-                std::thread::sleep(retry_after(
+                std::thread::sleep(jittered(retry_after(
                     r.header("Retry-After"),
                     std::time::SystemTime::now(),
-                ));
+                )));
                 busy += 1;
             }
             _ => return result,
@@ -749,10 +796,10 @@ fn retry_background_read(
     let result = request();
     if let Err(ureq::Error::Status(code, response)) = result.as_ref().map_err(|e| e.as_ref()) {
         if *code == 429 || (matches!(code, 408 | 503) && response.header("Retry-After").is_some()) {
-            sleep(retry_after(
+            sleep(jittered(retry_after(
                 response.header("Retry-After"),
                 std::time::SystemTime::now(),
-            ));
+            )));
             return request();
         }
     }
@@ -790,6 +837,74 @@ impl RemoteBackend {
     }
 
     /// All requests, including identity and signed writes, share these roots.
+    /// Typed operator Directive targets, read with this client's own read
+    /// principal. Bounded; an overflow or failure is an error, never empty.
+    pub(crate) fn directive_typed_targets(&self) -> Result<std::collections::BTreeSet<String>> {
+        use crate::directive_rank::{typed_query, Evidence, MAX_TYPED};
+        #[cfg(unix)]
+        if self.graph_sets.is_some() {
+            return Err(SdError::refused(
+                "directive typed read outside a composed board",
+            ));
+        }
+        let mut evidence = Evidence::default();
+        for target in self.directive_column(&typed_query(), "target", MAX_TYPED)? {
+            evidence.add_typed(&target);
+        }
+        Ok(evidence.targets)
+    }
+
+    /// One advisory SELECT of a single string column: 2 s, no retries or
+    /// fallback query, and byte and row bounds that refuse rather than truncate.
+    fn directive_column(&self, query: &str, column: &str, max_rows: usize) -> Result<Vec<String>> {
+        use crate::directive_rank::MAX_BYTES;
+        use std::io::Read;
+        use std::time::Duration;
+        let body = json!({"query": query}).to_string();
+        let request = if let Some(token) = self.read_token.as_deref() {
+            quipu_read_request(
+                self.agent.post(&format!("{}/query", self.base)),
+                "directive-rank",
+            )
+            .set("Authorization", &format!("Bearer {token}"))
+        } else if self.signer.is_some() {
+            super::provenance::apply_signed_read(
+                self.signed_request("POST", "/query", "application/json", body.as_bytes())?,
+                "directive-rank",
+            )
+        } else {
+            quipu_read_request(
+                self.agent.post(&format!("{}/query", self.base)),
+                "directive-rank",
+            )
+        };
+        let response = request
+            .timeout(Duration::from_secs(2))
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/sparql-results+json")
+            .send_string(&body)
+            .map_err(|_| SdError::failed("directive rank read UNKNOWN"))?;
+        let mut text = String::new();
+        response
+            .into_reader()
+            .take(MAX_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|_| SdError::failed("directive rank response UNKNOWN"))?;
+        if text.len() as u64 > MAX_BYTES {
+            return Err(SdError::failed("directive rank byte bound"));
+        }
+        let (rows, truncated) = decode_select_general(&text)?;
+        if truncated || rows.len() > max_rows {
+            return Err(SdError::failed("directive rank row bound"));
+        }
+        rows.iter()
+            .map(|row| match row.get(column) {
+                Some(Obj::Str(v)) => Ok(v.clone()),
+                _ => Err(SdError::failed("directive rank malformed row")),
+            })
+            .collect()
+    }
+
     pub fn connect_with_ca(
         base: &str,
         graph: &str,
@@ -1071,24 +1186,31 @@ impl RemoteBackend {
         }
         let url = format!("{}{path}", self.base);
         let request = self.agent.post(&url);
-        let bearer_read =
-            !auth && matches!(path, "/query" | "/resolve") && self.read_token.is_some();
+        let read = !auth && matches!(path, "/query" | "/resolve");
+        let bearer_read = read && self.read_token.is_some();
+        let background_read =
+            read && search_remaining.is_none() && super::config::background_reads();
         let request = if bearer_read {
             quipu_read_request(request, path.trim_start_matches('/')).set(
                 "Authorization",
                 &format!("Bearer {}", self.read_token.as_deref().unwrap()),
             )
         } else if self.signer.is_some() {
-            let signed = self
-                .signed_request("POST", path, content_type, body.as_bytes())
-                .map_err(|e| (false, e))?;
-            if matches!(path, "/query" | "/resolve") && !auth {
+            // ureq appends X- headers. Keep the background template unsigned
+            // so each attempt carries only its own fresh attestation.
+            let signed = if background_read {
+                super::provenance::apply_signed(request)
+            } else {
+                self.signed_request("POST", path, content_type, body.as_bytes())
+                    .map_err(|e| (false, e))?
+            };
+            if read {
                 // aegis-dnw: a signed read still declares its source/operation.
                 super::provenance::apply_signed_read(signed, path.trim_start_matches('/'))
             } else {
                 signed
             }
-        } else if matches!(path, "/query" | "/resolve") && !auth {
+        } else if read {
             quipu_read_request(request, path.trim_start_matches('/'))
         } else {
             quipu_request(request)
@@ -1125,10 +1247,7 @@ impl RemoteBackend {
         super::result::request_phase(matches!(path, "/update" | "/graph/create"));
         let response = if let Some(remaining) = search_remaining {
             req.timeout(remaining).send_string(body)
-        } else if matches!(path, "/query" | "/resolve")
-            && !auth
-            && super::config::background_reads()
-        {
+        } else if background_read {
             retry_read(|| {
                 let mut attempt = req.clone();
                 if let Some(signer) = self.signer.as_ref().filter(|_| !bearer_read) {
@@ -1198,8 +1317,8 @@ impl RemoteBackend {
                     r.into_string().unwrap_or_default()
                 )).with_details(json!({"http_status": 408})),
             )),
-            // Load shedding on a read, still 429 after its retries: definite
-            // (nothing was evaluated) and in the timeout class.
+            // Load shedding on a read, still 429 after its retry: definite
+            // (nothing was evaluated) and in the busy class, never timeout.
             Err(ureq::Error::Status(429, r)) if path == "/query" && !auth && (self.signer.is_none() || bearer_read) => {
                 Err((false, busy_error(path, r)))
             }
@@ -1393,20 +1512,50 @@ impl RemoteBackend {
     /// `None` when a discovery read is truncated or at the row cap (the
     /// caller then falls back, or treats the read as unbounded).
     fn closed_since_ids(&self, since: Option<&str>) -> Result<Option<BTreeSet<String>>> {
+        self.closed_since_ids_within(since, None)
+    }
+
+    /// [`Self::closed_since_ids`] for a caller that only wants the ids when
+    /// there are at most `cap` of them. Each graph is asked for at most
+    /// `cap + 1` DISTINCT ids, so an over-cap window costs a few dozen rows
+    /// instead of every id closed in the window (194 KB, 0.8-1.9 s on each
+    /// `sd create`). `None` means the same as before: more than
+    /// `cap` (or a truncated read), nothing to hydrate.
+    fn closed_since_ids_capped(
+        &self,
+        since: Option<&str>,
+        cap: usize,
+    ) -> Result<Option<BTreeSet<String>>> {
+        Ok(self
+            .closed_since_ids_within(since, Some(cap))?
+            .filter(|ids| ids.len() <= cap))
+    }
+
+    fn closed_since_ids_within(
+        &self,
+        since: Option<&str>,
+        cap: Option<usize>,
+    ) -> Result<Option<BTreeSet<String>>> {
         let time = since.map_or_else(String::new, |since| {
             format!("FILTER(STR(?closed) >= \"{}\") ", escape_literal(since))
         });
+        // Over the cap is answered by cap + 1 distinct ids: DISTINCT, so an
+        // alias subject repeating an id cannot hide one past the cap.
+        let (select, limit) = match cap {
+            Some(cap) => ("SELECT DISTINCT", (cap + 1).min(ROW_CAP)),
+            None => ("SELECT", ROW_CAP),
+        };
         let mut ids = BTreeSet::new();
         for graph in self.both_graphs() {
             let sparql = format!(
-                "SELECT ?id WHERE {{ GRAPH <{graph}> {{ ?s <{}> \"closed\" ; <{}> ?closed ; <{}> ?id ; a <{}> . {time}}} }} LIMIT {ROW_CAP}",
+                "{select} ?id WHERE {{ GRAPH <{graph}> {{ ?s <{}> \"closed\" ; <{}> ?closed ; <{}> ?id ; a <{}> . {time}}} }} LIMIT {limit}",
                 term::status(),
                 term::closed_at(),
                 term::identifier(),
                 term::work_item()
             );
             let (rows, truncated) = self.select_marked(&sparql, None)?;
-            if truncated || rows.len() >= ROW_CAP {
+            if truncated || rows.len() >= limit {
                 return Ok(None);
             }
             ids.extend(rows.into_iter().filter_map(|mut r| match r.remove("id") {
@@ -2666,78 +2815,21 @@ impl Backend for RemoteBackend {
     }
 
     fn directive_rank_evidence(&self) -> Result<Option<crate::directive_rank::Evidence>> {
-        use crate::directive_rank::{Evidence, MAX_BYTES, MAX_ROWS};
-        use std::io::Read;
-        use std::time::Duration;
+        use crate::directive_rank::{board_query, Evidence, MAX_ROWS};
         // A composed/pilot board cannot silently escape its declared dataset.
         #[cfg(unix)]
         if self.graph_sets.is_some() {
             return Ok(None);
         }
-        let body = json!({"query": crate::directive_rank::query(&self.graph)}).to_string();
-        let bearer = self.read_token.as_deref();
-        let request = if let Some(token) = bearer {
-            quipu_read_request(
-                self.agent.post(&format!("{}/query", self.base)),
-                "directive-rank",
-            )
-            .set("Authorization", &format!("Bearer {token}"))
-        } else if self.signer.is_some() {
-            super::provenance::apply_signed_read(
-                self.signed_request("POST", "/query", "application/json", body.as_bytes())?,
-                "directive-rank",
-            )
-        } else {
-            quipu_read_request(
-                self.agent.post(&format!("{}/query", self.base)),
-                "directive-rank",
-            )
-        };
-        // No retries, unbounded error bodies, or fallback query.
-        let response = request
-            .timeout(Duration::from_secs(2))
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/sparql-results+json")
-            .send_string(&body)
-            .map_err(|_| SdError::failed("directive rank read UNKNOWN"))?;
-        let mut text = String::new();
-        response
-            .into_reader()
-            .take(MAX_BYTES + 1)
-            .read_to_string(&mut text)
-            .map_err(|_| SdError::failed("directive rank response UNKNOWN"))?;
-        if text.len() as u64 > MAX_BYTES {
-            return Err(SdError::failed("directive rank byte bound"));
-        }
-        let (rows, truncated) = decode_select_general(&text)?;
-        if truncated || rows.len() > MAX_ROWS {
-            return Err(SdError::failed("directive rank row bound"));
-        }
+        // Two reads with separate bounds. Label and parent evidence failing
+        // is UNKNOWN for the whole signal; typed failing leaves it partial.
         let mut evidence = Evidence::default();
-        for row in rows {
-            let string = |key| match row.get(key) {
-                Some(Obj::Str(v)) => Some(v.as_str()),
-                _ => None,
-            };
-            let (Some(kind), Some(source), Some(target)) =
-                (string("kind"), string("source"), string("target"))
-            else {
-                return Err(SdError::failed("directive rank malformed row"));
-            };
-            let Some(target) = crate::directive_rank::item_id(target) else {
-                continue;
-            };
-            match kind {
-                "signal" => {
-                    evidence.targets.insert(target);
-                }
-                "parent" => {
-                    if let Some(child) = crate::directive_rank::item_id(source) {
-                        evidence.parents.entry(child).or_default().insert(target);
-                    }
-                }
-                _ => return Err(SdError::failed("directive rank malformed kind")),
-            }
+        for row in self.directive_column(&board_query(&self.graph), "e", MAX_ROWS)? {
+            evidence.add_board(&row)?;
+        }
+        match self.directive_typed_targets() {
+            Ok(targets) => evidence.targets.extend(targets),
+            Err(_) => evidence.typed_unknown = true,
         }
         Ok(Some(evidence))
     }
@@ -2934,11 +3026,26 @@ impl Backend for RemoteBackend {
         Ok((seeds, comments, tx))
     }
 
+    fn routed_history_owner(&self) -> Result<Option<Json>> {
+        #[cfg(unix)]
+        if let Some(mode) = &self.graph_sets {
+            let owner = mode.history_admit(self)?;
+            super::result::admit_routed_history();
+            return Ok(Some(owner));
+        }
+        Ok(None)
+    }
+
     fn history_transaction_at_or_after(&self, probe: u64) -> Result<Option<u64>> {
         use std::io::Read as _;
         let since = probe.saturating_sub(1);
         if probe == 0 || probe > i64::MAX as u64 {
             return Err(SdError::failed("invalid history transaction probe"));
+        }
+        // A routed owner numbers its own transactions; never the legacy log.
+        #[cfg(unix)]
+        if let Some(mode) = &self.graph_sets {
+            return mode.history_tx_at_or_after(self, probe);
         }
         let path = format!("/transactions?since={since}&limit=1");
         let response = retry_read(|| {
@@ -3157,7 +3264,7 @@ impl Backend for RemoteBackend {
             term::work_item()
         );
         let rows = match self.select_marked(&sparql, None) {
-            Err(e) if is_query_timeout(&e) => return Ok(None),
+            Err(e) if is_query_timeout(&e) || is_query_busy(&e) => return Ok(None),
             Err(e) => return Err(e),
             Ok((rows, _)) => rows,
         };
@@ -3332,9 +3439,9 @@ impl Backend for RemoteBackend {
         since: Option<&str>,
         cap: usize,
     ) -> Result<Option<Snapshot>> {
-        match self.closed_since_ids(since)? {
-            Some(ids) if ids.len() <= cap => self.snapshot_of_ids(&ids).map(Some),
-            _ => Ok(None),
+        match self.closed_since_ids_capped(since, cap)? {
+            Some(ids) => self.snapshot_of_ids(&ids).map(Some),
+            None => Ok(None),
         }
     }
 
@@ -4508,6 +4615,42 @@ mod tests {
         }
     }
 
+    // Called in the priority test's isolated background child.
+    pub(super) fn signed_background_retry_wire() {
+        use base64::Engine as _;
+        for path in ["/query", "/resolve"] {
+            let (base, seen) =
+                recording_server_with_replies(None, vec![("429 Too Many Requests", "busy")]);
+            let mut signer = super::super::attest::Signer::from_seed([7; 32], "s", "i").unwrap();
+            signer.audience = super::super::attest::Audience::LegacyV1;
+            let backend = RemoteBackend::connect(&base, "urn:g", None, Some(signer), &[]).unwrap();
+            backend.post(path, "application/json", "{}", false).unwrap();
+            let requests = seen.lock().unwrap();
+            let mut nonces = Vec::new();
+            for (_, headers) in requests
+                .iter()
+                .filter(|(line, _)| line.starts_with(&format!("POST {path} ")))
+            {
+                assert!(headers
+                    .iter()
+                    .any(|(k, v)| k == "x-quipu-priority" && v == "background"));
+                assert!(!headers.iter().any(|(k, _)| k == "authorization"));
+                let mut attestations = headers
+                    .iter()
+                    .filter(|(k, _)| k == super::super::attest::HEADER);
+                let (_, header) = attestations.next().expect("missing attestation");
+                assert!(attestations.next().is_none(), "duplicate attestation");
+                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(header)
+                    .unwrap();
+                let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                nonces.push(envelope["nonce"].as_str().unwrap().to_owned());
+            }
+            assert_eq!(nonces.len(), 2);
+            assert_ne!(nonces[0], nonces[1]);
+        }
+    }
+
     #[test]
     fn read_bearer_survives_query_retries_with_a_signer() {
         for path in ["/query", "/resolve"]
@@ -4811,14 +4954,17 @@ mod tests {
                 |wait| waits.push(wait),
             );
             assert_eq!(calls, 2);
-            assert_eq!(
-                waits,
-                vec![match header {
-                    Some("99") => BUSY_WAIT_CAP,
-                    Some("2") => Duration::from_secs(2),
-                    Some("0") => Duration::ZERO,
-                    _ => Duration::from_secs(1),
-                }]
+            let base = match header {
+                Some("99") => BUSY_WAIT_CAP,
+                Some("2") => Duration::from_secs(2),
+                Some("0") => Duration::ZERO,
+                _ => Duration::from_secs(1),
+            };
+            // Jittered: never earlier than asked, at most half again.
+            assert_eq!(waits.len(), 1);
+            assert!(
+                waits[0] >= base && waits[0] <= base + base / 2,
+                "{waits:?} vs {base:?}"
             );
             assert!(
                 matches!(result, Err(e) if matches!(*e, ureq::Error::Status(code, _) if code == second))
@@ -4864,6 +5010,36 @@ mod tests {
     }
 
     #[test]
+    fn jitter_never_waits_less_than_asked_and_at_most_half_again() {
+        let wait = Duration::from_secs(2);
+        assert_eq!(with_jitter(wait, 0), wait);
+        assert_eq!(with_jitter(wait, 500), Duration::from_millis(2500));
+        assert!(with_jitter(wait, 999) < Duration::from_secs(3));
+        assert_eq!(with_jitter(wait, 5000), with_jitter(wait, 999));
+        assert_eq!(with_jitter(Duration::ZERO, 999), Duration::ZERO);
+        for _ in 0..50 {
+            let j = jittered(wait);
+            assert!(j >= wait && j < Duration::from_secs(3), "{j:?}");
+        }
+    }
+
+    /// A batch read that would halve on a timeout must NOT halve on busy
+    ///: the server started nothing, so smaller reads only add
+    /// load. One request plus its one retry, then the busy error.
+    #[test]
+    fn a_busy_batch_read_is_never_narrowed() {
+        let (base, count) = scripted_server(|_| shed("0"));
+        let remote = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
+        let ids: Vec<String> = (0..4).map(|i| format!("urn:s{i}")).collect();
+        let refs: Vec<&String> = ids.iter().collect();
+        let e = remote
+            .read_subjects("urn:g", &refs, None, &mut Facts::new())
+            .unwrap_err();
+        assert!(is_query_busy(&e), "{}", e.message);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn a_read_always_shed_is_a_bounded_busy_error_not_a_refusal() {
         let (base, count) = scripted_server(|_| shed("1"));
         let remote = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
@@ -4872,15 +5048,54 @@ mod tests {
             .select("SELECT * WHERE { ?s ?p ?o }", None)
             .unwrap_err();
         let took = start.elapsed();
-        // One request, then exactly BUSY_RETRIES more.
-        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
-        assert!(took <= Duration::from_secs(10), "{took:?}");
-        assert!(is_query_timeout(&e), "{}", e.message);
+        // One request, then exactly one more after the jittered Retry-After
+        //: two, as a 408 costs a gated caller, never 0.39's six.
+        assert_eq!(BUSY_RETRIES, 1);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            took >= Duration::from_millis(900) && took <= Duration::from_secs(4),
+            "{took:?}"
+        );
+        // Its own class: no caller reads it as a timeout and asks for less.
+        assert!(is_query_busy(&e), "{}", e.message);
+        assert!(!is_query_timeout(&e), "{}", e.message);
         assert!(!is_query_refusal(&e), "{}", e.message);
+        // Machine-readable: the Busy kind (exit 9) and its details.code,
+        // so no caller has to match the message.
+        assert_eq!(e.kind, ErrorKind::Busy, "{}", e.message);
+        assert_eq!(e.kind.exit_code(), 9);
         assert_eq!(
             e.details,
-            Some(json!({"http_status": 429, "retry_after_s": 1}))
+            Some(json!({
+                "code": "read_not_started",
+                "retryable": true,
+                "http_status": 429,
+                "retry_after_s": 1,
+                "retry_after_ms": 1000,
+            }))
         );
+    }
+
+    /// The busy class is the kind plus details.code, not the wording: a
+    /// rewrapped message stays busy, and a FAILED error that merely quotes
+    /// the old prefix is not busy.
+    #[test]
+    fn busy_is_classified_by_kind_and_code_not_by_message() {
+        let busy = SdError::new(ErrorKind::Busy, "reworded by a caller")
+            .with_details(json!({"code": READ_NOT_STARTED, "retry_after_ms": 2000}));
+        assert!(is_query_busy(&busy));
+        let quoted = SdError::failed(format!("{QUERY_BUSY}: quoted, not shed"));
+        assert!(!is_query_busy(&quoted));
+        let reader = SdError::new(ErrorKind::Busy, "push read BUSY")
+            .with_details(json!({"code": "reader_starting"}));
+        assert!(
+            !is_query_busy(&reader),
+            "the local reader is not a shed read"
+        );
+        let bare = SdError::new(ErrorKind::Busy, QUERY_BUSY);
+        assert!(!is_query_busy(&bare), "no details, no class");
+        let failed = SdError::failed("not busy").with_details(json!({"code": READ_NOT_STARTED}));
+        assert!(!is_query_busy(&failed), "the kind is part of the class");
     }
 
     #[test]
@@ -5193,6 +5408,29 @@ mod tests {
             assert!(bodies[0].ends_with("LIMIT 2"), "{}", bodies[0]);
             assert_eq!(bodies[0].contains(&term::comment_on()), full);
         }
+    }
+
+    #[test]
+    fn operations_log_timeout_is_unknown_without_board_fallback() {
+        let (base, seen) = recording_server_with_replies(
+            None,
+            vec![("408 Request Timeout", r#"{"error":"query timeout"}"#)],
+        );
+        let backend = RemoteBackend::connect(&base, "urn:board#part", None, None, &[]).unwrap();
+        let error = backend.operations_record("sd-one").unwrap_err();
+        assert!(error.message.contains("UNKNOWN"), "{error:?}");
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2, "health and one exact read");
+        let (_, body) = requests[1]
+            .1
+            .iter()
+            .find(|(k, _)| k == "test-body")
+            .unwrap();
+        let payload: Json = serde_json::from_str(body).unwrap();
+        let query = payload["query"].as_str().unwrap();
+        assert!(query.contains("GRAPH <urn:board#part-operations-log>"));
+        assert!(query.contains(&vocab::item_iri("sd-one")));
+        assert!(!query.contains("GRAPH <urn:board#part>"));
     }
 
     #[test]

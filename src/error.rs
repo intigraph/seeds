@@ -31,6 +31,13 @@ pub enum ErrorKind {
     /// a read-back could not confirm the write. It may yet land. Check before
     /// doing anything else; a blind retry can duplicate it.
     Indeterminate,
+    /// A read could not start yet: a local dependency is starting (the
+    /// push-read reader replaying its bootstrap, `details.code`
+    /// `reader_starting`), or quipu shed the read before starting it and
+    /// still did after one retry (`details.code` `read_not_started`).
+    /// Nothing was read or written; retry after the `retry_after_ms` the
+    /// error details carry, and never ask again for less.
+    Busy,
     /// A configured capability exists in the design but is not built yet.
     NotBuilt,
     /// A br verb whose capability lives in another tool of the stack (quipu,
@@ -40,7 +47,7 @@ pub enum ErrorKind {
 
 impl ErrorKind {
     /// Every kind, for the published error schema.
-    pub const ALL: [ErrorKind; 10] = [
+    pub const ALL: [ErrorKind; 11] = [
         ErrorKind::Failed,
         ErrorKind::Usage,
         ErrorKind::NotFound,
@@ -49,6 +56,7 @@ impl ErrorKind {
         ErrorKind::Config,
         ErrorKind::Unreachable,
         ErrorKind::Indeterminate,
+        ErrorKind::Busy,
         ErrorKind::NotBuilt,
         ErrorKind::Elsewhere,
     ];
@@ -64,6 +72,7 @@ impl ErrorKind {
             ErrorKind::Config => 6,
             ErrorKind::Unreachable => 7,
             ErrorKind::Indeterminate => 8,
+            ErrorKind::Busy => 9,
             ErrorKind::NotBuilt => 20,
             ErrorKind::Elsewhere => 21,
         }
@@ -80,6 +89,7 @@ impl ErrorKind {
             ErrorKind::Config => "the configuration is contradictory or unreadable",
             ErrorKind::Unreachable => "the configured quipu server could not be reached; sd never falls back to a local store",
             ErrorKind::Indeterminate => "a write's outcome is unknown (response lost, read-back unconfirmed); check before anything else",
+            ErrorKind::Busy => "a read could not start yet: a local dependency is starting (details.code reader_starting) or quipu shed it (details.code read_not_started); nothing was read or written, retry after error.details.retry_after_ms",
             ErrorKind::NotBuilt => "a capability that exists in the design but not in this build",
             ErrorKind::Elsewhere => "a br verb whose capability lives in another tool of the stack; the message says where",
         }
@@ -96,6 +106,7 @@ impl ErrorKind {
             ErrorKind::Config => "CONFIG",
             ErrorKind::Unreachable => "UNREACHABLE",
             ErrorKind::Indeterminate => "INDETERMINATE",
+            ErrorKind::Busy => "BUSY",
             ErrorKind::NotBuilt => "NOT_BUILT",
             ErrorKind::Elsewhere => "ELSEWHERE",
         }

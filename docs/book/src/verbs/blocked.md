@@ -18,6 +18,8 @@ sd blocked -t bug -t task -p 0 -p 1 --limit 0 --json
   `blocks` dependency**. A `blocked` status on its own does not qualify: that
   is br's rule.
 - Closing the last open blocker takes a seed off the list.
+- Operations records and asks (`ops`, `ask`) are not backlog and are left
+  out unless `-t` names a type, as in `sd list`.
 - A cut-short page says so, in text and as `has_more` in `--json`.
 
 **`--json`**: br's envelope `{issues, total, limit, offset, has_more}`; each

@@ -4,6 +4,7 @@ Every document in this repository, and where it lives.
 
 | document | what it is |
 |---|---|
+| [Keep seeds small](getting-started.md#keep-seeds-small) | split-and-link guidance, comment fence and bounded reads |
 | `README.md` | the front page: what seeds is, and a first run |
 | `AGENTS.md`, `CLAUDE.md` | instructions for coding agents working in this repo |
 | `docs/book/src/task-managers.md` | one-shot GitHub Issues mappings, identity, conflict and credential contract |

@@ -16,11 +16,17 @@ use quipu::asof_share::{self, Manifest};
 use quipu::Store;
 use serde_json::Value as Json;
 use std::collections::BTreeSet;
+use std::path::Path;
 
 /// A replica that serves board reads only with verified, bounded freshness.
 /// No writable backend or mutable store is exposed.
 pub struct StreamBoard {
     backend: QuipuBackend,
+    /// A second connection to the replica's in-memory database, used only
+    /// to copy it to and from an image file page by page (the online backup
+    /// API). The image never passes through one buffer: SQLite refuses any
+    /// single allocation over about 2 GiB, which a full board exceeds.
+    image: rusqlite::Connection,
     applier: Applier,
     manifest: Manifest,
     bootstrapped: bool,
@@ -37,6 +43,88 @@ impl StreamBoard {
         expected: &SourceBinding,
         key: &str,
     ) -> Result<Self> {
+        let trust = Self::trust(graph, &manifest, expected, key)?;
+        let (store, image) = replica_db(None)?;
+        let mut applier = Applier::open(&store)?;
+        applier.require_signed_bootstrap(trust)?;
+        Ok(Self::assemble(
+            store, image, applier, graph, manifest, false,
+        ))
+    }
+
+    /// Resume a replica from a [`Self::snapshot`] image file instead of replaying
+    /// the bootstrap cut. The image's persisted admission must be this exact
+    /// operator pin (key, source, scope, policy and manifest hash), and its
+    /// committed cursor at or past the pinned cut's watermark; anything else
+    /// refuses, and the caller bootstraps from the pinned cut instead. The
+    /// stream then resumes from the image's committed cursor, and reads stay
+    /// refused until a fresh signed proof arrives, exactly as after bootstrap.
+    ///
+    /// The image is copied into memory page by page and opened read-only;
+    /// the caller has already checked that the file is trusted.
+    pub fn resume(
+        graph: &str,
+        manifest: Manifest,
+        expected: &SourceBinding,
+        key: &str,
+        image: &Path,
+    ) -> Result<Self> {
+        let trust = Self::trust(graph, &manifest, expected, key)?;
+        let (store, image) = replica_db(Some(image))
+            .map_err(|_| SdError::refused("replica snapshot is not a store image"))?;
+        let mut applier = Applier::open(&store)?;
+        applier
+            .require_signed_bootstrap(trust)
+            .map_err(|_| SdError::refused("replica snapshot is not this pinned bootstrap"))?;
+        let resumable = applier.progress().is_some_and(|p| {
+            p.source.store_id == manifest.source.store_id
+                && p.source.log_epoch == manifest.source.log_epoch
+                && p.source_tx >= manifest.watermark_tx
+        });
+        if !resumable {
+            return Err(SdError::refused(
+                "replica snapshot has no committed bootstrap",
+            ));
+        }
+        Ok(Self::assemble(store, image, applier, graph, manifest, true))
+    }
+
+    /// Write the committed replica as a store image for [`Self::resume`] to
+    /// `path`, an empty file the caller created and syncs: only a
+    /// bootstrapped replica, between frames. A chunked source transaction is
+    /// buffered outside the store until its commit barrier, so the image never
+    /// holds part of one; resuming replays it from the image's cursor.
+    ///
+    /// The copy is page by page (the online backup API), never one buffer,
+    /// so an image of any size can be written.
+    pub fn snapshot(&self, path: &Path) -> Result<()> {
+        if !self.bootstrapped {
+            return Err(SdError::refused("replica bootstrap is incomplete"));
+        }
+        let mut file = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(image_error)?;
+        // No journal or sync of its own: the file is new and private, and
+        // the caller syncs it before publishing it.
+        file.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;")
+            .map_err(image_error)?;
+        copy(&self.image, &mut file)
+    }
+
+    /// The committed source transaction this replica holds, if any.
+    pub fn applied_source_tx(&self) -> Option<i64> {
+        self.applier.progress().map(|p| p.source_tx)
+    }
+
+    /// Check the operator pin and build the applier's bootstrap trust.
+    fn trust(
+        graph: &str,
+        manifest: &Manifest,
+        expected: &SourceBinding,
+        key: &str,
+    ) -> Result<BootstrapTrust> {
         let mut graphs = vec![graph.to_owned(), vocab::ephemeral_graph(graph)];
         graphs.sort();
         let binding = SourceBinding {
@@ -68,8 +156,6 @@ impl StreamBoard {
                 "replica bootstrap binding or completeness mismatch",
             ));
         }
-        let store = Store::open_in_memory()?;
-        let mut applier = Applier::open(&store)?;
         // Signed bootstrap AND signed transaction bodies. The shared applier
         // checks each tx body's signature (session, store, epoch, scope,
         // frame sequence, source tx, records digest) only once bootstrap
@@ -77,28 +163,45 @@ impl StreamBoard {
         // apply unsigned or tampered bodies. Every field is the operator pin.
         let manifest_sha256 = format!(
             "sha256:{}",
-            super::attest::sha256_hex(&quipu::replica_manifest::manifest_bytes(&manifest)?)
+            super::attest::sha256_hex(&quipu::replica_manifest::manifest_bytes(manifest)?)
         );
-        applier.require_signed_bootstrap(BootstrapTrust {
+        Ok(BootstrapTrust {
             public_key_hex: key.to_owned(),
             source: Source {
-                store_id: binding.store_id.clone(),
-                log_epoch: binding.log_epoch.clone(),
+                store_id: binding.store_id,
+                log_epoch: binding.log_epoch,
             },
-            scope_digest: binding.scope_digest.clone(),
-            policy_digest: binding.policy_digest.clone(),
+            scope_digest: binding.scope_digest,
+            policy_digest: binding.policy_digest,
             manifest_sha256,
-        })?;
+        })
+    }
+
+    fn assemble(
+        store: Store,
+        image: rusqlite::Connection,
+        applier: Applier,
+        graph: &str,
+        manifest: Manifest,
+        bootstrapped: bool,
+    ) -> Self {
         let mut backend = QuipuBackend::read_only(store, graph);
         backend.set_read_observer(Some(super::list_spans::observe_backend));
-        Ok(Self {
+        // The manifest admits exactly the board graphs (checked above), so
+        // typed Directive links are outside this store.
+        backend.set_board_scope_only(true);
+        // Reads between two applied frames see one unchanged replica; memo
+        // its store-level answers (frames clear it through store_mut).
+        backend.set_read_memo(true);
+        Self {
             backend,
+            image,
             applier,
             manifest,
-            bootstrapped: false,
+            bootstrapped,
             #[cfg(unix)]
             debug_phases: false,
-        })
+        }
     }
 
     /// Feed an unchanged transport frame to the ONE shared applier.
@@ -263,6 +366,13 @@ impl StreamBoard {
         ))
     }
 
+    /// Drop the read memo, so the next read is cold (tests that measure
+    /// phases a warm read legitimately skips).
+    #[cfg(test)]
+    pub(crate) fn drop_read_memo(&mut self) {
+        let _ = self.backend.store_mut();
+    }
+
     #[cfg(unix)]
     pub(super) fn debug_phases(&mut self, enabled: bool) {
         self.debug_phases = enabled;
@@ -287,6 +397,7 @@ impl StreamBoard {
         } else {
             self.progress(now_ms, max_ms)?
         };
+        self.backend.sync_read_memo()?;
         let value = render(&mut self.backend, progress.local_tx)?;
         Ok((value, progress, bound))
     }
@@ -297,6 +408,7 @@ impl StreamBoard {
         // No applier write can interleave this borrow. The proven committed
         // cut is the head, so scoped current-state reads preserve that cut
         // without loading comment history through a temporal snapshot.
+        self.backend.sync_read_memo()?;
         let value = engine::list(&self.backend, request, None)?;
         Ok(Projected {
             value,
@@ -314,6 +426,7 @@ impl StreamBoard {
         max_ms: u64,
     ) -> Result<Projected<Page>> {
         let (progress, bound) = self.progress(now_ms, max_ms)?;
+        self.backend.sync_read_memo()?;
         let value = engine::ready(&self.backend, ctx, request, Some(progress.local_tx))?;
         Ok(Projected {
             value,
@@ -321,4 +434,55 @@ impl StreamBoard {
             bounded_freshness_ms: Some(bound),
         })
     }
+}
+
+/// Pages copied per backup step: big enough to keep the copy fast, small
+/// enough that no step needs much memory.
+const COPY_PAGES: std::os::raw::c_int = 1024;
+
+/// A new replica database: an in-memory store with a second connection to
+/// the same database for image copies. With `image`, the database is filled
+/// from that file before the store opens it, so the store initializes the
+/// image exactly as it would a deserialized one.
+///
+/// The database is a named in-memory database with a shared cache, unique to
+/// this process and call. It holds no file and lives as long as either
+/// connection; unlike a `memdb` image, its pages are allocated one by one.
+fn replica_db(image: Option<&Path>) -> Result<(Store, rusqlite::Connection)> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let uri = format!(
+        "file:sd-replica-{}-{n}?mode=memory&cache=shared",
+        std::process::id()
+    );
+    let mut copies = rusqlite::Connection::open_with_flags(
+        &uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(image_error)?;
+    if let Some(path) = image {
+        let source = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(image_error)?;
+        copy(&source, &mut copies)?;
+    }
+    let store = Store::open(&uri)?;
+    Ok((store, copies))
+}
+
+/// Copy one whole database into another, a bounded number of pages per step.
+fn copy(from: &rusqlite::Connection, to: &mut rusqlite::Connection) -> Result<()> {
+    rusqlite::backup::Backup::new(from, to)
+        .and_then(|b| b.run_to_completion(COPY_PAGES, std::time::Duration::ZERO, None))
+        .map_err(image_error)
+}
+
+/// The same failure a store error is (`quipu: sqlite error: ...`).
+fn image_error(e: rusqlite::Error) -> SdError {
+    quipu::Error::from(e).into()
 }

@@ -399,6 +399,32 @@ impl RemoteBackend {
         Ok(facts)
     }
 
+    /// A current, exact read using the same graph and bounds as move verification.
+    pub(crate) fn operations_record(&self, id: &str) -> Result<crate::model::Snapshot> {
+        #[cfg(unix)]
+        if self.graph_sets.is_some() {
+            return Err(SdError::refused(
+                "operations log unavailable for graph sets",
+            ));
+        }
+        let facts = self.family_facts(&vocab::operations_graph(&self.graph), &[id.to_owned()])?;
+        if facts.is_empty() {
+            return Err(SdError::not_found(id));
+        }
+        let snapshot = crate::model::Snapshot::from_subjects(&facts);
+        if !facts.contains_key(&vocab::item_iri(id))
+            || snapshot.seeds.len() != 1
+            || !snapshot.seeds.contains_key(id)
+            || snapshot.comments.len() + 1 != facts.len()
+            || snapshot.comments.iter().any(|c| c.seed != id)
+        {
+            return Err(SdError::failed(
+                "operations-log record or comments incomplete",
+            ));
+        }
+        Ok(snapshot)
+    }
+
     pub fn operations_log_ids(&self, ids: &[String]) -> Result<Vec<String>> {
         let facts = self.family_facts(&vocab::operations_graph(&self.graph), ids)?;
         Ok(ids

@@ -847,7 +847,7 @@ fn matching_snapshot(b: &dyn Backend, f: &CompiledFilter, q: &SeedQuery) -> Resu
     }
 }
 
-fn view(snap: &Snapshot, id: &str) -> Result<SeedView> {
+pub(crate) fn view(snap: &Snapshot, id: &str) -> Result<SeedView> {
     let seed = snap.get(id)?.clone();
     let dependencies = seed
         .dependencies()
@@ -1115,6 +1115,11 @@ pub struct Page {
     /// For each seed on the page, how many seeds declare any dependency on it
     /// (br's `dependent_count`: blocks, parent-child, related, discovered-from).
     pub dependent_counts: BTreeMap<String, usize>,
+    /// The directive tiebreak used label and parent evidence only, because
+    /// typed operator Directive links were UNKNOWN. Ready only.
+    pub directive_partial: bool,
+    /// Age in seconds of typed Directive links from a cached side-read.
+    pub directive_typed_age_s: Option<u64>,
 }
 
 /// `sd list`, as of `at`.
@@ -1248,6 +1253,8 @@ fn page_at_counted(
         limit,
         offset,
         dependent_counts,
+        directive_partial: false,
+        directive_typed_age_s: None,
     }
 }
 
@@ -1525,6 +1532,8 @@ pub fn stale(
             }
         })
         .filter(|s| s.updated_at.as_str() <= cutoff.as_str())
+        // Machine records (`ops`) and asks are never stale backlog.
+        .filter(|s| s.is_board_work())
         .cloned()
         .collect();
     seeds.sort_by(|a, b| (&a.updated_at, &a.id).cmp(&(&b.updated_at, &b.id)));
@@ -2124,6 +2133,20 @@ pub fn history(b: &dyn Backend, id: &str) -> Result<Vec<HistoryEntry>> {
     // A disappearance/recreation can break the monotonic revision assumption
     // used by galloping. Refuse an observed gap or a stale terminal version
     // instead of publishing a partial history as every version.
+    //
+    // An earliest readable version above revision 1 is named in the details:
+    // on a routed owner it is a seed migrated at cutover, whose earlier
+    // versions are in the legacy store, and the caller refuses accordingly.
+    if let Some(first) = out.first().filter(|entry| entry.seed.revision > 1) {
+        return Err(SdError::failed(
+            "history cannot prove continuous version coverage; revision gap or stale terminal version",
+        )
+        .with_details(serde_json::json!({
+            "code": "history_earliest_version_not_initial",
+            "earliest_revision": first.seed.revision,
+            "earliest_tx": first.tx,
+        })));
+    }
     if out.first().is_none_or(|entry| entry.seed.revision != 1)
         || out
             .windows(2)
@@ -2416,6 +2439,8 @@ pub fn blocked(b: &dyn Backend, req: &BlockedReq, at: Option<u64>) -> Result<Blo
         .seeds
         .values()
         .filter(|s| s.status != "closed" && !s.is_tombstone())
+        // Machine records leave the backlog unless a type is named, as in `list`.
+        .filter(|s| !types.is_empty() || s.is_board_work())
     {
         let mut blockers = snap.open_blockers(s);
         let lapsed = req
@@ -2611,9 +2636,15 @@ pub fn ready(b: &dyn Backend, ctx: &Ctx, req: &ReadyReq, at: Option<u64>) -> Res
         "oldest" => sort_seeds(&mut seeds, Some("created"))?,
         _ => sort_seeds(&mut seeds, Some(sort))?,
     }
+    let mut directive_partial = false;
+    let mut directive_typed_age_s = None;
     if at.is_none() && sort == "priority,rank" {
         // One advisory read before pagination. Any error preserves ordinary order.
         if let Ok(Some(evidence)) = b.directive_rank_evidence() {
+            // Known label evidence is never dropped; typed-only seeds keep
+            // ordinary order, and the page says the ordering is partial.
+            directive_partial = evidence.typed_unknown;
+            directive_typed_age_s = evidence.typed_age_s;
             let linked: BTreeSet<String> = seeds
                 .iter()
                 .filter(|s| evidence.linked(&s.id, &snap))
@@ -2646,6 +2677,8 @@ pub fn ready(b: &dyn Backend, ctx: &Ctx, req: &ReadyReq, at: Option<u64>) -> Res
     if let Some(counts) = counts {
         page.dependent_counts = counts;
     }
+    page.directive_partial = directive_partial;
+    page.directive_typed_age_s = directive_typed_age_s;
     Ok(page)
 }
 

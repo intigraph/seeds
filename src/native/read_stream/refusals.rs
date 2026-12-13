@@ -109,6 +109,10 @@ mod tests {
                 "local transport or pinned input unavailable",
                 "transport_unavailable",
             ),
+            (
+                "push read UNKNOWN: local transport or pinned input unavailable: snapshot parent",
+                "transport_unavailable",
+            ),
             ("invalid bounded protocol input", "protocol_invalid"),
             ("replica bootstrap is incomplete", "replica_unavailable"),
             ("unclassified engine error", "read_refused"),

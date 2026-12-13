@@ -4725,11 +4725,16 @@ mod vocabulary_check_tests {
             "quipu read not started (busy): quipu /query is busy (HTTP 429) after 1 retry; retry after 2s: {}",
             "quipu read not started (busy): quipu /query is busy (HTTP 408); retry after 2s (after 1 retries): query timed out",
         ] {
-            let (r, calls, slept) = run(vec![Err(SdError::failed(message))]);
+            let busy = SdError::new(crate::error::ErrorKind::Busy, message)
+                .with_details(serde_json::json!({"code": "read_not_started", "retry_after_ms": 2000}));
+            let (r, calls, slept) = run(vec![Err(busy)]);
             let e = r.unwrap_err();
             assert_eq!((calls, slept.len()), (1, 0), "{message}");
             assert!(e.message.contains("quipu is busy and did not start"), "{}", e.message);
             assert!(!e.message.contains("timed out twice"), "{}", e.message);
+            // The gate rewords the message but keeps the class: exit 9.
+            assert_eq!(e.kind, crate::error::ErrorKind::Busy);
+            assert!(remote::is_query_busy(&e), "{e:?}");
         }
     }
 

@@ -99,6 +99,12 @@ fn operation_id() -> Option<String> {
 }
 
 fn category(code: i32, error: &Value) -> &'static str {
+    // Busy first: a read quipu shed (429, or a background 408/503 with
+    // Retry-After) carries its http_status, but it is BUSY (exit 9), never
+    // TRANSPORT or TIMEOUT. Nothing started, so it must not be narrowed.
+    if code == 9 || error["code"] == "BUSY" {
+        return "BUSY";
+    }
     if error["details"]["category"] == "MISSING_INPUT" {
         return "MISSING_INPUT";
     }
@@ -266,5 +272,27 @@ mod tests {
         }
         assert_eq!(category(8, &Value::Null), "INDETERMINATE");
         assert_eq!(category(9, &Value::Null), "BUSY");
+    }
+
+    /// A shed read keeps its http_status in details, and is still BUSY:
+    /// neither TRANSPORT (429) nor TIMEOUT (a background 408 with
+    /// Retry-After), whichever of the exit code or the JSON code says so.
+    #[test]
+    fn a_shed_read_is_busy_whatever_its_http_status() {
+        for status in [429, 408, 503] {
+            let error = json!({
+                "code": "BUSY",
+                "details": {"code": "read_not_started", "http_status": status, "retry_after_ms": 2000},
+            });
+            assert_eq!(category(9, &error), "BUSY", "{status}");
+            assert_eq!(category(1, &error), "BUSY", "JSON code alone: {status}");
+            let no_code = json!({"details": {"http_status": status}});
+            assert_eq!(category(9, &no_code), "BUSY", "exit code alone: {status}");
+        }
+        // A plain 408 that is not busy stays TIMEOUT.
+        assert_eq!(
+            category(1, &json!({"code":"FAILED","details":{"http_status":408}})),
+            "TIMEOUT"
+        );
     }
 }

@@ -31,9 +31,12 @@ pub enum ErrorKind {
     /// a read-back could not confirm the write. It may yet land. Check before
     /// doing anything else; a blind retry can duplicate it.
     Indeterminate,
-    /// A local dependency is starting and cannot answer yet (the push-read
-    /// reader replaying its bootstrap). Nothing was read or written; retry
-    /// after the `retry_after_ms` the error details carry.
+    /// A read could not start yet: a local dependency is starting (the
+    /// push-read reader replaying its bootstrap, `details.code`
+    /// `reader_starting`), or quipu shed the read before starting it and
+    /// still did after one retry (`details.code` `read_not_started`).
+    /// Nothing was read or written; retry after the `retry_after_ms` the
+    /// error details carry, and never ask again for less.
     Busy,
     /// A configured capability exists in the design but is not built yet.
     NotBuilt,
@@ -86,7 +89,7 @@ impl ErrorKind {
             ErrorKind::Config => "the configuration is contradictory or unreadable",
             ErrorKind::Unreachable => "the configured quipu server could not be reached; sd never falls back to a local store",
             ErrorKind::Indeterminate => "a write's outcome is unknown (response lost, read-back unconfirmed); check before anything else",
-            ErrorKind::Busy => "a local dependency is starting (the push-read reader's bootstrap); nothing was read or written, retry after error.details.retry_after_ms",
+            ErrorKind::Busy => "a read could not start yet: a local dependency is starting (details.code reader_starting) or quipu shed it (details.code read_not_started); nothing was read or written, retry after error.details.retry_after_ms",
             ErrorKind::NotBuilt => "a capability that exists in the design but not in this build",
             ErrorKind::Elsewhere => "a br verb whose capability lives in another tool of the stack; the message says where",
         }

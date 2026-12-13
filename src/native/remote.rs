@@ -486,9 +486,20 @@ fn is_query_refusal(e: &SdError) -> bool {
 /// already said it is full. Callers surface it; none asks again.
 const QUERY_BUSY: &str = "quipu read not started (busy)";
 
-/// Whether a read failed because quipu was busy and never started it.
+/// `details.code` of a read quipu shed before starting it, beside the local
+/// reader's `reader_starting`: both are [`ErrorKind::Busy`] (exit 9).
+pub(crate) const READ_NOT_STARTED: &str = "read_not_started";
+
+/// Whether a read failed because quipu was busy and never started it. Keyed
+/// on the machine-readable kind and `details.code`, never on the message, so
+/// a caller that rewords or wraps the message keeps the class.
 pub(crate) fn is_query_busy(e: &SdError) -> bool {
-    e.message.starts_with(QUERY_BUSY)
+    e.kind == ErrorKind::Busy
+        && e.details
+            .as_ref()
+            .and_then(|d| d.get("code"))
+            .and_then(Json::as_str)
+            == Some(READ_NOT_STARTED)
 }
 
 /// The most a single HTTP 429 `Retry-After` makes a read wait.
@@ -591,8 +602,13 @@ fn busy_error(what: &str, response: ureq::Response) -> SdError {
             wait.as_secs()
         )
     };
-    SdError::failed(message)
-        .with_details(json!({"http_status": code, "retry_after_s": wait.as_secs()}))
+    SdError::new(ErrorKind::Busy, message).with_details(json!({
+        "code": READ_NOT_STARTED,
+        "retryable": true,
+        "http_status": code,
+        "retry_after_s": wait.as_secs(),
+        "retry_after_ms": u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+    }))
 }
 
 /// [`status_error`] for a read: a 429 that outlasted its retries is
@@ -5014,10 +5030,42 @@ mod tests {
         assert!(is_query_busy(&e), "{}", e.message);
         assert!(!is_query_timeout(&e), "{}", e.message);
         assert!(!is_query_refusal(&e), "{}", e.message);
+        // Machine-readable: the Busy kind (exit 9) and its details.code,
+        // so no caller has to match the message.
+        assert_eq!(e.kind, ErrorKind::Busy, "{}", e.message);
+        assert_eq!(e.kind.exit_code(), 9);
         assert_eq!(
             e.details,
-            Some(json!({"http_status": 429, "retry_after_s": 1}))
+            Some(json!({
+                "code": "read_not_started",
+                "retryable": true,
+                "http_status": 429,
+                "retry_after_s": 1,
+                "retry_after_ms": 1000,
+            }))
         );
+    }
+
+    /// The busy class is the kind plus details.code, not the wording: a
+    /// rewrapped message stays busy, and a FAILED error that merely quotes
+    /// the old prefix is not busy.
+    #[test]
+    fn busy_is_classified_by_kind_and_code_not_by_message() {
+        let busy = SdError::new(ErrorKind::Busy, "reworded by a caller")
+            .with_details(json!({"code": READ_NOT_STARTED, "retry_after_ms": 2000}));
+        assert!(is_query_busy(&busy));
+        let quoted = SdError::failed(format!("{QUERY_BUSY}: quoted, not shed"));
+        assert!(!is_query_busy(&quoted));
+        let reader = SdError::new(ErrorKind::Busy, "push read BUSY")
+            .with_details(json!({"code": "reader_starting"}));
+        assert!(
+            !is_query_busy(&reader),
+            "the local reader is not a shed read"
+        );
+        let bare = SdError::new(ErrorKind::Busy, QUERY_BUSY);
+        assert!(!is_query_busy(&bare), "no details, no class");
+        let failed = SdError::failed("not busy").with_details(json!({"code": READ_NOT_STARTED}));
+        assert!(!is_query_busy(&failed), "the kind is part of the class");
     }
 
     #[test]

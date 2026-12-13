@@ -964,17 +964,22 @@ impl Backend for QuipuBackend {
         // oracle below reapplies every filter to the hydrated union.
         let (statuses, other_statuses) = hidden_kind_statuses(req);
         let mut subjects = BTreeSet::new();
-        for kind in ["ask", "ops"] {
-            let query = crate::backend::SeedQuery {
-                issue_type: Some(kind.into()),
-                statuses: statuses.clone(),
-                other_statuses,
-                ..Default::default()
-            };
-            let pattern = vocab::seed_query_pattern(&query)
-                .ok_or_else(|| SdError::failed("hidden kind has no query pattern"))?;
-            for graph in [&self.graph_iri, &vocab::ephemeral_graph(&self.graph_iri)] {
-                subjects.extend(self.subjects_matching(graph, &pattern)?);
+        let mut query = crate::backend::SeedQuery {
+            statuses,
+            other_statuses,
+            ..Default::default()
+        };
+        for graph in [&self.graph_iri, &vocab::ephemeral_graph(&self.graph_iri)] {
+            if self.store.attachments().is_empty() {
+                subjects.extend(self.indexed_subjects(graph, &query, true)?);
+            } else {
+                // Attached stores need the query engine's cross-file view.
+                for kind in ["ask", "ops"] {
+                    query.issue_type = Some(kind.into());
+                    let pattern = vocab::seed_query_pattern(&query)
+                        .ok_or_else(|| SdError::failed("hidden kind has no query pattern"))?;
+                    subjects.extend(self.subjects_matching(graph, &pattern)?);
+                }
             }
         }
         let mut snap = self.snapshot_of(&subjects)?;

@@ -107,3 +107,28 @@ fn a_writable_backend_never_memoizes() {
     let req = ListReq::default();
     assert_eq!(engine::list(&w, &req, None).unwrap().issues.len(), 2);
 }
+
+#[test]
+fn footer_selection_cannot_replace_an_ordinary_selection_with_the_same_statuses() {
+    use seeds::backend::{Backend, SeedQuery};
+    use seeds::engine::HiddenKindReq;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.db");
+    let path = path.to_str().unwrap();
+    create(path, "visible");
+
+    let mut reader = QuipuBackend::read_only(Store::open(path).unwrap(), GRAPH);
+    reader.set_read_memo(true);
+    reader.sync_read_memo().unwrap();
+    let footer = HiddenKindReq::List(ListReq {
+        all: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        engine::hidden_kind_count(&reader, &footer, None).unwrap(),
+        0
+    );
+    let ordinary = reader.snapshot_where(&SeedQuery::default()).unwrap();
+    assert_eq!(ordinary.seeds.len(), 1);
+}

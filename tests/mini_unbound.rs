@@ -253,6 +253,7 @@ fn unbound_mini_refuses_merge_live_mode_and_mismatched_descriptors() {
 fn a_graph_outside_the_unbound_members_refuses() {
     let f = Fixture::new();
     let head = f.head();
+    let home_before = std::fs::read(&f.home).unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_sd"))
         .args(["--mini", f.mini.to_str().unwrap()])
         .args(["--mini-descriptor", f.descriptor.to_str().unwrap()])
@@ -274,4 +275,9 @@ fn a_graph_outside_the_unbound_members_refuses() {
         .unwrap();
     assert!(!o.status.success());
     assert_eq!(f.head(), head, "writes NONE");
+    assert_eq!(
+        std::fs::read(&f.home).unwrap(),
+        home_before,
+        "home untouched"
+    );
 }

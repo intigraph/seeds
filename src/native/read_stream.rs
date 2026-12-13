@@ -30,6 +30,7 @@ use std::{
 pub(super) mod debug_phases;
 mod freshness_metrics;
 mod query_scope;
+mod query_terms;
 mod refusals;
 mod snapshot;
 mod spans;
@@ -394,6 +395,7 @@ fn read_diagnostic(
 ) -> Result<Outcome> {
     let mut diagnostic = debug_phases::Client::new(enabled);
     let c = Config::load(path, cfg)?;
+    let mut version = 1;
     let args = match &cli.command {
         Command::List(a) => serde_json::to_value(a),
         Command::Ready(a) => serde_json::to_value(a),
@@ -405,7 +407,8 @@ fn read_diagnostic(
             if bytes.len() > 60 * 1024 {
                 return Err(unknown("query input exceeds budget"));
             }
-            let args: QueryArgs = decode(&bytes)?;
+            let args = query_terms::parse(&bytes)?;
+            version = args.version();
             serde_json::to_value(args)
         }
         _ => return Err(unknown("operation is not a board read")),
@@ -434,7 +437,7 @@ fn read_diagnostic(
         send(
             &mut stream,
             &Request {
-                version: 1,
+                version,
                 primary_url: c.primary_url.clone(),
                 graph: c.graph.clone(),
                 principal: c.principal.clone(),
@@ -470,7 +473,7 @@ fn read_diagnostic(
         let result = (|| {
             let mut reply = reply.map_err(|reason| relayed_refusal(&reason))?;
             let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if reply.version != 1
+            if reply.version != version
         || reply.primary_url != c.primary_url
         || reply.graph != c.graph
         || reply.principal != c.principal
@@ -482,6 +485,9 @@ fn read_diagnostic(
         || reply.held_ms > elapsed.saturating_add(2)
             {
                 return Err(unknown("IPC binding or end-to-end freshness mismatch"));
+            }
+            if version == 2 {
+                query_terms::validate(&reply.result.stdout)?;
             }
             let end_to_end = end_to_end_ms(reply.bound_ms, reply.held_ms, elapsed);
             if end_to_end > c.max_freshness_ms {
@@ -549,7 +555,7 @@ fn render(
     request: Request,
     now: u64,
 ) -> Result<Reply> {
-    if request.version != 1
+    if !(request.version == 1 || (request.version == 2 && request.command == "read-stream-query"))
         || request.primary_url != c.primary_url
         || request.graph != c.graph
         || request.principal != c.principal
@@ -561,12 +567,15 @@ fn render(
         return Err(unknown("read request differs from admitted binding"));
     }
     if request.command == "read-stream-query" {
-        let args: QueryArgs = decode(&encode(&request.args)?)?;
+        let args = query_terms::parse(&encode(&request.args)?)?;
+        if request.version != args.version() {
+            return Err(unknown("projection query version mismatch"));
+        }
         let (value, p, bound) = board.read(now, request.max_ms, |backend, tx| {
-            query_scope::evaluate(backend, &c.graph, tx, &args.query)
+            args.render(backend, &c.graph, tx)
         })?;
         return Ok(Reply {
-            version: 1,
+            version: request.version,
             primary_url: c.primary_url.clone(),
             graph: c.graph.clone(),
             principal: c.principal.clone(),
@@ -579,8 +588,7 @@ fn render(
             bound_ms: bound,
             held_ms: 0,
             result: Outcome {
-                stdout: serde_json::to_string(&value)
-                    .map_err(|_| unknown("query encoding failed"))?,
+                stdout: value,
                 stderr: String::new(),
                 code: 0,
             },

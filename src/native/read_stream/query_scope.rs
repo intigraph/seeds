@@ -98,6 +98,15 @@ pub(super) fn evaluate(
     tx: u64,
     text: &str,
 ) -> Result<Value> {
+    evaluate_at(backend, text, admitted_cut(backend, graph, tx, text)?)
+}
+
+pub(super) fn admitted_cut(
+    backend: &crate::quipu_backend::QuipuBackend,
+    graph: &str,
+    tx: u64,
+    text: &str,
+) -> Result<Option<i64>> {
     if text.len() > 60 * 1024 {
         return Err(unknown("query byte budget exceeded"));
     }
@@ -140,7 +149,18 @@ pub(super) fn evaluate(
         AS_OF_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(cut)
     };
-    evaluate_at(backend, text, as_of_tx)
+    Ok(as_of_tx)
+}
+
+pub(super) fn context(as_of_tx: Option<i64>) -> quipu::sparql::TemporalContext {
+    quipu::sparql::TemporalContext {
+        as_of_tx,
+        deadline: Some(quipu::time::Deadline::after_millis(
+            super::QUERY_DEADLINE_MS,
+        )),
+        row_cap: Some(10_000),
+        ..Default::default()
+    }
 }
 
 /// The scoped read with an explicit temporal choice; `evaluate` decides it.
@@ -149,14 +169,7 @@ fn evaluate_at(
     text: &str,
     as_of_tx: Option<i64>,
 ) -> Result<Value> {
-    let ctx = quipu::sparql::TemporalContext {
-        as_of_tx,
-        deadline: Some(quipu::time::Deadline::after_millis(
-            super::QUERY_DEADLINE_MS,
-        )),
-        row_cap: Some(10_000),
-        ..Default::default()
-    };
+    let ctx = context(as_of_tx);
     let store = backend.store();
     match quipu::sparql::query_temporal(store, text, &ctx)? {
         quipu::sparql::QueryResult::Ask(value) => Ok(json!({"result": value})),

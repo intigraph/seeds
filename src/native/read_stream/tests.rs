@@ -2221,3 +2221,99 @@ fn snapshot_refresh_waits_for_applied_frames_and_the_interval() {
     use quipu::applier::Outcome as O;
     assert!(!snapshot::ends_lineage(&O::Buffered { source_tx: 1 }));
 }
+
+#[test]
+fn strict_query_requires_matching_versions_and_preserves_the_legacy_reply() {
+    let mut f = Fixture::new();
+    f.prove(1, 10);
+    let text = r#"SELECT ?iri ?literal WHERE { VALUES (?iri ?literal) { (<https://schema.org/name> "https://schema.org/name") } }"#;
+    let primary_url = f.config.primary_url.clone();
+    let principal = f.config.principal.clone();
+    let request = |version, args| Request {
+        version,
+        primary_url: primary_url.clone(),
+        graph: GRAPH.into(),
+        principal: principal.clone(),
+        command: "read-stream-query".into(),
+        args,
+        json: true,
+        format: None,
+        actor: "reader".into(),
+        now: context().now,
+        max_ms: 5000,
+        park_ms: None,
+        typed_directive: None,
+        debug_phases: false,
+        diagnostic: None,
+    };
+    let legacy = json!({"query":text});
+    let typed = json!({"query":text,"term_format":"rdf-terms-v2"});
+    let before = render(
+        &mut f.board,
+        &f.config,
+        &f.cfg,
+        request(1, legacy.clone()),
+        11,
+    )
+    .unwrap();
+    for bad in [
+        request(1, typed.clone()),
+        request(2, legacy.clone()),
+        request(2, json!({"query":text,"term_format":"unknown"})),
+        request(
+            2,
+            json!({"query":text,"term_format":"rdf-terms-v2","profile":true}),
+        ),
+        request(
+            2,
+            json!({"query":"ASK { ?s ?p ?o }","term_format":"rdf-terms-v2"}),
+        ),
+    ] {
+        assert!(render(&mut f.board, &f.config, &f.cfg, bad, 11).is_err());
+    }
+    let reply = render(&mut f.board, &f.config, &f.cfg, request(2, typed), 11).unwrap();
+    assert_eq!(reply.version, 2);
+    query_terms::validate(&reply.result.stdout).unwrap();
+    let result: Value = decode(reply.result.stdout.as_bytes()).unwrap();
+    let row = &result["rows"][0];
+    assert_eq!(row["iri"]["type"], "uri");
+    assert_eq!(row["literal"]["type"], "literal");
+    assert_eq!(row["iri"]["value"], row["literal"]["value"]);
+    let after = render(&mut f.board, &f.config, &f.cfg, request(1, legacy), 11).unwrap();
+    assert_eq!(after.version, 1);
+    assert_eq!(before.result.stdout, after.result.stdout);
+}
+
+#[test]
+fn strict_projection_rejects_incomplete_or_malformed_cells() {
+    let contract = quipu::rdf_terms_v2::CONTRACT;
+    let select = |row: Value| {
+        json!({"contract":contract,"result_kind":"select","count":2,
+        "columns":["x"],"rows":[row,row],"truncated":false})
+        .to_string()
+    };
+    for cell in [
+        json!(null),
+        json!({"type":"bnode","value":"b1"}),
+        json!({"type":"literal","value":"hello","xml:lang":"en","datatype":"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"}),
+        json!({"type":"literal","value":"not-a-number","datatype":"http://www.w3.org/2001/XMLSchema#integer"}),
+    ] {
+        query_terms::validate(&select(json!({"x":cell}))).unwrap();
+    }
+    for row in [
+        json!({}),
+        json!({"x":null,"extra":null}),
+        json!({"x":"urn:item"}),
+        json!({"x":{"type":"uri","value":"not an iri"}}),
+        json!({"x":{"type":"literal","value":"x"}}),
+        json!({"x":{"type":"literal","value":"x","datatype":"urn:type","xml:lang":null}}),
+        json!({"x":{"type":"bnode","value":"b1","datatype":"urn:type"}}),
+    ] {
+        assert!(query_terms::validate(&select(row)).is_err());
+    }
+    query_terms::validate(
+        &json!({"contract":contract,"result_kind":"ask","result":false}).to_string(),
+    )
+    .unwrap();
+    assert!(query_terms::validate(r#"{"result":false}"#).is_err());
+}

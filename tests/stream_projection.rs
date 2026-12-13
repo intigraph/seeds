@@ -408,7 +408,8 @@ fn a_restart_resumes_its_snapshot_and_tails_the_stream_from_its_cursor() {
     t.prove(1, 1, 2);
     retitle(&mut t, "after");
     t.prove(2, 3, 4);
-    let image = t.replica.snapshot(<[u8]>::to_vec).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_of(&t.replica, dir.path());
     let cursor = t.replica.stream_request().unwrap().since;
     // A change the image does not hold: the resumed stream must deliver it.
     retitle(&mut t, "later");
@@ -443,26 +444,108 @@ fn a_restart_resumes_its_snapshot_and_tails_the_stream_from_its_cursor() {
 #[test]
 fn a_snapshot_resumes_only_under_its_own_pin_and_committed_bootstrap() {
     let t = Tree::new();
-    let image = t.replica.snapshot(<[u8]>::to_vec).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_of(&t.replica, dir.path());
     // Another stream key is another operator pin.
     let doc = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
     let other = quipu::signing::public_key_hex(&Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap());
     assert!(StreamBoard::resume(GRAPH, t.manifest.clone(), &t.binding, &other, &image).is_err());
     // Not a store image at all.
-    assert!(StreamBoard::resume(
-        GRAPH,
-        t.manifest.clone(),
-        &t.binding,
-        &t.public,
-        b"not a store"
-    )
-    .is_err());
+    let garbage = dir.path().join("garbage");
+    std::fs::write(&garbage, b"not a store").unwrap();
+    assert!(
+        StreamBoard::resume(GRAPH, t.manifest.clone(), &t.binding, &t.public, &garbage).is_err()
+    );
+    // A missing file is not an empty store.
+    let missing = dir.path().join("missing");
+    assert!(
+        StreamBoard::resume(GRAPH, t.manifest.clone(), &t.binding, &t.public, &missing).is_err()
+    );
+    assert!(!missing.exists());
     // An empty replica has no committed bootstrap to snapshot or resume.
     let empty = StreamBoard::empty(GRAPH, t.manifest.clone(), &t.binding, &t.public).unwrap();
-    assert!(empty.snapshot(<[u8]>::to_vec).is_err());
-    let blank = quipu::Store::open_in_memory()
-        .unwrap()
-        .serialize_db()
-        .unwrap();
+    let unwritten = dir.path().join("unwritten");
+    std::fs::write(&unwritten, b"").unwrap();
+    assert!(empty.snapshot(&unwritten).is_err());
+    let blank = dir.path().join("blank");
+    std::fs::write(
+        &blank,
+        quipu::Store::open_in_memory()
+            .unwrap()
+            .serialize_db()
+            .unwrap(),
+    )
+    .unwrap();
     assert!(StreamBoard::resume(GRAPH, t.manifest.clone(), &t.binding, &t.public, &blank).is_err());
+}
+
+/// The largest single SQLite allocation since the last call (process-wide).
+fn largest_allocation_since_last() -> i64 {
+    let (mut current, mut highest) = (0i64, 0i64);
+    // SAFETY: plain out-parameters; the status counters are thread-safe.
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_status64(
+            rusqlite::ffi::SQLITE_STATUS_MALLOC_SIZE,
+            &mut current,
+            &mut highest,
+            1,
+        )
+    };
+    assert_eq!(rc, rusqlite::ffi::SQLITE_OK);
+    highest
+}
+
+#[test]
+fn an_image_larger_than_one_allocation_writes_and_resumes_at_its_cursor() {
+    // SQLite refuses any single allocation over about 2 GiB, so a board
+    // image must never pass through one buffer. The same cap, lowered so the
+    // test stays small: no allocation during a write or a resume may reach
+    // CAP, though the image is many times larger.
+    const CAP: i64 = 1024 * 1024;
+    let t = Tree::new();
+    let dir = tempfile::tempdir().unwrap();
+    let small = image_of(&t.replica, dir.path());
+    let tx = t.replica.applied_source_tx();
+    // Grow the image past the cap with rows the board never reads.
+    let padding = rusqlite::Connection::open(&small).unwrap();
+    padding
+        .execute_batch(
+            "CREATE TABLE test_padding(b BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 256)
+             INSERT INTO test_padding SELECT randomblob(65536) FROM n;",
+        )
+        .unwrap();
+    drop(padding);
+    let len = std::fs::metadata(&small).unwrap().len() as i64;
+    assert!(len > 8 * CAP, "image {len} B");
+
+    // Control: the whole-image path allocates the image in one piece.
+    let bytes = std::fs::read(&small).unwrap();
+    largest_allocation_since_last();
+    drop(quipu::Store::open_from_bytes(&bytes).unwrap());
+    assert!(largest_allocation_since_last() >= len);
+    drop(bytes);
+
+    largest_allocation_since_last();
+    let resumed =
+        StreamBoard::resume(GRAPH, t.manifest.clone(), &t.binding, &t.public, &small).unwrap();
+    assert_eq!(resumed.applied_source_tx(), tx);
+    let again = dir.path().join("again.snapshot");
+    std::fs::write(&again, b"").unwrap();
+    resumed.snapshot(&again).unwrap();
+    drop(resumed);
+    let twice =
+        StreamBoard::resume(GRAPH, t.manifest.clone(), &t.binding, &t.public, &again).unwrap();
+    let largest = largest_allocation_since_last();
+    assert!(largest < CAP, "one allocation of {largest} B");
+    assert_eq!(twice.applied_source_tx(), tx);
+    assert!(std::fs::metadata(&again).unwrap().len() as i64 >= len);
+}
+
+/// The replica's image, written to a new file in `dir`.
+fn image_of(replica: &StreamBoard, dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("replica.snapshot");
+    std::fs::write(&path, b"").unwrap();
+    replica.snapshot(&path).unwrap();
+    path
 }

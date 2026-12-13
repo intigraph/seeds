@@ -2726,6 +2726,7 @@ dependencies = [
  "oxsdatatypes",
  "quipu-ai",
  "ring",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

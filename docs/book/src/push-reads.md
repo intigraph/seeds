@@ -69,7 +69,9 @@ the bootstrap completes. While it runs, it rewrites the file at most every 15
 minutes, and only after it has applied frames. Each write goes to a new private
 file with a unique temporary name, created exclusively, synced and then renamed
 over the old one. A failed write removes only that temporary file; no other
-file next to the image is ever removed. A restart opens that
+file next to the image is ever removed. A failed write is logged
+(`snapshot not written`) and never stops the reader: it keeps serving, the
+previous image stays, and the next write waits a full interval. A restart opens that
 image and resumes the signed stream from the image's own cursor. It replays the
 cut only when there is no usable image. Reads stay refused until a fresh signed
 proof arrives, just as after a bootstrap. The startup log line
@@ -87,8 +89,12 @@ deletes the image, so a restart never resumes a lineage the source has ended.
 Pinning a new cut therefore never needs the old image removed by hand. A
 chunked source transaction is buffered outside the store until its commit
 barrier, so no image holds part of one; the resumed stream replays it from the
-image's cursor. Loading an image briefly holds it twice in memory, once as file
-bytes and once as the store.
+image's cursor.
+
+The image is copied between the in-memory replica and the file page by page,
+with SQLite's online backup API, in both directions. It never passes through
+one buffer, so its size is not bounded by SQLite's limit on a single
+allocation (about 2 GiB), and loading it does not hold it twice in memory.
 
 `--check` always validates the pinned bootstrap and ignores the snapshot.
 

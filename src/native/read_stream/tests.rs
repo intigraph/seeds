@@ -1946,7 +1946,7 @@ fn no_temps(dir: &Path, case: &str) {
 }
 
 /// An image that writes cleanly but is not a store.
-fn not_a_store(_: &StreamBoard, file: &mut fs::File) -> Result<()> {
+fn not_a_store(_: &StreamBoard, _: &Path, file: &mut fs::File) -> Result<()> {
     file.write_all(b"written, not a store")
         .map_err(|e| SdError::refused(e.to_string()))
 }
@@ -2122,7 +2122,7 @@ fn a_failed_offline_write_publishes_nothing_and_removes_only_its_temp() {
     intact("verify failure");
     // A write error.
     let e = live
-        .write_offline_snapshot_with(&staged, |_, _| Err(SdError::refused("disk full")))
+        .write_offline_snapshot_with(&staged, |_, _, _| Err(SdError::refused("disk full")))
         .unwrap_err();
     assert!(e.message.contains("disk full"));
     assert!(!staged.exists());
@@ -2138,9 +2138,9 @@ fn a_failed_offline_write_publishes_nothing_and_removes_only_its_temp() {
     // A file that appears at the staged path after the check (a racing
     // writer) is never replaced: publication is link(), not rename().
     let raced = live
-        .write_offline_snapshot_with(&staged, |board, file| {
+        .write_offline_snapshot_with(&staged, |board, temp, _| {
             sentinel(&staged);
-            io(board.snapshot(|image| file.write_all(image))?)
+            board.snapshot(temp)
         })
         .unwrap_err();
     assert!(
@@ -2259,6 +2259,59 @@ fn snapshot_refresh_waits_for_applied_frames_and_the_interval() {
     );
     use quipu::applier::Outcome as O;
     assert!(!snapshot::ends_lineage(&O::Buffered { source_tx: 1 }));
+}
+
+#[test]
+fn a_failed_snapshot_write_is_not_fatal_to_the_serving_loop_or_startup() {
+    let mut fx = Fixture::new();
+    let dir = staging(&fx);
+    let every = snapshot::REFRESH_EVERY_MS;
+    // The image path names a non-empty directory: every write fails.
+    let path = dir.join("replica.snapshot");
+    fs::create_dir(&path).unwrap();
+    let kept = sentinel(&path.join("kept"));
+    let mut refresh = snapshot::Refresh::new(0);
+    assert_eq!(
+        snapshot::refresh_if_due(&fx.board, &path, &mut refresh, every),
+        None,
+        "nothing applied"
+    );
+    refresh.applied();
+    assert_eq!(
+        snapshot::refresh_if_due(&fx.board, &path, &mut refresh, every),
+        Some(false)
+    );
+    // The loop goes on: the board still holds its cursor, nothing at the path
+    // changed, no temporary is left, and the retry waits a full interval.
+    assert_eq!(
+        fx.board.applied_source_tx(),
+        fx.config.bootstrap().unwrap().applied_source_tx()
+    );
+    assert_eq!(fs::read(path.join("kept")).unwrap(), kept);
+    no_temps(&dir, "failed refresh");
+    refresh.applied();
+    assert_eq!(
+        snapshot::refresh_if_due(&fx.board, &path, &mut refresh, every * 2 - 1),
+        None
+    );
+    // Once the path is writable again, the next due write lands and resumes.
+    fs::remove_dir_all(&path).unwrap();
+    assert_eq!(
+        snapshot::refresh_if_due(&fx.board, &path, &mut refresh, every * 2),
+        Some(true)
+    );
+    let tx = fx.board.applied_source_tx().unwrap();
+    assert_eq!(fx.config.verify_image(&path, tx).unwrap(), tx);
+    // A starting reader whose image cannot be written still serves its cut.
+    let blocked = dir.join("blocked.snapshot");
+    fs::create_dir(&blocked).unwrap();
+    sentinel(&blocked.join("kept"));
+    fx.config.snapshot = Some(blocked.clone());
+    let (board, origin) = fx.config.startup_board().unwrap();
+    assert!(matches!(origin, snapshot::Origin::Bootstrap));
+    assert_eq!(board.applied_source_tx(), Some(tx));
+    assert!(fs::symlink_metadata(&blocked).unwrap().is_dir());
+    no_temps(&dir, "failed startup write");
 }
 
 #[test]

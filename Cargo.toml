@@ -31,7 +31,7 @@ default = ["native"]
 # Real projection parity is a separate released-server CI contract. Enabling
 # it requires SEEDS_TEST_PROJECTIONS_SERVER; missing fixtures fail the test.
 projection-contract-tests = ["native"]
-native = ["dep:spargebra", "dep:libc", "dep:url", "dep:clap", "dep:clap_complete", "dep:toml", "dep:ureq", "dep:ed25519-dalek", "dep:getrandom", "dep:base64", "dep:jiff", "dep:yaml-rust2", "shacl"]
+native = ["dep:spargebra", "dep:libc", "dep:url", "dep:rusqlite", "dep:clap", "dep:clap_complete", "dep:toml", "dep:ureq", "dep:ed25519-dalek", "dep:getrandom", "dep:base64", "dep:jiff", "dep:yaml-rust2", "shacl"]
 # Validate every write against the WorkItem shapes (camayoc's, plus the seeds
 # shape). quipu's SHACL engine is not part of quipu's own wasm32 gate, so the
 # wasm build leaves it out and says so rather than claiming a check it did not
@@ -59,6 +59,9 @@ toml = { version = "0.8", optional = true }
 # The shared-server backend (native only): quipu over HTTP.
 ureq = { version = "2", optional = true }
 url = { version = "2", optional = true }
+# Read-stream replica images (native only): copied page by page with SQLite's
+# online backup API, never through one buffer. The same rusqlite quipu links.
+rusqlite = { version = "0.40", features = ["backup"], optional = true }
 # Signed writes to quipu (native only): an Ed25519 key registered once with
 # `quipu attest`, a random nonce per write, base64url for the header.
 ed25519-dalek = { version = "2", optional = true }

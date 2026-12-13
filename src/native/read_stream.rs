@@ -1251,20 +1251,8 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                 }
             }
         }
-        if let Some(path) = c.snapshot.as_ref().filter(|_| refresh.due(now)) {
-            let started = Instant::now();
-            match snapshot::write(&board, path) {
-                Ok(()) => eprintln!(
-                    "sd read-stream: snapshot written ms={}",
-                    started.elapsed().as_millis()
-                ),
-                Err(e) => eprintln!(
-                    "sd read-stream: snapshot not written: {}",
-                    refusal_reason(&e.message)
-                ),
-            }
-            // A failed write retries at the next interval, not every pass.
-            refresh.written(now);
+        if let Some(path) = c.snapshot.as_ref() {
+            snapshot::refresh_if_due(&board, path, &mut refresh, now);
         }
         if now.saturating_sub(stats_at) >= STATS_EVERY_MS {
             stats_at = now;

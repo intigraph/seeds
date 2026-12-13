@@ -6116,6 +6116,42 @@ fn ops_records_are_visible_explicitly_but_never_backlog_or_ready_work() {
 }
 
 #[test]
+fn ops_records_never_enter_blocked_or_stale_backlog_views() {
+    let mut b = backend();
+    let blocker = mk(&mut b, "blocker", 1);
+    let task = mk(&mut b, "work", 2);
+    let ops = engine::create(
+        &mut b,
+        &ctx(3),
+        &CreateReq {
+            title: "machine operation".into(),
+            issue_type: Some("ops".into()),
+            ..CreateReq::default()
+        },
+    )
+    .unwrap()
+    .0
+    .id;
+    for id in [&task, &ops] {
+        engine::dep_add(&mut b, &ctx(4), id, &blocker, "blocks").unwrap();
+    }
+    let ids = |v: &[seeds::model::Seed]| v.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+    let page = engine::blocked(&b, &engine::BlockedReq::default(), None).unwrap();
+    assert_eq!(ids(&page.page.issues), [task.as_str()]);
+    assert_eq!(page.page.total, 1);
+    // Naming the type shows the operations log, as `list -t ops` does.
+    let explicit = engine::BlockedReq {
+        types: vec!["ops".into()],
+        ..engine::BlockedReq::default()
+    };
+    let page = engine::blocked(&b, &explicit, None).unwrap();
+    assert_eq!(ids(&page.page.issues), [ops.as_str()]);
+    let stale = engine::stale(&b, &ctx(9), 0, &[], None).unwrap();
+    assert!(!ids(&stale).contains(&ops));
+    assert!(ids(&stale).contains(&task));
+}
+
+#[test]
 fn overseer_ask_roundtrips_but_never_enters_the_board() {
     let mut b = backend();
     let work = mk(&mut b, "Implement the selected option", 1);

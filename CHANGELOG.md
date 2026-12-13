@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-12-13
+
+### Added
+
+- *(read-stream)* Refuse a staged snapshot that lags the live head (#489) ([8eed340](https://github.com/scbrown/seeds/commit/8eed340c4f79c7ebd2b0340e86dfbd13f19c8729))
+
 ## [0.42.1] - 2026-12-13
 
 ### Fixed

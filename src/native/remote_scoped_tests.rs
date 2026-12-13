@@ -1771,10 +1771,18 @@ fn the_capped_closed_window_read_is_exact_at_the_cap_and_none_past_it() {
     };
     let mut triples = String::new();
     for n in 0..4 {
-        triples += &closed(&vocab::item_iri(&format!("c-{n}")), &format!("c-{n}"), "2026-12-10T00:00:00Z");
+        triples += &closed(
+            &vocab::item_iri(&format!("c-{n}")),
+            &format!("c-{n}"),
+            "2026-12-10T00:00:00Z",
+        );
     }
     // An alias subject for c-0: the same id twice must count once.
-    triples += &closed("https://seeds.local/item/alias-of-c-0", "c-0", "2026-12-11T00:00:00Z");
+    triples += &closed(
+        "https://seeds.local/item/alias-of-c-0",
+        "c-0",
+        "2026-12-11T00:00:00Z",
+    );
     // Closed before the window: never counted.
     triples += &closed(&vocab::item_iri("old"), "old", "2026-10-01T00:00:00Z");
     remote
@@ -1789,13 +1797,27 @@ fn the_capped_closed_window_read_is_exact_at_the_cap_and_none_past_it() {
     let all = remote.closed_since_ids(since).unwrap().unwrap();
     assert_eq!(all.len(), 4, "{all:?}");
     // At or above the size: exactly the uncapped answer.
-    assert_eq!(remote.closed_since_ids_capped(since, 4).unwrap(), Some(all.clone()));
-    assert_eq!(remote.closed_since_ids_capped(since, 40).unwrap(), Some(all));
+    assert_eq!(
+        remote.closed_since_ids_capped(since, 4).unwrap(),
+        Some(all.clone())
+    );
+    assert_eq!(
+        remote.closed_since_ids_capped(since, 40).unwrap(),
+        Some(all)
+    );
     // Below it: None, even though the alias makes five rows for four ids.
     assert_eq!(remote.closed_since_ids_capped(since, 3).unwrap(), None);
-    assert!(remote.snapshot_closed_since_capped(since, 3).unwrap().is_none());
+    assert!(remote
+        .snapshot_closed_since_capped(since, 3)
+        .unwrap()
+        .is_none());
     assert_eq!(
-        remote.snapshot_closed_since_capped(since, 4).unwrap().unwrap().seeds.len(),
+        remote
+            .snapshot_closed_since_capped(since, 4)
+            .unwrap()
+            .unwrap()
+            .seeds
+            .len(),
         4
     );
 }

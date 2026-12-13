@@ -135,6 +135,24 @@ checks descend into EXISTS, filters, ordering and aggregates. Query time and
 intermediate rows are bounded; a budget failure refuses rather than returning
 a truncated empty answer. JSON results retain full term values.
 
+### Opt into RDF terms
+
+A query alone keeps the legacy IPC v1 representation. To request v2, include
+`"term_format":"rdf-terms-v2"` beside `query`. The reader returns the
+`quipu.query/rdf-terms-v2` contract within the existing proof envelope.
+SELECT rows include every declared column, with null for unbound cells.
+URI and blank node cells have a type and value. Literal cells also carry
+a datatype and language literals carry `xml:lang`. Blank node labels are
+local to the response. ASK returns a boolean result. The maximum v2 result
+size is 1 MiB and the row limit is 10,000.
+
+Upgrade the reader and CLI first. Verify both with an explicit v2 request
+and check the response contract before selecting this route. A refusal,
+missing capability or version mismatch means the answer is unknown. Never
+retry a failed v2 read through another representation. To roll back, restore
+the previous explicit reader configuration before downgrading either peer.
+The same graph restrictions apply and primary profiling remains unavailable.
+
 ## Live behavior and recovery
 
 The consumer uses only its separate Replicate-only bearer file for fixed

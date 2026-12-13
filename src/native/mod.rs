@@ -4716,7 +4716,7 @@ mod vocabulary_check_tests {
         assert!(r.unwrap_err().message.contains("holds old-vocabulary data"));
     }
 
-    /// aegis-x11z: 0.39 retried an exhausted 429 here as a timeout, turning
+    /// 0.39 retried an exhausted 429 here as a timeout, turning
     /// one logical read into six requests. Busy is surfaced on the first pass,
     /// even when its body or a background 408 mentions a timeout.
     #[test]

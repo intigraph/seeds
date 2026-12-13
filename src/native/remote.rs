@@ -480,7 +480,7 @@ fn is_query_refusal(e: &SdError) -> bool {
 
 /// Prefix of the error for a read quipu shed before starting it (HTTP 429,
 /// or a background 408/503 carrying `Retry-After`) and still shed after its
-/// one retry (aegis-x11z). It is its OWN class, never [`QUERY_TIMEOUT`]: the
+/// one retry. It is its OWN class, never [`QUERY_TIMEOUT`]: the
 /// server evaluated nothing, so asking again for less (narrowing, halving,
 /// the long way round, a second gate pass) only adds load to a server that
 /// already said it is full. Callers surface it; none re-asks.
@@ -495,7 +495,7 @@ pub(crate) fn is_query_busy(e: &SdError) -> bool {
 const BUSY_WAIT_CAP: Duration = Duration::from_secs(5);
 /// How many times a read answered HTTP 429 is asked again: one logical read
 /// is at most two requests, the same as a 408 costs a gated caller
-/// (aegis-x11z; 0.39 sent six through the vocabulary gate).
+/// ( 0.39 sent six through the vocabulary gate).
 const BUSY_RETRIES: usize = 1;
 
 /// `wait` plus up to half of it again, chosen by `permille` (0..1000), so
@@ -568,7 +568,7 @@ fn http_date(value: &str) -> Option<std::time::SystemTime> {
 
 /// The error for a read quipu still shed with HTTP 429 after
 /// [`BUSY_RETRIES`] waits: in the [`QUERY_BUSY`] class, so no caller narrows
-/// or re-asks it (aegis-x11z).
+/// or re-asks it.
 fn busy_error(what: &str, response: ureq::Response) -> SdError {
     let code = response.status();
     let retries = if super::config::background_reads() {
@@ -4914,7 +4914,7 @@ mod tests {
                 Some("0") => Duration::ZERO,
                 _ => Duration::from_secs(1),
             };
-            // Jittered (aegis-x11z): never earlier than asked, at most half again.
+            // Jittered: never earlier than asked, at most half again.
             assert_eq!(waits.len(), 1);
             assert!(
                 waits[0] >= base && waits[0] <= base + base / 2,
@@ -4978,7 +4978,7 @@ mod tests {
     }
 
     /// A batch read that would halve on a timeout must NOT halve on busy
-    /// (aegis-x11z): the server started nothing, so smaller reads only add
+    ///: the server started nothing, so smaller reads only add
     /// load. One request plus its one retry, then the busy error.
     #[test]
     fn a_busy_batch_read_is_never_narrowed() {
@@ -5003,7 +5003,7 @@ mod tests {
             .unwrap_err();
         let took = start.elapsed();
         // One request, then exactly one more after the jittered Retry-After
-        // (aegis-x11z): two, as a 408 costs a gated caller, never 0.39's six.
+        //: two, as a 408 costs a gated caller, never 0.39's six.
         assert_eq!(BUSY_RETRIES, 1);
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(

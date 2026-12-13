@@ -478,10 +478,40 @@ fn is_query_refusal(e: &SdError) -> bool {
         && e.details.as_ref().map(|d| d["http_status"].as_u64()) != Some(Some(429))
 }
 
+/// Prefix of the error for a read quipu shed before starting it (HTTP 429,
+/// or a background 408/503 carrying `Retry-After`) and still shed after its
+/// one retry. It is its OWN class, never [`QUERY_TIMEOUT`]: the
+/// server evaluated nothing, so asking again for less (narrowing, halving,
+/// the long way round, a second gate pass) only adds load to a server that
+/// already said it is full. Callers surface it; none asks again.
+const QUERY_BUSY: &str = "quipu read not started (busy)";
+
+/// Whether a read failed because quipu was busy and never started it.
+pub(crate) fn is_query_busy(e: &SdError) -> bool {
+    e.message.starts_with(QUERY_BUSY)
+}
+
 /// The most a single HTTP 429 `Retry-After` makes a read wait.
 const BUSY_WAIT_CAP: Duration = Duration::from_secs(5);
-/// How many times a read answered HTTP 429 is asked again.
-const BUSY_RETRIES: usize = 2;
+/// How many times a read answered HTTP 429 is asked again: one logical read
+/// is at most two requests, the same as a 408 costs a gated caller
+/// (0.39 sent six through the vocabulary gate).
+const BUSY_RETRIES: usize = 1;
+
+/// `wait` plus up to half of it again, chosen by `permille` (0..1000), so
+/// readers shed together do not come back together. Never earlier than the
+/// server asked.
+fn with_jitter(wait: Duration, permille: u64) -> Duration {
+    wait + wait * u32::try_from(permille.min(999)).unwrap_or(0) / 2000
+}
+
+/// [`with_jitter`] with fresh entropy (the midpoint if none is available).
+fn jittered(wait: Duration) -> Duration {
+    let mut b = [0u8; 2];
+    let permille =
+        getrandom::getrandom(&mut b).map_or(500, |()| u64::from(u16::from_le_bytes(b)) % 1000);
+    with_jitter(wait, permille)
+}
 
 /// How long a 429's `Retry-After` (delta seconds or an HTTP-date) asks a
 /// reader to wait, capped at [`BUSY_WAIT_CAP`]. Absent or unreadable is 1s.
@@ -537,8 +567,8 @@ fn http_date(value: &str) -> Option<std::time::SystemTime> {
 }
 
 /// The error for a read quipu still shed with HTTP 429 after
-/// [`BUSY_RETRIES`] waits: in the [`QUERY_TIMEOUT`] class, so a caller that
-/// asks again for less on a timeout does so here too.
+/// [`BUSY_RETRIES`] waits: in the [`QUERY_BUSY`] class, so no caller narrows
+/// or asks again.
 fn busy_error(what: &str, response: ureq::Response) -> SdError {
     let code = response.status();
     let retries = if super::config::background_reads() {
@@ -554,10 +584,11 @@ fn busy_error(what: &str, response: ureq::Response) -> SdError {
         .take(500)
         .collect();
     let message = if super::config::background_reads() {
-        format!("{QUERY_TIMEOUT}: quipu {what} is busy (HTTP {code}); retry after {}s (after {retries} retries): {body}", wait.as_secs())
+        format!("{QUERY_BUSY}: quipu {what} is busy (HTTP {code}); retry after {}s (after {retries} retries): {body}", wait.as_secs())
     } else {
         format!(
-            "{QUERY_TIMEOUT}: quipu {what} is busy (HTTP 429) after {BUSY_RETRIES} retries: {body}"
+            "{QUERY_BUSY}: quipu {what} is busy (HTTP 429) after {BUSY_RETRIES} retry; retry after {}s: {body}",
+            wait.as_secs()
         )
     };
     SdError::failed(message)
@@ -675,10 +706,10 @@ fn retry_read(
                 attempt += 1;
             }
             Err(ureq::Error::Status(429, r)) if busy < BUSY_RETRIES => {
-                std::thread::sleep(retry_after(
+                std::thread::sleep(jittered(retry_after(
                     r.header("Retry-After"),
                     std::time::SystemTime::now(),
-                ));
+                )));
                 busy += 1;
             }
             _ => return result,
@@ -749,10 +780,10 @@ fn retry_background_read(
     let result = request();
     if let Err(ureq::Error::Status(code, response)) = result.as_ref().map_err(|e| e.as_ref()) {
         if *code == 429 || (matches!(code, 408 | 503) && response.header("Retry-After").is_some()) {
-            sleep(retry_after(
+            sleep(jittered(retry_after(
                 response.header("Retry-After"),
                 std::time::SystemTime::now(),
-            ));
+            )));
             return request();
         }
     }
@@ -1270,8 +1301,8 @@ impl RemoteBackend {
                     r.into_string().unwrap_or_default()
                 )).with_details(json!({"http_status": 408})),
             )),
-            // Load shedding on a read, still 429 after its retries: definite
-            // (nothing was evaluated) and in the timeout class.
+            // Load shedding on a read, still 429 after its retry: definite
+            // (nothing was evaluated) and in the busy class, never timeout.
             Err(ureq::Error::Status(429, r)) if path == "/query" && !auth && (self.signer.is_none() || bearer_read) => {
                 Err((false, busy_error(path, r)))
             }
@@ -3187,7 +3218,7 @@ impl Backend for RemoteBackend {
             term::work_item()
         );
         let rows = match self.select_marked(&sparql, None) {
-            Err(e) if is_query_timeout(&e) => return Ok(None),
+            Err(e) if is_query_timeout(&e) || is_query_busy(&e) => return Ok(None),
             Err(e) => return Err(e),
             Ok((rows, _)) => rows,
         };
@@ -4877,14 +4908,17 @@ mod tests {
                 |wait| waits.push(wait),
             );
             assert_eq!(calls, 2);
-            assert_eq!(
-                waits,
-                vec![match header {
-                    Some("99") => BUSY_WAIT_CAP,
-                    Some("2") => Duration::from_secs(2),
-                    Some("0") => Duration::ZERO,
-                    _ => Duration::from_secs(1),
-                }]
+            let base = match header {
+                Some("99") => BUSY_WAIT_CAP,
+                Some("2") => Duration::from_secs(2),
+                Some("0") => Duration::ZERO,
+                _ => Duration::from_secs(1),
+            };
+            // Jittered: never earlier than asked, at most half again.
+            assert_eq!(waits.len(), 1);
+            assert!(
+                waits[0] >= base && waits[0] <= base + base / 2,
+                "{waits:?} vs {base:?}"
             );
             assert!(
                 matches!(result, Err(e) if matches!(*e, ureq::Error::Status(code, _) if code == second))
@@ -4930,6 +4964,36 @@ mod tests {
     }
 
     #[test]
+    fn jitter_never_waits_less_than_asked_and_at_most_half_again() {
+        let wait = Duration::from_secs(2);
+        assert_eq!(with_jitter(wait, 0), wait);
+        assert_eq!(with_jitter(wait, 500), Duration::from_millis(2500));
+        assert!(with_jitter(wait, 999) < Duration::from_secs(3));
+        assert_eq!(with_jitter(wait, 5000), with_jitter(wait, 999));
+        assert_eq!(with_jitter(Duration::ZERO, 999), Duration::ZERO);
+        for _ in 0..50 {
+            let j = jittered(wait);
+            assert!(j >= wait && j < Duration::from_secs(3), "{j:?}");
+        }
+    }
+
+    /// A batch read that would halve on a timeout must NOT halve on busy
+    ///: the server started nothing, so smaller reads only add
+    /// load. One request plus its one retry, then the busy error.
+    #[test]
+    fn a_busy_batch_read_is_never_narrowed() {
+        let (base, count) = scripted_server(|_| shed("0"));
+        let remote = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
+        let ids: Vec<String> = (0..4).map(|i| format!("urn:s{i}")).collect();
+        let refs: Vec<&String> = ids.iter().collect();
+        let e = remote
+            .read_subjects("urn:g", &refs, None, &mut Facts::new())
+            .unwrap_err();
+        assert!(is_query_busy(&e), "{}", e.message);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn a_read_always_shed_is_a_bounded_busy_error_not_a_refusal() {
         let (base, count) = scripted_server(|_| shed("1"));
         let remote = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
@@ -4938,10 +5002,17 @@ mod tests {
             .select("SELECT * WHERE { ?s ?p ?o }", None)
             .unwrap_err();
         let took = start.elapsed();
-        // One request, then exactly BUSY_RETRIES more.
-        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
-        assert!(took <= Duration::from_secs(10), "{took:?}");
-        assert!(is_query_timeout(&e), "{}", e.message);
+        // One request, then exactly one more after the jittered Retry-After
+        //: two, as a 408 costs a gated caller, never 0.39's six.
+        assert_eq!(BUSY_RETRIES, 1);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            took >= Duration::from_millis(900) && took <= Duration::from_secs(4),
+            "{took:?}"
+        );
+        // Its own class: no caller reads it as a timeout and asks for less.
+        assert!(is_query_busy(&e), "{}", e.message);
+        assert!(!is_query_timeout(&e), "{}", e.message);
         assert!(!is_query_refusal(&e), "{}", e.message);
         assert_eq!(
             e.details,

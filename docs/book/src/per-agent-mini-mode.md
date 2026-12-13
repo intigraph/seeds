@@ -45,6 +45,10 @@ sd --mini minis/seat.db --mini-descriptor seat.json --graph urn:example:project 
 ```
 
 Register the project graph and its provenance graph as writable members.
+For `urn:example:project`, the companion is `urn:example:project#seeds-provenance`.
+If the project IRI already contains `#`, append `-seeds-provenance` instead.
+If Quipu accepts only one writable graph, use a version that supports the pair
+and register a new mini. A project-only mini refuses writes (exit 5).
 `create`, `update`, `close` and `comments` then write both graphs in one local
 transaction. A graph outside the writable members refuses before any write. JSON
 results report `base_cut: "UNBOUND"`.

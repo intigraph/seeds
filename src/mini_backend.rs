@@ -175,6 +175,14 @@ impl Backend for UnboundBackend {
         self.inner.claims_of(id)
     }
     fn commit(&mut self, batch: &WriteBatch, ctx: &Ctx) -> Result<u64> {
+        let graph = self.inner.graph_iri();
+        let provenance = crate::vocab::provenance_graph(graph);
+        let writable = &self.entry().writable;
+        if writable.iter().any(|g| g == graph) && !writable.contains(&provenance) {
+            return Err(crate::error::SdError::refused(format!(
+                "unbound mini lacks writable provenance graph {provenance}; register both {graph} and {provenance} with a Quipu version that supports the pair; nothing was written"
+            )));
+        }
         // A new identity already present in a proposal graph must refuse.
         for write in batch.seeds.iter().filter(|w| w.expected_revision.is_none()) {
             if let Some(entity) = self

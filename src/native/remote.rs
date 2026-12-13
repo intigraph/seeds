@@ -483,7 +483,7 @@ fn is_query_refusal(e: &SdError) -> bool {
 /// one retry. It is its OWN class, never [`QUERY_TIMEOUT`]: the
 /// server evaluated nothing, so asking again for less (narrowing, halving,
 /// the long way round, a second gate pass) only adds load to a server that
-/// already said it is full. Callers surface it; none re-asks.
+/// already said it is full. Callers surface it; none asks again.
 const QUERY_BUSY: &str = "quipu read not started (busy)";
 
 /// Whether a read failed because quipu was busy and never started it.
@@ -568,7 +568,7 @@ fn http_date(value: &str) -> Option<std::time::SystemTime> {
 
 /// The error for a read quipu still shed with HTTP 429 after
 /// [`BUSY_RETRIES`] waits: in the [`QUERY_BUSY`] class, so no caller narrows
-/// or re-asks it.
+/// or asks again./
 fn busy_error(what: &str, response: ureq::Response) -> SdError {
     let code = response.status();
     let retries = if super::config::background_reads() {

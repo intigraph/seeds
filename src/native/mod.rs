@@ -2862,7 +2862,7 @@ const VOCABULARY_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_
 /// query timeout, or the client's), rather than answering badly.
 ///
 /// A busy read (quipu shed it before starting) is NOT a timeout,
-/// whatever status or body it carries: the gate never re-asks a busy server.
+/// whatever status or body it carries: the gate never asks a busy server again.
 fn check_timed_out(e: &SdError) -> bool {
     if remote::is_query_busy(e) {
         return false;

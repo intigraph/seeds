@@ -126,6 +126,7 @@ fn category(code: i32, error: &Value) -> &'static str {
         6 => "CONFIG",
         7 => "TRANSPORT",
         8 => "INDETERMINATE",
+        9 => "BUSY",
         _ => "UNKNOWN",
     }
 }
@@ -264,5 +265,6 @@ mod tests {
             );
         }
         assert_eq!(category(8, &Value::Null), "INDETERMINATE");
+        assert_eq!(category(9, &Value::Null), "BUSY");
     }
 }

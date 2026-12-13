@@ -205,6 +205,18 @@ pub struct Config {
 }
 impl Config {
     pub fn load(path: &Path, cfg: &Resolved) -> Result<Self> {
+        let c = Self::load_offline(path, cfg)?;
+        socket_parent(&c.socket)?;
+        if let Some(snapshot) = &c.snapshot {
+            private_parent(snapshot, "snapshot")?;
+        }
+        Ok(c)
+    }
+    /// The packet as `--write-snapshot` needs it: every pin checked, but the
+    /// socket and active snapshot directories are not, because the offline
+    /// write reads neither. It only compares their paths with the staged one,
+    /// and a staged path can never share a directory that does not exist.
+    pub fn load_offline(path: &Path, cfg: &Resolved) -> Result<Self> {
         let c: Self = decode(&private_file(path, MAX_REQUEST as u64)?)?;
         if cfg.location != Location::Url(c.primary_url.clone())
             || cfg.graph() != c.graph
@@ -226,9 +238,11 @@ impl Config {
                 "authoritative URL/graph or operator binding mismatch",
             ));
         }
-        socket_parent(&c.socket)?;
-        if let Some(snapshot) = &c.snapshot {
-            private_parent(snapshot, "snapshot")?;
+        if !c.socket.is_absolute() {
+            return Err(unknown("absolute local socket required"));
+        }
+        if c.snapshot.as_ref().is_some_and(|s| !s.is_absolute()) {
+            return Err(unknown("absolute local snapshot required"));
         }
         Ok(c)
     }
@@ -1148,7 +1162,7 @@ fn serving_head(c: &Config) -> Result<u64> {
 /// the operator then installs the image at the packet's `snapshot` path and
 /// the next start resumes in seconds instead of replaying.
 pub fn write_snapshot(cfg: &Resolved, path: &Path, staged: &Path) -> Result<Outcome> {
-    let c = Config::load(path, cfg)?;
+    let c = Config::load_offline(path, cfg)?;
     if snapshot::same_image_path(path, staged) {
         return Err(SdError::refused(
             "--write-snapshot refuses a staged path that names the packet",

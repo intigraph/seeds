@@ -2860,7 +2860,13 @@ const VOCABULARY_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_
 
 /// Whether a failed vocabulary check timed out (quipu's HTTP 408, its own
 /// query timeout, or the client's), rather than answering badly.
+///
+/// A busy read (quipu shed it before starting, aegis-x11z) is NOT a timeout,
+/// whatever status or body it carries: the gate never re-asks a busy server.
 fn check_timed_out(e: &SdError) -> bool {
+    if remote::is_query_busy(e) {
+        return false;
+    }
     let m = e.message.to_ascii_lowercase();
     m.contains("http 408") || m.contains("query timeout") || m.contains("timed out")
 }
@@ -2891,6 +2897,14 @@ fn vocabulary_check(
                  be warming up after a restart. Nothing was read or written; retry the \
                  command. ({})",
                 VOCABULARY_RETRY_BACKOFF.as_secs(),
+                e.message
+            );
+            Err(e)
+        }
+        Err(mut e) if remote::is_query_busy(&e) => {
+            e.message = format!(
+                "{label}: quipu is busy and did not start the old-vocabulary check; nothing \
+                 was read or written. Retry the command later. ({})",
                 e.message
             );
             Err(e)
@@ -4700,6 +4714,23 @@ mod vocabulary_check_tests {
         // And the retry's answer is still honoured when it finds old data.
         let (r, ..) = run(vec![Err(timeout()), Ok(true)]);
         assert!(r.unwrap_err().message.contains("holds old-vocabulary data"));
+    }
+
+    /// aegis-x11z: 0.39 retried an exhausted 429 here as a timeout, turning
+    /// one logical read into six requests. Busy is surfaced on the first pass,
+    /// even when its body or a background 408 mentions a timeout.
+    #[test]
+    fn a_busy_check_is_not_retried_as_a_timeout() {
+        for message in [
+            "quipu read not started (busy): quipu /query is busy (HTTP 429) after 1 retry; retry after 2s: {}",
+            "quipu read not started (busy): quipu /query is busy (HTTP 408); retry after 2s (after 1 retries): query timed out",
+        ] {
+            let (r, calls, slept) = run(vec![Err(SdError::failed(message))]);
+            let e = r.unwrap_err();
+            assert_eq!((calls, slept.len()), (1, 0), "{message}");
+            assert!(e.message.contains("quipu is busy and did not start"), "{}", e.message);
+            assert!(!e.message.contains("timed out twice"), "{}", e.message);
+        }
     }
 
     #[test]

@@ -847,7 +847,7 @@ fn matching_snapshot(b: &dyn Backend, f: &CompiledFilter, q: &SeedQuery) -> Resu
     }
 }
 
-fn view(snap: &Snapshot, id: &str) -> Result<SeedView> {
+pub(crate) fn view(snap: &Snapshot, id: &str) -> Result<SeedView> {
     let seed = snap.get(id)?.clone();
     let dependencies = seed
         .dependencies()

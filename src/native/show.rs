@@ -10,7 +10,21 @@ pub(super) fn run(
     as_json: bool,
     now: &str,
 ) -> Result<Outcome> {
-    let mut views = engine::show(b, &a.ids, at)?;
+    if a.operations_log {
+        return Err(crate::error::SdError::refused(
+            "operations-log reads require a remote project",
+        ));
+    }
+    render(a, engine::show(b, &a.ids, at)?, Some((b, at)), as_json, now)
+}
+
+pub(super) fn render(
+    a: &ShowArgs,
+    mut views: Vec<engine::SeedView>,
+    board: Option<(&dyn Backend, Option<u64>)>,
+    as_json: bool,
+    now: &str,
+) -> Result<Outcome> {
     let totals: Vec<_> = views.iter().map(|v| v.comments.len()).collect();
     let limit = if a.all_comments {
         None
@@ -49,6 +63,11 @@ pub(super) fn run(
                 "\n  {folded} earlier comments ({chars} chars) omitted; use --all-comments"
             ));
         }
+        let Some((b, at)) = board else {
+            row["operations_log"] = json!(true);
+            texts.push(format!("Operations log (read-only)\n{text}"));
+            continue;
+        };
         if total > 20 {
             text.push_str("\n  Consolidate current state with sd rescope; historical comments remain available.");
         }
@@ -94,6 +113,7 @@ mod tests {
             engine::comment_add(&mut b, &ctx, &id, &"é".repeat(1000), None).unwrap();
         }
         let mut args = ShowArgs {
+            operations_log: false,
             ids: vec![id],
             comments_limit: None,
             all_comments: false,

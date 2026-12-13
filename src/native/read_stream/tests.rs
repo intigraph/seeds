@@ -1173,6 +1173,25 @@ fn memory_line_reads_the_proc_status_fields_and_marks_missing_ones() {
     );
 }
 
+#[test]
+fn operations_log_show_checks_scope_and_board_binding_before_connect() {
+    let f = Fixture::new();
+    let mut cfg = f.cfg.clone();
+    cfg.read_stream_config = Some(f.config_path);
+    cfg.graph = Some("urn:test:unrelated".into());
+    for args in [
+        vec!["sd", "show", "--operations-log", "sd-1", "sd-2"],
+        vec!["sd", "--at", "1", "show", "--operations-log", "sd-1"],
+    ] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let err = super::super::run_with(&cli, &cfg).unwrap_err();
+        assert!(err.message.contains("one current ID"), "{err:?}");
+    }
+    let cli = Cli::try_parse_from(["sd", "show", "--operations-log", "sd-1"]).unwrap();
+    let err = super::super::run_with(&cli, &cfg).unwrap_err();
+    assert!(err.message.contains("binding mismatch"), "{err:?}");
+}
+
 /// aegis-az3d.2: a bounded closed-inclusive list goes to the primary; an
 /// open-scope read, a show, or an unbounded page stays on the reader.
 #[test]
@@ -1189,6 +1208,7 @@ fn bounded_closed_inclusive_lists_are_primary_scope() {
     assert!(!scope(&["sd", "list", "--all", "--limit", "0"]));
     assert!(!scope(&["sd", "ready"]));
     assert!(!scope(&["sd", "show", "sd-1"]));
+    assert!(scope(&["sd", "show", "--operations-log", "sd-1"]));
 }
 
 /// aegis-az3d.2: time parked is not staleness of the cut answered after it.

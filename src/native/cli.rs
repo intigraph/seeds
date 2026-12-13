@@ -746,6 +746,10 @@ pub struct CreateArgs {
 #[derive(Debug, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShowArgs {
+    /// Read one exact ID and its comments from this remote project's operations log
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub operations_log: bool,
     /// Seed id(s)
     #[arg(required = true)]
     pub ids: Vec<String>,

@@ -1851,6 +1851,20 @@ pub(super) fn directive_typed_side_read(
 }
 
 fn run_remote(cli: &Cli, cfg: &Resolved, ctx: &Ctx, url: &str) -> Result<Outcome> {
+    if let Command::Show(a) = &cli.command {
+        if a.operations_log {
+            if cli.at.is_some() || a.ids.len() != 1 {
+                return Err(SdError::usage(
+                    "show --operations-log requires one current ID and no --at",
+                ));
+            }
+            // Preserve the configured board binding even though its replica has no log.
+            #[cfg(unix)]
+            if let Some(path) = &cfg.read_stream_config {
+                read_stream::Config::load(path, cfg)?;
+            }
+        }
+    }
     // pendant_of currently assembles an unpinned snapshot in a local scratch
     // store. Do not silently turn a historical export into a current one.
     // Refuse before connect, vocabulary probes, or any destination write.
@@ -2002,6 +2016,13 @@ fn run_connected_inner(
     }
     if transfer::selected(&cli.command) {
         return transfer::run(cli, cfg, ctx, remote);
+    }
+    if let Command::Show(a) = &cli.command {
+        if a.operations_log {
+            let snapshot = remote.operations_record(&a.ids[0])?;
+            let view = engine::view(&snapshot, &a.ids[0])?;
+            return show::render(a, vec![view], None, cli.wants_json(), &ctx.now);
+        }
     }
     if let Command::Archive(a) = &cli.command {
         return archive_cli::archive(cli.wants_json(), ctx, remote, a);

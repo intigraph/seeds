@@ -2578,3 +2578,174 @@ fn a_write_while_the_reader_starts_goes_to_the_primary_and_fails_loudly() {
     assert_ne!(error.exit_code(), 0);
     assert_eq!(server.join().unwrap(), 1, "the write reached the primary");
 }
+
+/// The request the snapshot gate sends to a serving reader.
+fn head_query(f: &Fixture) -> Request {
+    Request {
+        version: 1,
+        primary_url: f.config.primary_url.clone(),
+        graph: f.config.graph.clone(),
+        principal: f.config.principal.clone(),
+        command: "read-stream-query".into(),
+        args: json!({"query": format!("ASK {{ GRAPH <{}> {{ ?s ?p ?o }} }}", f.config.graph)}),
+        json: true,
+        format: None,
+        actor: "snapshot-check".into(),
+        now: String::new(),
+        max_ms: f.config.max_freshness_ms,
+        park_ms: None,
+        debug_phases: false,
+        typed_directive: None,
+        diagnostic: None,
+    }
+}
+
+/// The fixture reader's real answer to the gate's request.
+fn answer_head(f: &mut Fixture, now: u64) -> Reply {
+    let query = head_query(f);
+    render(&mut f.board, &f.config, &f.cfg, query, now).unwrap()
+}
+
+/// A serving reader that answers one request with `reply` and returns what it was asked.
+fn serve_once(f: &Fixture, reply: std::result::Result<Reply, String>) -> thread::JoinHandle<Value> {
+    let _ = fs::remove_file(&f.config.socket);
+    let listener = UnixListener::bind(&f.config.socket).unwrap();
+    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        timeout(&stream).unwrap();
+        let asked: Value = receive(&mut stream, MAX_REQUEST).unwrap();
+        send(&mut stream, &reply, MAX_REPLY).unwrap();
+        asked
+    })
+}
+
+#[test]
+fn a_staged_image_is_refused_past_its_lag_bound_and_passes_within_it() {
+    let mut f = Fixture::new();
+    let staged = staging(&f).join("replica.snapshot");
+    write_snapshot(&f.cfg, &f.config_path, &staged).unwrap();
+    let image = u64::try_from(f.config.bootstrap().unwrap().applied_source_tx().unwrap()).unwrap();
+    let bytes = fs::read(&staged).unwrap();
+    // The source moves past the pinned cut; the serving reader proves its head.
+    for (nonce, now, title) in [(2, 2, "a"), (3, 4, "b"), (4, 6, "c")] {
+        engine::update(
+            &mut f.source,
+            &context(),
+            std::slice::from_ref(&f.id),
+            &UpdateReq {
+                title: Some(title.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        f.prove(nonce, now);
+    }
+    let head = answer_head(&mut f, 8).source_tx;
+    assert!(head > image, "the head {head} moved past the image {image}");
+    let lag = head - image;
+
+    // Exactly at the bound: passes, reports both cursors, installs nothing.
+    let reply = answer_head(&mut f, 8);
+    let server = serve_once(&f, Ok(reply));
+    let out = check_snapshot(&f.cfg, &f.config_path, &staged, lag).unwrap();
+    let asked = server.join().unwrap();
+    let data: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(
+        (
+            &data["image_source_tx"],
+            &data["head_source_tx"],
+            &data["lag_tx"],
+            &data["installed"]
+        ),
+        (&json!(image), &json!(head), &json!(lag), &json!(false))
+    );
+    // The serving reader was asked one version-1 scoped ASK with no optional fields,
+    // the shape an older reader decodes (its Request denies unknown fields).
+    assert_eq!(asked["version"], json!(1));
+    assert_eq!(asked["command"], json!("read-stream-query"));
+    for absent in ["park_ms", "debug_phases", "typed_directive"] {
+        assert!(asked.get(absent).is_none(), "{absent} was sent");
+    }
+
+    // One past the bound: refused as a lag, not as UNKNOWN.
+    let reply = answer_head(&mut f, 8);
+    let server = serve_once(&f, Ok(reply));
+    let refused = check_snapshot(&f.cfg, &f.config_path, &staged, lag - 1).unwrap_err();
+    server.join().unwrap();
+    assert!(
+        refused
+            .message
+            .contains(&format!("lags the live head by {lag} tx")),
+        "{}",
+        refused.message
+    );
+    assert!(refused.message.contains("re-stage") && !refused.message.contains("UNKNOWN"));
+
+    assert_eq!(
+        fs::read(&staged).unwrap(),
+        bytes,
+        "the staged image is unchanged"
+    );
+    no_temps(staged.parent().unwrap(), "check");
+}
+
+#[test]
+fn an_unreadable_live_head_is_unknown_never_a_pass() {
+    let mut f = Fixture::new();
+    let staged = staging(&f).join("replica.snapshot");
+    write_snapshot(&f.cfg, &f.config_path, &staged).unwrap();
+    f.prove(2, 2);
+    let huge = u64::MAX;
+    // No serving reader at all.
+    let e = check_snapshot(&f.cfg, &f.config_path, &staged, huge).unwrap_err();
+    assert!(
+        e.message.contains("UNKNOWN") && e.message.contains("socket unavailable"),
+        "{}",
+        e.message
+    );
+    // A reply under another binding, a stale bound and a relayed refusal: each UNKNOWN,
+    // even with an unlimited lag bound.
+    let mut foreign = answer_head(&mut f, 3);
+    foreign.store_id.push('x');
+    let mut stale = answer_head(&mut f, 3);
+    stale.bound_ms = f.config.max_freshness_ms + 1;
+    for (case, reply) in [
+        ("binding", Ok(foreign)),
+        ("stale", Ok(stale)),
+        (
+            "refused",
+            Err("push read UNKNOWN: proof expired".to_string()),
+        ),
+    ] {
+        let server = serve_once(&f, reply);
+        let e = check_snapshot(&f.cfg, &f.config_path, &staged, huge).unwrap_err();
+        server.join().unwrap();
+        assert!(e.message.contains("UNKNOWN"), "{case}: {}", e.message);
+    }
+}
+
+#[test]
+fn check_snapshot_needs_a_lag_bound_and_excludes_the_other_modes() {
+    let base = ["sd", "read-stream", "--config", "/p/reader.json"];
+    let parse = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra));
+    assert!(parse(&["--check-snapshot", "/s/i"]).is_err(), "no bound");
+    assert!(
+        parse(&["--max-lag-tx", "5"]).is_err(),
+        "bound without image"
+    );
+    assert!(parse(&["--check", "--check-snapshot", "/s/i", "--max-lag-tx", "5"]).is_err());
+    assert!(parse(&[
+        "--write-snapshot",
+        "/s/j",
+        "--check-snapshot",
+        "/s/i",
+        "--max-lag-tx",
+        "5"
+    ])
+    .is_err());
+    let cli = parse(&["--check-snapshot", "/s/i", "--max-lag-tx", "5"]).unwrap();
+    assert!(matches!(cli.command,
+        Command::ReadStream { check: false, write_snapshot: None, check_snapshot: Some(ref p), max_lag_tx: Some(5), .. }
+            if p == Path::new("/s/i")));
+}

@@ -156,8 +156,10 @@ HTTP-date, capped at 5 s; absent or invalid waits 1 s) plus a random 0-50% of
 that wait as jitter, so readers shed together do not return together. The
 retry is never earlier than the server asked. A read still shed after that
 fails as a **busy** error, its own class and never the query-timeout class:
-the message starts `"quipu read not started (busy): ..."` and the details are
-`{"http_status":429,"retry_after_s":N}`. The server evaluated nothing, so no
+kind `BUSY` (exit 9), with details
+`{"code":"read_not_started","retryable":true,"http_status":429,"retry_after_s":N,"retry_after_ms":M}`.
+Match the kind and `details.code`, not the message; the message (it starts
+`"quipu read not started (busy): ..."`) is for people and may be reworded. The server evaluated nothing, so no
 caller narrows, halves, falls back to a longer read or re-runs a check on a
 busy error; it surfaces it. The one exception is the archive count, which reads
 busy as unknown, as it does a timeout, with no further request. A busy error is

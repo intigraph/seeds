@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.43.2] - 2026-12-13
+
+### Added
+
+- *(create)* Time each phase of a slow create on stderr (#495) ([bcf7b82](https://github.com/scbrown/seeds/commit/bcf7b822f7bee3d3a272e23ff61faaf6de1489a5))
+
+### Fixed
+
+- *(remote)* Refuse a truncated SELECT instead of reading it as complete (#493) ([fa9f597](https://github.com/scbrown/seeds/commit/fa9f59791d363f5594298a728af559b6cdd1642f))
+- *(read-stream)* Stage an offline snapshot without the socket or active image directory (#497) ([25ee085](https://github.com/scbrown/seeds/commit/25ee085ac2eec9f58bcffe0c06ed6bbe72307e53))
+- *(mini)* Explain missing provenance registration before unbound writes (#498) ([03a97e3](https://github.com/scbrown/seeds/commit/03a97e3bf5aa663143bf73d29c869058ad6cde31))
+
+### Testing
+
+- *(read-stream)* Pin lossless typed cells for item and context projection reads (#494) ([11a9e42](https://github.com/scbrown/seeds/commit/11a9e424f86a7de4dd89fa4e9c97ada591366135))
+
 ## [0.43.1] - 2026-12-13
 
 ### Added

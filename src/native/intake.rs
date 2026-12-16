@@ -44,6 +44,18 @@ pub(super) type HintResult = (Vec<Hint>, Option<String>);
 
 const ACTIVE: [&str; 5] = ["open", "hooked", "in_progress", "blocked", "deferred"];
 
+fn create_hint_subject(req: &CreateReq) -> bool {
+    !req.status
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("closed"))
+        && crate::intake::hint_subject(
+            &req.title,
+            &req.labels,
+            req.issue_type.as_deref(),
+            req.ephemeral,
+        )
+}
+
 pub(super) fn admit(
     b: &dyn Backend,
     req: &mut CreateReq,
@@ -60,7 +72,12 @@ pub(super) fn admit(
     let mut snap = super::create_spans::phase("dupes_active", || b.snapshot_where_brief(&query))?;
     // Hint mode also reads seeds closed inside the window, bounded in the
     // query (never every closed seed); the window is re-applied below.
-    let now = hint.and_then(|h| crate::engine::epoch_of(h.now));
+    // Re-hints have already passed the live-work check. Ineligible creates
+    // still need the active refusal gate and its resolver failure handling.
+    let subject = hint.is_some_and(|h| h.existing.is_some() || create_hint_subject(req));
+    let now = hint
+        .filter(|_| subject)
+        .and_then(|h| crate::engine::epoch_of(h.now));
     // The closed half is best effort (aegis-n0wc): over the cap, or on a
     // failed read, it is skipped and the hint is UNKNOWN, never a refusal.
     let mut closed_unknown = None;
@@ -188,17 +205,6 @@ pub(super) fn admit(
     let Some(hint) = hint else {
         return Ok(None);
     };
-    // The hinted side is filtered like the corpus: an inbox pointer,
-    // ephemeral seed or machine record is never hinted, recorded, listed by
-    // `sd dupes` or refused by `--strict` for a hint. Only an UNKNOWN
-    // lookup still matters to it, because the refusal gate was degraded.
-    let subject = hint.existing.is_some()
-        || crate::intake::hint_subject(
-            &req.title,
-            &req.labels,
-            req.issue_type.as_deref(),
-            req.ephemeral,
-        );
     let corpus: BTreeMap<_, _> = snap
         .seeds
         .values()
@@ -428,7 +434,7 @@ impl DirectiveHint {
 }
 
 pub(super) fn start_directive_hint(b: &dyn Backend, req: &CreateReq) -> DirectiveHint {
-    if !crate::intake::wants_directive_hint(req.issue_type.as_deref(), req.ephemeral)
+    if !create_hint_subject(req)
         || crate::intake::names_directive(&req.title, req.description.as_deref())
     {
         return DirectiveHint::Skip;
@@ -537,6 +543,7 @@ mod tests {
         /// an embedding match.
         name_score: Option<f64>,
         fail: bool,
+        closed_reads: std::cell::Cell<usize>,
         /// Answer the capped closed-since read as over the cap (aegis-n0wc).
         closed_over_cap: bool,
     }
@@ -546,6 +553,7 @@ mod tests {
             since: Option<&str>,
             cap: usize,
         ) -> Result<Option<Snapshot>> {
+            self.closed_reads.set(self.closed_reads.get() + 1);
             if self.closed_over_cap {
                 return Ok(None);
             }
@@ -609,6 +617,7 @@ mod tests {
             inner: b,
             candidate: vocab::item_iri(&existing.id),
             fail: false,
+            closed_reads: Default::default(),
             closed_over_cap: false,
         };
         let mut req = CreateReq {
@@ -764,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn an_inbox_ephemeral_or_machine_create_is_never_hinted() {
+    fn only_live_hint_subjects_read_the_closed_window_and_request_directives() {
         let (inner, ids) = board(&[OLD]);
         // The remote resolver readily matches a pointer to the item it names
         // (0.95: under the 0.99 refusal gate, over the 0.90 hint floor).
@@ -773,9 +782,16 @@ mod tests {
             inner,
             candidate: vocab::item_iri(&ids[0]),
             fail: false,
+            closed_reads: Default::default(),
             closed_over_cap: false,
         };
         let cases = [
+            CreateReq {
+                title: NEW.into(),
+                status: Some("closed".into()),
+                reason: Some("completed".into()),
+                ..Default::default()
+            },
             CreateReq {
                 title: format!("inbox: {NEW}"),
                 ..Default::default()
@@ -809,6 +825,11 @@ mod tests {
             let (hints, unknown) = admit(&remote, &mut req, &[], None, Some(&mode(&[], false)))
                 .unwrap()
                 .unwrap();
+            assert_eq!(remote.closed_reads.get(), 0, "{}", req.title);
+            assert!(matches!(
+                start_directive_hint(&remote, &req),
+                DirectiveHint::Skip
+            ));
             assert!(
                 hints.is_empty() && unknown.is_none(),
                 "{}: {hints:?}",
@@ -839,6 +860,11 @@ mod tests {
         let (hints, _) = admit(&remote, &mut req, &[], None, Some(&mode(&[], false)))
             .unwrap()
             .unwrap();
+        assert_eq!(remote.closed_reads.get(), 1);
+        assert!(matches!(
+            start_directive_hint(&remote, &req),
+            DirectiveHint::Later(_)
+        ));
         assert_eq!(hints.len(), 1, "{hints:?}");
     }
 
@@ -881,6 +907,7 @@ mod tests {
             inner,
             candidate: String::new(),
             fail: true,
+            closed_reads: Default::default(),
             closed_over_cap: false,
         };
         let mut req = CreateReq {
@@ -924,6 +951,7 @@ mod tests {
             inner,
             candidate: String::new(),
             fail: false,
+            closed_reads: Default::default(),
             closed_over_cap: true,
         };
         let mut req = CreateReq {
@@ -988,6 +1016,7 @@ mod tests {
             candidate: vocab::item_iri(&ids[0]),
             name_score: Some(0.80),
             fail: false,
+            closed_reads: Default::default(),
             closed_over_cap: false,
         };
         let (hints, _) = admit(&remote, &mut req(), &[], None, Some(&mode(&[], false)))

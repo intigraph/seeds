@@ -6,6 +6,11 @@ type Rows = Vec<BTreeMap<String, Obj>>;
 const SUBJECT_PAGE: usize = 128;
 const FACT_LIMIT: usize = 1000;
 const MAX_PAGES: usize = 1024;
+/// The most windows an unread recipient read queries directly, one exact
+/// window per subject query. A seven-day TTL selects at most two windows
+/// (`message::windows_since`); a longer scope keeps the presence probe so the
+/// fan-out stays bounded by the probe chunks, not by the window history.
+const DIRECT_UNREAD_WINDOWS: usize = 2;
 
 // Historical windows usually contain no live mail for this recipient. Prove
 // that in bounded groups instead of spending one empty subject query per week.
@@ -101,8 +106,9 @@ pub(super) fn collect(
 
 /// Only messages without a literal `schema:dateRead` in their window, which is
 /// exactly what `Message::from_facts` leaves with `read_at: None` (aegis-jve).
-/// The read predicate runs in the presence and subject queries, so marked mail
-/// is never paged or hydrated just to be discarded by the caller. Every selected
+/// The read predicate runs in every selecting query (the presence probe when
+/// one runs, and the subject queries), so marked mail is never paged or
+/// hydrated just to be discarded by the caller. Every selected
 /// subject is still hydrated and validated; a malformed unread record still
 /// surfaces as a warning.
 pub(super) fn collect_unread(
@@ -152,11 +158,13 @@ fn collect_selected(
     } else {
         sent_filter
     };
-    // An unread mailbox read is bounded to the exact recipient, the unread
-    // predicate and one exact window per query. It never runs the window
-    // union probe: with the read predicate that scan is what outran the
-    // server's read deadline. The live TTL scope keeps the window count small.
-    let windows = if unread && !recipient.is_empty() {
+    // An unread mailbox read over a live scope (at most DIRECT_UNREAD_WINDOWS
+    // windows) is bounded to the exact recipient, the unread predicate and one
+    // exact window per query, with no window union probe: with the read
+    // predicate that scan is what outran the server's read deadline. A wider
+    // scope (--include-expired, no TTL, a long TTL) keeps the recipient-first
+    // probe, so the query count never grows with the window history.
+    let windows = if unread && !recipient.is_empty() && windows.len() <= DIRECT_UNREAD_WINDOWS {
         windows.to_vec()
     } else {
         populated_windows(windows, &recipient, &sent_filter, &mut select)?
@@ -308,6 +316,54 @@ mod tests {
             assert!(q.contains("FILTER(?sent >="), "{q}");
             assert!(q.contains(&format!("LIMIT {SUBJECT_PAGE}")), "{q}");
         }
+    }
+
+    #[test]
+    fn unread_recipient_over_many_windows_keeps_the_bounded_presence_probe() {
+        // --include-expired / no TTL with --all-windows: twenty historical
+        // weeks, no cutoff. The direct path would send twenty subject queries.
+        let windows: Vec<_> = (1..=20)
+            .map(|n| format!("https://example.org/mail/{n}"))
+            .collect();
+        let lead = format!(
+            "?m <{}recipient> <{}> ; a <{}Message>",
+            vocab::SCHEMA,
+            vocab::principal_iri("reader"),
+            vocab::SCHEMA
+        );
+        let mut seen = Vec::new();
+        let listing = collect_unread(&windows, Some("reader"), None, |q| {
+            seen.push(q.to_string());
+            Ok((vec![], false))
+        })
+        .unwrap();
+        assert!(listing.messages.is_empty() && listing.warnings.is_empty());
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            seen[0].starts_with("SELECT DISTINCT ?window"),
+            "{}",
+            seen[0]
+        );
+        assert!(seen[0].contains(&lead), "{}", seen[0]);
+        assert!(seen[0].contains("dateRead"), "{}", seen[0]);
+        for w in &windows {
+            assert!(seen[0].contains(&format!("<{w}>")), "{}", seen[0]);
+        }
+
+        // Three windows is already past the direct bound: still one probe.
+        let mut calls = 0;
+        collect_unread(
+            &windows[..3],
+            Some("reader"),
+            Some("2026-11-13T06:00:00Z"),
+            |q| {
+                calls += 1;
+                assert!(q.starts_with("SELECT DISTINCT ?window"), "{q}");
+                Ok((vec![], false))
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
     }
 
     #[test]

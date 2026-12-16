@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.43.3] - 2026-12-16
+
+### Fixed
+
+- *(msg)* Keep the presence probe for unread reads over many windows (#499) ([a190549](https://github.com/scbrown/seeds/commit/a19054927d9f154eb4040a23667395b2d2e47ef2))
+
 ## [0.43.2] - 2026-12-13
 
 ### Added

@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.43.4] - 2026-12-16
+
+### Perf
+
+- *(intake)* Skip advisory reads for closed and ineligible creates (#501) ([1fe782e](https://github.com/scbrown/seeds/commit/1fe782e74f265af98f1a1857d386ef8cd5c9d2f6))
+
 ## [0.43.3] - 2026-12-16
 
 ### Fixed

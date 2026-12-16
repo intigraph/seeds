@@ -26,7 +26,7 @@ fn populated_windows(
             .map(|w| format!("<{w}>"))
             .collect::<Vec<_>>()
             .join(" ");
-        let query = format!("SELECT DISTINCT ?window WHERE {{ VALUES ?window {{ {values} }} GRAPH ?window {{ ?m a <{}Message>{recipient}{sent_filter} . }} }} LIMIT {}", vocab::SCHEMA, chunk.len() + 1);
+        let query = format!("SELECT DISTINCT ?window WHERE {{ VALUES ?window {{ {values} }} GRAPH ?window {{ {} . }} }} LIMIT {}", subject_pattern(recipient, sent_filter), chunk.len() + 1);
         let (rows, truncated) = select(&query)?;
         if truncated || rows.len() > chunk.len() {
             return Err(SdError::failed(
@@ -49,6 +49,18 @@ fn populated_windows(
         .filter(|w| populated.contains(*w))
         .cloned()
         .collect())
+}
+
+/// The message subject pattern. A bound recipient leads, so the remote engine
+/// seeks the recipient index and only then checks type, instead of expanding
+/// every message in the window first (the inbox read uses the same order).
+fn subject_pattern(recipient: &str, sent_filter: &str) -> String {
+    let s = vocab::SCHEMA;
+    if recipient.is_empty() {
+        format!("?m a <{s}Message>{sent_filter}")
+    } else {
+        format!("?m{recipient} ; a <{s}Message>{sent_filter}")
+    }
 }
 
 fn facts(
@@ -126,7 +138,7 @@ fn collect_selected(
     let recipient = recipient
         .map(|r| {
             format!(
-                " ; <{}recipient> <{}>",
+                " <{}recipient> <{}>",
                 vocab::SCHEMA,
                 vocab::principal_iri(r)
             )
@@ -140,7 +152,15 @@ fn collect_selected(
     } else {
         sent_filter
     };
-    let windows = populated_windows(windows, &recipient, &sent_filter, &mut select)?;
+    // An unread mailbox read is bounded to the exact recipient, the unread
+    // predicate and one exact window per query. It never runs the window
+    // union probe: with the read predicate that scan is what outran the
+    // server's read deadline. The live TTL scope keeps the window count small.
+    let windows = if unread && !recipient.is_empty() {
+        windows.to_vec()
+    } else {
+        populated_windows(windows, &recipient, &sent_filter, &mut select)?
+    };
     for window in &windows {
         let mut after = String::new();
         let mut complete = false;
@@ -150,7 +170,7 @@ fn collect_selected(
             } else {
                 format!("FILTER(STR(?m) > \"{}\")", escape_literal(&after))
             };
-            let query = format!("SELECT DISTINCT ?m WHERE {{ GRAPH <{window}> {{ ?m a <{}Message>{recipient}{sent_filter} . {cursor} }} }} ORDER BY STR(?m) LIMIT {SUBJECT_PAGE}", vocab::SCHEMA);
+            let query = format!("SELECT DISTINCT ?m WHERE {{ GRAPH <{window}> {{ {} . {cursor} }} }} ORDER BY STR(?m) LIMIT {SUBJECT_PAGE}", subject_pattern(&recipient, &sent_filter));
             let (rows, truncated) = select(&query)?;
             if truncated || rows.len() > SUBJECT_PAGE {
                 return Err(SdError::failed(format!(
@@ -250,13 +270,19 @@ mod tests {
     }
 
     #[test]
-    fn unread_pushes_the_read_predicate_into_presence_and_subject_queries() {
+    fn unread_recipient_reads_are_exact_window_recipient_first_and_bounded() {
         let windows: Vec<String> = vec![
             "https://example.org/mail/a".into(),
             "https://example.org/mail/b".into(),
         ];
         let not_read = format!(
             "FILTER NOT EXISTS {{ ?m <{}dateRead> ?read . FILTER(isLiteral(?read)) }}",
+            vocab::SCHEMA
+        );
+        let lead = format!(
+            "?m <{}recipient> <{}> ; a <{}Message>",
+            vocab::SCHEMA,
+            vocab::principal_iri("reader"),
             vocab::SCHEMA
         );
         let mut seen = Vec::new();
@@ -266,25 +292,47 @@ mod tests {
             Some("2026-11-13T06:00:00Z"),
             |q| {
                 seen.push(q.to_string());
-                assert!(q.contains(&not_read), "{q}");
-                assert!(q.contains("FILTER(?sent >="), "{q}");
-                if q.starts_with("SELECT DISTINCT ?window") {
-                    return Ok((
-                        vec![BTreeMap::from([(
-                            "window".into(),
-                            Obj::Iri(windows[1].clone()),
-                        )])],
-                        false,
-                    ));
-                }
-                assert!(q.starts_with("SELECT DISTINCT ?m"), "{q}");
-                assert!(q.contains(&format!("GRAPH <{}>", windows[1])), "{q}");
                 Ok((vec![], false))
             },
         )
         .unwrap();
-        assert_eq!(seen.len(), 2);
         assert!(listing.messages.is_empty() && listing.warnings.is_empty());
+        // One bounded subject query per exact window; no window union probe.
+        assert_eq!(seen.len(), windows.len());
+        for (q, w) in seen.iter().zip(&windows) {
+            assert!(q.starts_with("SELECT DISTINCT ?m"), "{q}");
+            assert!(q.contains(&format!("GRAPH <{w}>")), "{q}");
+            assert!(!q.contains("?window"), "{q}");
+            assert!(q.contains(&lead), "{q}");
+            assert!(q.contains(&not_read), "{q}");
+            assert!(q.contains("FILTER(?sent >="), "{q}");
+            assert!(q.contains(&format!("LIMIT {SUBJECT_PAGE}")), "{q}");
+        }
+    }
+
+    #[test]
+    fn unread_without_a_recipient_keeps_the_presence_probe() {
+        let windows: Vec<String> = vec![
+            "https://example.org/mail/a".into(),
+            "https://example.org/mail/b".into(),
+        ];
+        let mut seen = Vec::new();
+        collect_unread(&windows, None, None, |q| {
+            seen.push(q.to_string());
+            assert!(q.contains("dateRead"), "{q}");
+            assert!(
+                q.contains(&format!("?m a <{}Message>", vocab::SCHEMA)),
+                "{q}"
+            );
+            Ok((vec![], false))
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].starts_with("SELECT DISTINCT ?window"),
+            "{}",
+            seen[0]
+        );
         // The ordinary listing keeps read mail: no read predicate.
         collect(&windows, Some("reader"), None, |q| {
             assert!(!q.contains("dateRead"), "{q}");

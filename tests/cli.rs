@@ -4605,3 +4605,46 @@ fn a_repo_label_is_checked_and_a_work_seed_without_one_is_advised() {
     assert_eq!(code(&o), 5, "{}", err(&o));
     sb.ok(&["label", "add", &id, "repo:scbrown/seeds"]);
 }
+
+#[test]
+fn review_status_transitions_and_ready_visibility() {
+    let sb = Sandbox::new("review-status");
+    let created = sb.ok(&["create", "review example", "--silent"]);
+    let id = created.trim();
+    let update = |state: &str| sb.ok(&["update", id, "--status", state]);
+    let refuse = |state: &str| {
+        let before = sb.json(&["show", id]);
+        assert!(!sb.run(&["update", id, "--status", state]).status.success());
+        assert_eq!(sb.json(&["show", id]), before);
+    };
+    assert_eq!(ids(&sb.json(&["ready"])), [id]);
+    refuse("awaiting_acceptance");
+    update("in_review");
+    update("open");
+    assert_eq!(ids(&sb.json(&["ready"])), [id]);
+    update("in_progress");
+    refuse("awaiting_acceptance");
+    for (state, glyph) in [("in_review", "◉"), ("awaiting_acceptance", "◷")] {
+        update(state);
+        assert!(ids(&sb.json(&["ready"])).is_empty());
+        assert_eq!(sb.json(&["show", id])[0]["status"], state);
+        assert_eq!(ids(&sb.json(&["list", "--status", state])), [id]);
+        assert!(sb.ok(&["list"]).contains(glyph));
+        assert!(!sb.run(&["update", id, "--claim"]).status.success());
+        for invalid in ["in_progress", "blocked", "deferred", "hooked"] {
+            refuse(invalid);
+        }
+    }
+    refuse("in_review");
+    update("open");
+    assert_eq!(ids(&sb.json(&["ready"])), [id]);
+    update("in_review");
+    update("closed");
+    refuse("in_review");
+    refuse("awaiting_acceptance");
+    update("open");
+    update("in_review");
+    update("awaiting_acceptance");
+    sb.ok(&["close", id, "--reason", "proof verified"]);
+    assert_eq!(sb.json(&["show", id])[0]["status"], "closed");
+}

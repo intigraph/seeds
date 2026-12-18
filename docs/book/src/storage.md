@@ -82,8 +82,8 @@ These are vocabulary names, not hosts anyone contacts.
 | id | `schema:identifier` | `"sd-a3f"` |
 | title | `schema:name` **and** `rdfs:label` | the same string in both (quipu's label floor and `/search` read `rdfs:label`; the shapes hold them equal) |
 | description | `schema:description` | string |
-| status | `seeds:status` | `open`, `hooked`, `in_progress`, `blocked`, `deferred`, `closed`, `tombstone`: the field the claim compare-and-set reads |
-| public status | `schema:actionStatus` | DERIVED in the same write: `open`/`hooked`/`blocked`/`deferred` are `schema:PotentialActionStatus`, `in_progress` is `ActiveActionStatus`, `closed` with outcome `done` is `CompletedActionStatus`, `closed` with `abandoned`/`superseded`/`failed` is `FailedActionStatus`, a tombstone has none |
+| status | `seeds:status` | `open`, `hooked`, `in_progress`, `in_review`, `awaiting_acceptance`, `blocked`, `deferred`, `closed`, `tombstone`: the field the claim compare-and-set reads |
+| public status | `schema:actionStatus` | DERIVED in the same write: `open`/`hooked`/`blocked`/`deferred` are `schema:PotentialActionStatus`, `in_progress`/`in_review`/`awaiting_acceptance` are `ActiveActionStatus`, `closed` with outcome `done` is `CompletedActionStatus`, `closed` with `abandoned`/`superseded`/`failed` is `FailedActionStatus`, a tombstone has none |
 | compare-and-set token | `schema:version` | integer, 1 at create, +1 per write |
 | priority | `seeds:priority` | integer 0-4 |
 | type | `seeds:issueType` | `task`, `bug`, `feature`, `epic`, `chore`, `docs`, `question`, `ops` |

@@ -15,7 +15,7 @@ sd update sd-a3f --defer 2026-10-15      # hide from ready until then
 | `--title`, `-d, --description`, `--notes`, `--design`, `--acceptance-criteria` (alias `--acceptance`) | set the text (see below for replacing existing text) |
 | `--if-revision N` | require this exact item revision (one target); exit 4 with bounded conflict diagnostics on mismatch, even for independent fields; see [caller revision guards](../storage.md#caller-revision-guards) |
 | `--force` | allow replacing a non-empty description, notes, design, acceptance criteria or agent context with different content |
-| `-s, --status` | `open`, `in_progress`, `blocked`, `deferred`, `closed` |
+| `-s, --status` | `open`, `hooked`, `in_progress`, `in_review`, `awaiting_acceptance`, `blocked`, `deferred`, `closed` |
 | `-p, --priority` | `0`-`4` or `P0`-`P4` |
 | `--assignee NAME` | set the assignee (`""` clears it) |
 | `--owner WHO` | set the owner (`""` clears it) |
@@ -30,6 +30,13 @@ sd update sd-a3f --defer 2026-10-15      # hide from ready until then
 | `--add-label`, `--remove-label` | repeatable |
 | `--defer DATE` | hide from `ready` until this date or instant (`""` clears it) |
 | `--workflow-run RUN` | the shuttle run driving it (`""` clears it); see [Formulas](../formulas.md) |
+
+When a pull request opens, move an `open` or `in_progress` seed to `in_review`
+(◉). If it closes unmerged, return the seed to `open`. On merge, close the
+seed or move it to `awaiting_acceptance` (◷) for post-merge verification.
+Close it when verification passes or return it to `open` if verification fails.
+Both states stay visible in `sd list`, keep dependents blocked and stay out
+of `sd ready`.
 
 **`--claim` is a compare-and-set.** It succeeds for exactly one caller: a
 second claimer, or a claim on a blocked or non-open seed, exits **4** and

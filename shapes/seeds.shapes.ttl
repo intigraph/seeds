@@ -129,8 +129,8 @@ seeds:SeedShape a sh:NodeShape ;
         sh:path seeds:status ;
         sh:minCount 1 ;
         sh:maxCount 1 ;
-        sh:in ("open" "hooked" "in_progress" "blocked" "deferred" "closed" "tombstone") ;
-        sh:message "seeds: status is exactly one of open|hooked|in_progress|blocked|deferred|closed|tombstone" ;
+        sh:in ("open" "hooked" "in_progress" "in_review" "awaiting_acceptance" "blocked" "deferred" "closed" "tombstone") ;
+        sh:message "seeds: status is exactly one of open|hooked|in_progress|in_review|awaiting_acceptance|blocked|deferred|closed|tombstone" ;
     ] ;
     sh:property [
         sh:path schema:version ;
@@ -259,7 +259,7 @@ seeds:SeedShape a sh:NodeShape ;
     sh:xone (
       [ sh:property [ sh:path seeds:status ; sh:in ("open" "hooked" "blocked" "deferred") ] ;
         sh:property [ sh:path schema:actionStatus ; sh:minCount 1 ; sh:hasValue schema:PotentialActionStatus ] ]
-      [ sh:property [ sh:path seeds:status ; sh:hasValue "in_progress" ] ;
+      [ sh:property [ sh:path seeds:status ; sh:in ("in_progress" "in_review" "awaiting_acceptance") ] ;
         sh:property [ sh:path schema:actionStatus ; sh:minCount 1 ; sh:hasValue schema:ActiveActionStatus ] ]
       [ sh:property [ sh:path seeds:status ; sh:hasValue "closed" ] ;
         sh:property [ sh:path quechua:outcome ; sh:hasValue "done" ] ;

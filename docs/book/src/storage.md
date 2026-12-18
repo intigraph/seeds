@@ -358,6 +358,18 @@ partial metadata and integer overflow refuse the whole write. The CLI JSON key
 contract is unchanged. These facts alone never change priority, dispatch, or
 lifecycle state.
 
+## Pinned remote snapshots
+
+A whole-board read from a shared server is many `/query` requests: a triple
+count, the subjects of each class seeds writes, then their facts in batches.
+Seeds reads the store's watermark once (`GET /watermark`) and issues every one
+of those requests as of that transaction, for both the project graph and its
+ephemeral graph. Writes that commit during the read are not in it, so steady
+writes cannot make the read disagree with itself, and nothing is read twice.
+A short answer at a pinned transaction is a truncation and is refused, not
+retried. A server without `/watermark`, or an empty store, gets the earlier
+read of current state, repeated up to three times while the count moves.
+
 ## Certified remote status counts
 
 A server with declared `board` and `board_items` projections can supply a

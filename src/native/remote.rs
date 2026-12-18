@@ -1966,50 +1966,105 @@ impl RemoteBackend {
         at: Option<u64>,
         classes: &[String],
     ) -> Result<(Facts, usize)> {
-        let total = |f: &Facts| f.values().map(Vec::len).sum::<usize>();
+        // Pin the snapshot: read the store's watermark once and issue every
+        // read of it (count, listings, facts) at that transaction. Writes that
+        // land meanwhile are not seen, so steady writes no longer turn into a
+        // retried read that can still fail.
+        if let Some(pin) = at.map_or_else(|| self.watermark(), |t| Ok(Some(t)))? {
+            return self
+                .graph_facts_pass(graph, Some(pin), classes)?
+                .ok_or_else(|| {
+                    SdError::failed(format!(
+                        "quipu answered fewer facts of {graph} at transaction {pin} than it                          counted there (the server truncates results below the page size);                          refusing a short ledger"
+                    ))
+                });
+        }
+        // A server that names no watermark (older than /watermark, or an
+        // empty store): read current state, and read again if it moved.
         for _attempt in 0..3 {
-            let expected = self.count(graph, at)?;
-            let mut by_subject = Facts::new();
-            if expected == 0 {
-                return Ok((by_subject, 0));
+            if let Some(read) = self.graph_facts_pass(graph, None, classes)? {
+                return Ok(read);
             }
-            let mut listed = BTreeSet::new();
-            for class in classes {
-                listed.extend(self.subjects_where(graph, &format!("?s a <{class}>"), at)?);
-            }
-            self.read_all(graph, &listed, at, &mut by_subject)?;
-            let mut unlisted = 0;
-            if total(&by_subject) < expected {
-                let not_listed: String = classes
-                    .iter()
-                    .map(|c| format!("FILTER NOT EXISTS {{ ?s a <{c}> }} "))
-                    .collect();
-                let others: BTreeSet<String> = self
-                    .subjects_where(graph, &format!("?s ?p ?o {not_listed}"), at)?
-                    .into_iter()
-                    .filter(|s| !listed.contains(s))
-                    .collect();
-                unlisted = others.len();
-                if unlisted > 0 && !FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
-                    eprintln!(
-                        "sd: {unlisted} subject(s) in {graph} are neither seeds nor comments \
-                         (written by something else); finding them needs a full scan of the \
-                         graph on every snapshot, which is slow on a large board"
-                    );
-                }
-                self.read_all(graph, &others, at, &mut by_subject)?;
-            }
-            if total(&by_subject) == expected {
-                return Ok((by_subject, unlisted));
-            }
-            // The graph changed between the count and the reads (or the
-            // server capped a read): read it again rather than return a
-            // short ledger.
         }
         Err(SdError::failed(
             "could not read a consistent snapshot of the remote graph (it kept changing, \
              or the server truncates results below the page size)",
         ))
+    }
+
+    /// One pass of [`Self::graph_facts_listing`] as of `at`: `None` when the
+    /// facts read disagree with the graph's triple count (the graph changed
+    /// between reads, which a pinned `at` rules out, or a read was capped).
+    fn graph_facts_pass(
+        &self,
+        graph: &str,
+        at: Option<u64>,
+        classes: &[String],
+    ) -> Result<Option<(Facts, usize)>> {
+        let total = |f: &Facts| f.values().map(Vec::len).sum::<usize>();
+        let expected = self.count(graph, at)?;
+        let mut by_subject = Facts::new();
+        if expected == 0 {
+            return Ok(Some((by_subject, 0)));
+        }
+        let mut listed = BTreeSet::new();
+        for class in classes {
+            listed.extend(self.subjects_where(graph, &format!("?s a <{class}>"), at)?);
+        }
+        self.read_all(graph, &listed, at, &mut by_subject)?;
+        let mut unlisted = 0;
+        if total(&by_subject) < expected {
+            let not_listed: String = classes
+                .iter()
+                .map(|c| format!("FILTER NOT EXISTS {{ ?s a <{c}> }} "))
+                .collect();
+            let others: BTreeSet<String> = self
+                .subjects_where(graph, &format!("?s ?p ?o {not_listed}"), at)?
+                .into_iter()
+                .filter(|s| !listed.contains(s))
+                .collect();
+            unlisted = others.len();
+            if unlisted > 0 && !FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "sd: {unlisted} subject(s) in {graph} are neither seeds nor comments \
+                     (written by something else); finding them needs a full scan of the \
+                     graph on every snapshot, which is slow on a large board"
+                );
+            }
+            self.read_all(graph, &others, at, &mut by_subject)?;
+        }
+        Ok((total(&by_subject) == expected).then_some((by_subject, unlisted)))
+    }
+
+    /// The store's newest committed transaction (`GET /watermark`), read once
+    /// to pin a snapshot. `None` when there is nothing to pin: an empty store
+    /// (transaction 0 names no committed transaction), a server that does not
+    /// serve the endpoint, an unusable answer, or graph-set reads (their
+    /// transactions are the owner's, not this store's).
+    fn watermark(&self) -> Result<Option<u64>> {
+        #[cfg(unix)]
+        if self.graph_sets.is_some() {
+            return Ok(None);
+        }
+        let response = retry_read(|| {
+            let request = quipu_read_request(
+                self.agent.get(&format!("{}/watermark", self.base)),
+                "watermark",
+            );
+            let request = match self.read_token.as_deref() {
+                Some(token) => request.set("Authorization", &format!("Bearer {token}")),
+                None => request,
+            };
+            request.call().map_err(Box::new)
+        });
+        let body = match response.map_err(|e| *e) {
+            Ok(r) => r
+                .into_string()
+                .map_err(|e| SdError::failed(format!("reading quipu /watermark: {e}")))?,
+            Err(ureq::Error::Transport(t)) => return Err(transport(&self.base, &t)),
+            Err(ureq::Error::Status(..)) => return Ok(None),
+        };
+        Ok(parse_watermark(&body))
     }
 
     /// The old whole-graph read, kept as the reference the batched read is
@@ -2310,6 +2365,13 @@ fn preflight_answer(body: &str) -> Result<(bool, bool, bool)> {
 /// The answer to the old-vocabulary ASK on `graph`, from the server's
 /// response body. Fails closed: anything but a JSON boolean is an error,
 /// never a "no".
+/// The transaction a `/watermark` answer names, if it names a committed one.
+fn parse_watermark(body: &str) -> Option<u64> {
+    serde_json::from_str::<Json>(body).ok()?["watermark_tx"]
+        .as_u64()
+        .filter(|tx| (1..=i64::MAX as u64).contains(tx))
+}
+
 fn ask_answer(graph: &str, body: &str) -> Result<bool> {
     serde_json::from_str::<Json>(body)
         .ok()
@@ -3113,7 +3175,13 @@ impl Backend for RemoteBackend {
     }
 
     fn snapshot(&self, at: Option<u64>) -> Result<Snapshot> {
-        let mut snap = Snapshot::from_graphs(&self.facts(at)?, &self.ephemeral_facts(at)?);
+        // One watermark for both graphs, so the project graph and its
+        // ephemeral graph are read as of the same transaction.
+        let pin = match at {
+            Some(tx) => Some(tx),
+            None => self.watermark()?,
+        };
+        let mut snap = Snapshot::from_graphs(&self.facts(pin)?, &self.ephemeral_facts(pin)?);
         snap.tx = at.unwrap_or(0);
         Ok(snap)
     }
@@ -5925,6 +5993,127 @@ mod tests {
             .read_subjects(fat_graph, &[&small], None, &mut alone)
             .unwrap();
         assert_eq!(alone[&small].len(), 1);
+    }
+
+    // A snapshot pins one watermark: under steady concurrent writes that
+    // change the graph's size, the read still answers the graph exactly as
+    // of one transaction, in one pass (the same /query requests as a quiet
+    // read) and one /watermark request, never a retry.
+    #[test]
+    fn a_snapshot_under_steady_writes_reads_one_watermark_without_retrying() {
+        let Some(server) = quipu_server() else {
+            eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER to a quipu-server binary to run this");
+            return;
+        };
+        let graph = "https://seeds.local/project/pinned";
+        let mut remote = RemoteBackend::connect(&server.base, graph, None, None, &[]).unwrap();
+        remote.register_graph(false).unwrap();
+        let action = term::work_item();
+        let seed = |id: &str| {
+            format!(
+                "<{}> a <{action}> ; <{}> \"{id}\" ; <{}> \"title {id}\" .\n",
+                vocab::item_iri(id),
+                term::identifier(),
+                term::name(),
+            )
+        };
+        let nt: String = (0..20).map(|i| seed(&format!("pin-{i}"))).collect();
+        update(
+            &remote,
+            &format!("INSERT DATA {{ GRAPH <{graph}> {{ {nt} }} }}"),
+        );
+
+        // A quiet read: how many /query requests one pass costs.
+        let queries = seeds_queries(&server.base);
+        let marks = seeds_requests(&server.base, "/watermark");
+        let quiet = remote.graph_facts(graph, None).unwrap();
+        assert_eq!(quiet.len(), 20);
+        let pass = seeds_queries(&server.base) - queries;
+        assert_eq!(seeds_requests(&server.base, "/watermark") - marks, 1);
+
+        // A writer that adds or removes a seed in every transaction.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (base, stop) = (server.base.clone(), stop.clone());
+            let extra: Vec<String> = (0..25).map(|i| seed(&format!("extra-{i}"))).collect();
+            std::thread::spawn(move || {
+                let w = RemoteBackend::connect(&base, graph, None, None, &[]).unwrap();
+                let mut writes = 0u64;
+                for round in 0.. {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let k = round % extra.len();
+                    let op = if (round / extra.len()) % 2 == 0 {
+                        "INSERT"
+                    } else {
+                        "DELETE"
+                    };
+                    update(
+                        &w,
+                        &format!("{op} DATA {{ GRAPH <{graph}> {{ {} }} }}", extra[k]),
+                    );
+                    writes += 1;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                writes
+            })
+        };
+        while latest_tx(&remote) < 5 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        for _ in 0..5 {
+            let before = latest_tx(&remote);
+            let queries = seeds_queries(&server.base);
+            let marks = seeds_requests(&server.base, "/watermark");
+            let read = sorted(remote.graph_facts(graph, None).unwrap());
+            assert_eq!(
+                seeds_queries(&server.base) - queries,
+                pass,
+                "one pass of /query requests: no retry"
+            );
+            assert_eq!(seeds_requests(&server.base, "/watermark") - marks, 1);
+            let after = latest_tx(&remote);
+            // The read is the graph exactly as of one transaction it could
+            // have pinned.
+            let consistent = (before..=after)
+                .rev()
+                .any(|tx| sorted(remote.graph_facts_scan(graph, Some(tx)).unwrap()) == read);
+            assert!(
+                consistent,
+                "the read matches no transaction in {before}..={after}"
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        let writes = writer.join().unwrap();
+        assert!(writes >= 5, "the writer kept writing: {writes}");
+
+        // The whole snapshot pins both graphs with one watermark read.
+        let marks = seeds_requests(&server.base, "/watermark");
+        let snap = remote.snapshot(None).unwrap();
+        assert!(snap.seeds.len() >= 20);
+        assert_eq!(seeds_requests(&server.base, "/watermark") - marks, 1);
+    }
+
+    #[test]
+    fn a_watermark_names_only_a_committed_transaction() {
+        assert_eq!(
+            parse_watermark(r#"{"store_id":"s","watermark_tx":42}"#),
+            Some(42)
+        );
+        // An empty store's 0 names no transaction a read could pin.
+        assert_eq!(
+            parse_watermark(r#"{"store_id":"s","watermark_tx":0}"#),
+            None
+        );
+        assert_eq!(parse_watermark(r#"{"watermark_tx":-1}"#), None);
+        assert_eq!(parse_watermark(r#"{"watermark_tx":"7"}"#), None);
+        assert_eq!(parse_watermark("not json"), None);
+        assert_eq!(
+            parse_watermark(&format!(r#"{{"watermark_tx":{}}}"#, u64::MAX)),
+            None
+        );
     }
 
     /// `/query` requests this server has counted from seeds.

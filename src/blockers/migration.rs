@@ -40,6 +40,10 @@ pub fn migrate(b: &mut dyn Backend, ctx: &Ctx, execute: bool) -> Result<serde_js
             refused.push(serde_json::json!({"issue_id":seed.id,"reason":"multiple conditions or independent date hold"}));
             continue;
         }
+        if crate::model::is_review_status(&seed.status) {
+            refused.push(serde_json::json!({"issue_id":seed.id,"reason":"review in progress"}));
+            continue;
+        }
         let target = markers[0];
         let targets = b.snapshot_seeds(&[target.into()])?;
         if targets.get(target).is_err() {

@@ -381,7 +381,8 @@ Remote and historical reads keep their existing plans. The index probe is
 included in selection time and call counts. Neither
 this plan nor a fast inner result changes the reader's outer freshness limit.
 
-Local owner queries for `in_progress`, `blocked`, `hooked` or `deferred` also
+Local owner queries for `in_progress`, `in_review`, `awaiting_acceptance`,
+`blocked`, `hooked` or `deferred` also
 use the combined owner plan when their other filters allow it. A query that
 does not request `open` cannot select a missing status, so it needs neither
 the status-presence probe nor its transaction-cut retry. Attached-store

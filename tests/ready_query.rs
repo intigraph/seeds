@@ -74,6 +74,18 @@ fn fixture() -> Store {
             ],
         );
     }
+    for state in ["in_review", "awaiting_acceptance"] {
+        let subject = format!("urn:item:{state}");
+        put(
+            &mut store,
+            GRAPH,
+            &[
+                (&subject, rdf_type, action.clone()),
+                (&subject, &identifier, Value::Str(state.into())),
+                (&subject, &status, Value::Str(state.into())),
+            ],
+        );
+    }
     for (id, states) in [
         ("closed", vec!["closed"]),
         ("tombstone", vec!["tombstone"]),

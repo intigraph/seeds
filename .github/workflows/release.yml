@@ -540,3 +540,36 @@ jobs:
             exit 0
           fi
           echo "Notified scbrown/homebrew-tap: $REPO $TAG"
+
+  # The apt publisher reconciles all channels, including nightly. Keep this
+  # independently retryable after publication, even when release-plz was skipped.
+  notify-apt:
+    name: Notify signed apt repository
+    needs: release
+    if: always() && !cancelled() && needs.release.result == 'success' && inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Dispatch release-published to scbrown/apt
+        shell: bash
+        env:
+          # Fine-grained token with Contents write on scbrown/apt only.
+          APT_TOKEN: ${{ secrets.APT_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APT_TOKEN:-}" ]]; then
+            echo "::error::APT_DISPATCH_TOKEN is required to notify scbrown/apt"
+            exit 1
+          fi
+          status="$(printf 'Authorization: Bearer %s\n' "$APT_TOKEN" |
+            curl --silent --show-error --max-time 30 --header @- \
+              --header 'Accept: application/vnd.github+json' \
+              --header 'Content-Type: application/json' \
+              --data '{"event_type":"release-published"}' \
+              --output /dev/null --write-out '%{http_code}' \
+              https://api.github.com/repos/scbrown/apt/dispatches)"
+          if [[ "$status" != 204 ]]; then
+            echo "::error::scbrown/apt dispatch returned HTTP $status (expected 204)"
+            exit 1
+          fi

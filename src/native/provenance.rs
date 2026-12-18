@@ -137,13 +137,13 @@ pub fn headers() -> &'static [(&'static str, String)] {
 /// Wrapper verbs are a closed vocabulary. A syntactically valid token can
 /// still be an item ID, so never forward the supplied string itself.
 fn operation(env: impl Fn(&str) -> Option<String>, fallback: &str) -> String {
-    const VERBS: &[&str] = &[
-        "list", "show", "ready", "create", "update", "comment", "comments", "close", "search",
-        "count", "stats", "reopen", "anchor", "inbox",
+    const WRAPPER_VERBS: &[&str] = &[
+        "create", "update", "comment", "comments", "close", "reopen", "anchor", "inbox",
     ];
     let declared = env("QUIPU_OPERATION").and_then(|v| task_header(&v));
-    VERBS
+    quipu::metrics::operations::OPERATIONS
         .iter()
+        .chain(WRAPPER_VERBS)
         .copied()
         .find(|verb| Some(*verb) == declared.as_deref())
         .or_else(super::command_context::command)
@@ -170,8 +170,7 @@ pub fn apply(req: ureq::Request) -> ureq::Request {
 
 /// Read attribution is separate from writer provenance. An absent caller is
 /// omitted rather than naming the executable as a crew member. Source and
-/// operation are bounded diagnostic declarations, not authentication or metric
-/// labels. Existing servers may ignore these two extension headers.
+/// operation are diagnostic declarations and grant no authority.
 pub fn read_headers_from(
     env: impl Fn(&str) -> Option<String>,
     hostname: impl FnOnce() -> Option<String>,

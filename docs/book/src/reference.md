@@ -92,12 +92,25 @@ keeps growing.
 
 ### Remote request task attribution
 
-Every remote request retains `X-Quipu-Client: seeds`. Set `QUIPU_TASK`
-explicitly to attach diagnostic `X-Quipu-Task` metadata. Valid task ids are
-1–64 ASCII letters, digits, dots, underscores or hyphens after trimming;
-they are lowercased for the server's bounded task label. Invalid or absent
-values send no task header and remain unattributed. This header grants no
-authority and does not change the selected graph, actor or signed writes.
+Every remote CLI request, including health probes and signed writes, sends
+`X-Quipu-Client: seeds/<command>` and `X-Quipu-Operation: <command>`.
+The parsed top-level name stays the same across requests. For example,
+`sd comments add` sends `comments` and `sd status` sends `stats`.
+Library calls outside a CLI scope use client `seeds` and default to the
+read endpoint or `other` for writes.
+
+A wrapper can set `QUIPU_OPERATION` to a label from Quipu’s operation allowlist
+(such as `show`, `ready` or `list`) or a recognized wrapper verb (`create`,
+`update`, `comment`, `comments`, `close`, `reopen`, `anchor` or `inbox`).
+Other values fall back to the parsed command.
+No arguments, item IDs or free text enter the operation header. Quipu can
+group unknown operations under `other`.
+
+Set `QUIPU_TASK` explicitly to attach diagnostic `X-Quipu-Task` metadata.
+Valid task ids are 1–64 ASCII letters, digits, dots, underscores or hyphens
+after trimming and are lowercased. An invalid value suppresses the header.
+When unset, CLI requests default to a bounded task such as `sd-list` or
+`sd-other`.
 
 Remote health, graph-list and query reads preserve explicit caller, session and
 task declarations. With no caller declaration or actual harness context, reads
@@ -108,16 +121,11 @@ actors, authentication and signatures retain their existing contract.
 Reads separately declare `X-Quipu-Source` (default `sd-show`, `sd-list`,
 `sd-ready`, `sd-search`, `sd-stats`, `sd-count`, `sd-create`, `sd-update`,
 `sd-close`, `sd-comments`, `sd-where`, `sd-info`, or `sd-other` from the parsed
-CLI command; library calls outside a CLI scope default to `seeds`) and
-`X-Quipu-Operation` (finite endpoint name: `health`, `graphs`, `query`). Wrappers
-may supply `QUIPU_SOURCE` and `QUIPU_OPERATION`, using the same bounded token
-syntax as task ids. A supplied wrapper source such as `st-anchor` remains the
-outer attribution. No command arguments or item/message text enter the default
-source value. Command scope is restored after a call or failure without changing
-the process environment or write actor. These are diagnostic extension headers, not authenticated
-identity or new metric labels. Servers that do not expose them still cannot
-join a completion to its source operation; header propagation alone does not
-prove that server visibility. No request body or credential is logged.
+CLI command). Library calls outside a CLI scope default to `seeds`.
+Wrappers may supply `QUIPU_SOURCE` using the same bounded token syntax as
+task ids. A supplied wrapper source such as `st-anchor` remains the outer
+attribution. Command scope is restored after a call or failure. Diagnostic
+headers grant no authority and do not change the graph, actor or signature.
 
 Owner-filtered readiness discovers only explicitly open candidates before
 checking dependencies. Closed ownership history does not create readiness

@@ -158,6 +158,25 @@ mod tests {
         assert_eq!(client(), "seeds");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn request_worker_inherits_and_restores_command() {
+        let cli = super::super::cli::Cli::try_parse_from(["sd", "list"]).unwrap();
+        let _outer = Scope::new(&cli.command);
+        let inherit = Scope::inherit();
+        std::thread::spawn(move || {
+            {
+                let _scope = inherit();
+                assert_eq!(command(), Some("list"));
+                assert_eq!(source(), "sd-list");
+            }
+            assert_eq!(command(), None);
+            assert_eq!(source(), "seeds");
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn nested_command_labels_and_parallel_scopes_do_not_leak() {
         let cli = super::super::cli::Cli::try_parse_from(["sd", "list"]).unwrap();

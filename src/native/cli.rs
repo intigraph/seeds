@@ -2120,6 +2120,23 @@ mod tests {
     }
 
     #[test]
+    fn every_verb_declares_its_canonical_operation() {
+        for (args, name, _) in CASES {
+            let cli = parse(args);
+            let _scope = super::super::command_context::Scope::new(&cli.command);
+            let headers = super::super::provenance::read_declarations_from(|_| None, "health");
+            assert_eq!(
+                headers[1],
+                (
+                    "X-Quipu-Operation",
+                    name.split_whitespace().next().unwrap().to_owned()
+                ),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
     fn every_verb_parses_with_its_name_and_write_class() {
         for (args, name, writes) in CASES {
             let cli = parse(args);

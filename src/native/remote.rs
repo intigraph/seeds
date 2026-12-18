@@ -4946,6 +4946,7 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(get("X-Quipu-Client"), ["seeds/show"], "{line}");
+            assert_eq!(get("X-Quipu-Operation"), ["show"], "{line}");
             for (name, value) in expected {
                 assert_eq!(get(name), [value.as_str()], "{line}: {name}");
             }

@@ -368,7 +368,9 @@ ephemeral graph. Writes that commit during the read are not in it, so steady
 writes cannot make the read disagree with itself, and nothing is read twice.
 A short answer at a pinned transaction is a truncation and is refused, not
 retried. A server without `/watermark`, or an empty store, gets the earlier
-read of current state, repeated up to three times while the count moves.
+read of current state, repeated up to three times while the count moves, and
+sd says once that it is reading unpinned. A server that refuses `/watermark`
+(HTTP 401 or 403) or fails it is an error, not a reason to read unpinned.
 
 ## Certified remote status counts
 

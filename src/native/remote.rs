@@ -2079,19 +2079,22 @@ impl RemoteBackend {
                 .into_string()
                 .map_err(|e| SdError::failed(format!("reading quipu /watermark: {e}")))?,
             Err(ureq::Error::Transport(t)) => return Err(transport(&self.base, &t)),
-            Err(ureq::Error::Status(code, _)) => {
-                // An older server without the endpoint falls back quietly; a
-                // refused one is a configuration problem worth saying once.
-                if matches!(code, 401 | 403)
-                    && !WATERMARK_FALLBACK_LOGGED.swap(true, Ordering::Relaxed)
-                {
+            // Only a server that does not serve the endpoint (older than
+            // /watermark) falls back to unpinned reads, said once per process.
+            // A refusal (401/403) or a failing server is an error: falling back
+            // would hide exactly the deployment the pin exists for.
+            Err(ureq::Error::Status(code @ (404 | 405 | 501), _)) => {
+                if !WATERMARK_FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
                     eprintln!(
-                        "sd: quipu answered /watermark with HTTP {code}; reading snapshots \
+                        "sd: quipu does not serve /watermark (HTTP {code}); reading snapshots \
                          unpinned (retried while writes land), which can fail under \
                          steady writes"
                     );
                 }
                 return Ok(None);
+            }
+            Err(ureq::Error::Status(code, r)) => {
+                return Err(read_status_error("/watermark", code, r));
             }
         };
         Ok(parse_watermark(&body))
@@ -6053,6 +6056,24 @@ mod tests {
             &format!("INSERT DATA {{ GRAPH <{graph}> {{ {nt} }} }}"),
         );
 
+        // Servers older than /watermark (the older releases in the CI matrix)
+        // answer 404: there the snapshot takes the unpinned fallback, says so
+        // once, and still reads the quiet graph without an error.
+        let serves_watermark = ureq::get(&format!("{}/watermark", server.base))
+            .call()
+            .is_ok();
+        if !serves_watermark {
+            assert_eq!(remote.watermark().unwrap(), None);
+            assert!(WATERMARK_FALLBACK_LOGGED.load(Ordering::Relaxed));
+            assert_eq!(remote.graph_facts(graph, None).unwrap().len(), 20);
+            assert!(remote.snapshot(None).unwrap().seeds.len() >= 20);
+            eprintln!(
+                "note: this quipu server does not serve /watermark; asserted the unpinned \
+                 fallback, not the pinned read under steady writes"
+            );
+            return;
+        }
+
         // A quiet read: how many /query requests one pass costs.
         let queries = seeds_queries(&server.base);
         let marks = seeds_requests(&server.base, "/watermark");
@@ -6164,6 +6185,57 @@ mod tests {
             );
             assert!(get("x-quipu-source").is_some(), "{headers:?}");
             assert!(get("x-quipu-operation").is_some(), "{headers:?}");
+        }
+    }
+
+    // Only a server without the endpoint falls back to unpinned reads; a
+    // refused or failing /watermark is an error, not a silent "no pin".
+    #[test]
+    fn only_a_missing_watermark_endpoint_falls_back() {
+        fn answering(status: &'static str, body: &'static str) -> String {
+            use std::io::{BufRead, BufReader, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut reader = BufReader::new(stream);
+                    let mut first = String::new();
+                    let _ = reader.read_line(&mut first);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                    // Only the watermark answers `status`; the connect-time
+                    // health check is answered healthy.
+                    let (status, body) = if first.starts_with("GET /watermark ") {
+                        (status, body)
+                    } else {
+                        ("200 OK", "{}")
+                    };
+                    let _ = write!(
+                        reader.into_inner(),
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            base
+        }
+        let watermark = |status, body| {
+            RemoteBackend::connect(&answering(status, body), "urn:g", None, None, &[])
+                .unwrap()
+                .watermark()
+        };
+        assert_eq!(
+            watermark("200 OK", r#"{"watermark_tx":9}"#).unwrap(),
+            Some(9)
+        );
+        assert_eq!(watermark("404 Not Found", "").unwrap(), None);
+        assert!(WATERMARK_FALLBACK_LOGGED.load(Ordering::Relaxed));
+        for refused in ["401 Unauthorized", "403 Forbidden"] {
+            let err = watermark(refused, r#"{"error":"no"}"#).unwrap_err();
+            assert!(err.to_string().contains("/watermark"), "{err}");
         }
     }
 

@@ -1,0 +1,15 @@
+groups:
+  - name: seeds-apt
+    rules:
+      - alert: SeedsAptCanaryLag
+        expr: time() - seeds_apt_missing_release_timestamp_seconds > 3600
+        labels:
+          severity: warning
+        annotations:
+          summary: 'seeds {{ $labels.version }} missing from canary on {{ $labels.arch }} for over an hour'
+      - alert: SeedsAptCheckStale
+        expr: absent(seeds_apt_check_timestamp_seconds) or time() - seeds_apt_check_timestamp_seconds > 900
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Check the seeds apt canary collector'

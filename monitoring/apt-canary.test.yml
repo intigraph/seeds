@@ -1,0 +1,41 @@
+rule_files:
+  - apt-canary.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'seeds_apt_missing_release_timestamp_seconds{arch="arm64",version="1.2.3"}'
+        values: '0+0x61 stale'
+      - series: seeds_apt_check_timestamp_seconds
+        values: '0+60x62'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: SeedsAptCanaryLag
+        exp_alerts: []
+      - eval_time: 61m
+        alertname: SeedsAptCanaryLag
+        exp_alerts:
+          - exp_labels:
+              arch: arm64
+              version: 1.2.3
+              severity: warning
+            exp_annotations:
+              summary: seeds 1.2.3 missing from canary on arm64 for over an hour
+      - eval_time: 62m
+        alertname: SeedsAptCanaryLag
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: SeedsAptCheckStale
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: seeds_apt_check_timestamp_seconds
+        values: '0+0x16'
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: SeedsAptCheckStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: Check the seeds apt canary collector

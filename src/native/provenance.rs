@@ -134,8 +134,33 @@ pub fn headers() -> &'static [(&'static str, String)] {
     })
 }
 
+/// Wrapper verbs are a closed vocabulary. A syntactically valid token can
+/// still be an item ID, so never forward the supplied string itself.
+fn operation(env: impl Fn(&str) -> Option<String>, fallback: &str) -> String {
+    const WRAPPER_VERBS: &[&str] = &[
+        "create", "update", "comment", "comments", "close", "reopen", "anchor", "inbox",
+    ];
+    let declared = env("QUIPU_OPERATION").and_then(|v| task_header(&v));
+    quipu::metrics::operations::OPERATIONS
+        .iter()
+        .chain(WRAPPER_VERBS)
+        .copied()
+        .find(|verb| Some(*verb) == declared.as_deref())
+        .or_else(super::command_context::command)
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+fn write_operation(req: ureq::Request) -> ureq::Request {
+    req.set(
+        "X-Quipu-Operation",
+        &operation(|key| std::env::var(key).ok(), "other"),
+    )
+}
+
 /// Set this process's provenance headers on a request.
-pub fn apply(mut req: ureq::Request) -> ureq::Request {
+pub fn apply(req: ureq::Request) -> ureq::Request {
+    let mut req = write_operation(req);
     req = req.set("X-Quipu-Client", &super::command_context::client());
     for (name, value) in headers() {
         req = req.set(name, value);
@@ -145,8 +170,7 @@ pub fn apply(mut req: ureq::Request) -> ureq::Request {
 
 /// Read attribution is separate from writer provenance. An absent caller is
 /// omitted rather than naming the executable as a crew member. Source and
-/// operation are bounded diagnostic declarations, not authentication or metric
-/// labels. Existing servers may ignore these two extension headers.
+/// operation are diagnostic declarations and grant no authority.
 pub fn read_headers_from(
     env: impl Fn(&str) -> Option<String>,
     hostname: impl FnOnce() -> Option<String>,
@@ -197,7 +221,7 @@ pub fn signed_read_headers_from(
 /// the verified key (never these headers) supplies the actor (aegis-dnw).
 pub fn read_declarations_from(
     env: impl Fn(&str) -> Option<String>,
-    operation: &str,
+    endpoint: &str,
 ) -> [(&'static str, String); 2] {
     [
         (
@@ -206,12 +230,7 @@ pub fn read_declarations_from(
                 .and_then(|v| task_header(&v))
                 .unwrap_or_else(|| super::command_context::source().to_string()),
         ),
-        (
-            "X-Quipu-Operation",
-            env("QUIPU_OPERATION")
-                .and_then(|v| task_header(&v))
-                .unwrap_or_else(|| operation.to_string()),
-        ),
+        ("X-Quipu-Operation", operation(env, endpoint)),
     ]
 }
 
@@ -245,7 +264,7 @@ pub fn apply_read(mut req: ureq::Request, operation: &str) -> ureq::Request {
 /// [`apply_signed`]); the signature covers method, path, content type and
 /// body, so these diagnostic headers do not alter it.
 pub fn apply_signed_read(mut req: ureq::Request, operation: &str) -> ureq::Request {
-    req = read_priority(req);
+    req = read_priority(signed_metadata(req));
     for (name, value) in signed_read_headers_from(
         |k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned()),
         operation,
@@ -272,7 +291,11 @@ pub(super) fn hostname() -> Option<String> {
 
 /// Diagnostic metadata cannot assert the agent/session on a signed request.
 /// The receiving protected registry supplies both fields from the verified key.
-pub fn apply_signed(mut req: ureq::Request) -> ureq::Request {
+pub fn apply_signed(req: ureq::Request) -> ureq::Request {
+    write_operation(signed_metadata(req))
+}
+
+fn signed_metadata(mut req: ureq::Request) -> ureq::Request {
     req = req.set("X-Quipu-Client", &super::command_context::client());
     for (name, value) in headers() {
         if !matches!(*name, "X-Quipu-Agent" | "X-Quipu-Session") {

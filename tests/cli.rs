@@ -4691,3 +4691,49 @@ fn simple_show_uses_one_query_and_reports_replica_lag() {
         7
     );
 }
+
+#[test]
+fn closed_children_guard_is_opt_in_and_refuses_unsupported_storage() {
+    let s = Sandbox::new("closed-children");
+    let parent = s.json(&["create", "parent"]);
+    let id = parent["id"].as_str().unwrap();
+    let child = s.json(&["create", "child", "--parent", id]);
+    let before = s.json(&["show", id]);
+    assert_eq!(before[0]["revision"], 1);
+    for evidence in ["null", "{}", "[", "[\"\"]", "[\"a\",\"a\"]", "[]"] {
+        let result = s.run(&[
+            "update",
+            id,
+            "--status",
+            "closed",
+            "--if-revision",
+            "1",
+            "--if-closed-children",
+            evidence,
+            "--transition-comment",
+            "done",
+        ]);
+        assert!(!result.status.success());
+        if evidence == "[]" {
+            assert!(String::from_utf8_lossy(&result.stderr).contains("cannot atomically guard"));
+        }
+    }
+    assert!(!s
+        .run(&[
+            "update",
+            id,
+            "--status",
+            "closed",
+            "--if-closed-children",
+            "[]"
+        ])
+        .status
+        .success());
+    assert_eq!(s.json(&["show", id]), before);
+    s.ok(&["update", id, "--status", "closed", "--if-revision", "1"]);
+    assert_eq!(s.json(&["show", id])[0]["status"], "closed");
+    assert_eq!(
+        s.json(&["show", child["id"].as_str().unwrap()])[0]["status"],
+        "open"
+    );
+}

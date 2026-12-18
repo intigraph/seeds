@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.43.8] - 2026-12-18
+
+### Added
+
+- *(remote)* Use the Quipu operation allowlist for wrapper declarations (#509) ([163b3f3](https://github.com/scbrown/seeds/commit/163b3f32d6be84ba416ed1807d0df6360c0afbd4))
+- *(release)* Alert on missing seeds versions in the apt canary index ([f1df943](https://github.com/scbrown/seeds/commit/f1df9436542a0fa501a0a249620d43d32d93b476))
+
+### Fixed
+
+- *(release)* Notify the signed apt repository after publication ([fcefeac](https://github.com/scbrown/seeds/commit/fcefeacb46edee942efc3892d94fdebd9d539fcd))
+
 ## [0.43.7] - 2026-12-18
 
 ### Fixed

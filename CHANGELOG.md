@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.43.6] - 2026-12-18
+
+### Perf
+
+- *(read-stream)* Retain cached facts across replica proof renewals (#505) ([1996670](https://github.com/scbrown/seeds/commit/1996670066e6a8b4b83c0d4c13ea8aa79e48b3ee))
+
 ## [0.43.5] - 2026-12-18
 
 ### Perf

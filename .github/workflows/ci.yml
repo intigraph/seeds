@@ -256,3 +256,5 @@ jobs:
           python3 scripts/test-repository-share-query.py
           python3 scripts/test-repository-knowledge.py
           python3 scripts/test-repository-share-publication.py
+          python3 scripts/test-apt-dispatch.py
+          python3 scripts/test-apt-canary.py

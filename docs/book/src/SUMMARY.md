@@ -67,6 +67,7 @@
 - [The stack](stack.md)
 - [Docs map](docs-map.md)
   - [Reproducible release API comparison](semver-baseline.md)
+  - [Signed apt release delivery](apt-delivery.md)
 
 - [Specification replacement and acknowledgement](rescope.md)
 

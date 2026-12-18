@@ -204,6 +204,8 @@ fn subjects_query(graph: &str, subjects: &[&String]) -> String {
 /// Whether this process has already said that a snapshot needed the
 /// full-scan fallback (said once, not per snapshot).
 static FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+/// Whether the unpinned-snapshot fallback (no usable `/watermark`) was logged.
+static WATERMARK_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Facts grouped by subject IRI.
 type Facts = BTreeMap<String, Vec<Fact>>;
@@ -1975,7 +1977,9 @@ impl RemoteBackend {
                 .graph_facts_pass(graph, Some(pin), classes)?
                 .ok_or_else(|| {
                     SdError::failed(format!(
-                        "quipu answered fewer facts of {graph} at transaction {pin} than it                          counted there (the server truncates results below the page size);                          refusing a short ledger"
+                        "quipu answered fewer facts of {graph} at transaction {pin} than it \
+                         counted there (the server truncates results below the page size); \
+                         refusing a short ledger"
                     ))
                 });
         }
@@ -2046,14 +2050,27 @@ impl RemoteBackend {
         if self.graph_sets.is_some() {
             return Ok(None);
         }
+        // Authenticate the GET as /query reads are: the read bearer when one
+        // is configured, else a fresh attestation per attempt, so a deployment
+        // that requires signed reads still pins its snapshots.
         let response = retry_read(|| {
-            let request = quipu_read_request(
-                self.agent.get(&format!("{}/watermark", self.base)),
-                "watermark",
-            );
-            let request = match self.read_token.as_deref() {
-                Some(token) => request.set("Authorization", &format!("Bearer {token}")),
-                None => request,
+            let request = match (self.read_token.as_deref(), &self.signer) {
+                (Some(token), _) => quipu_read_request(
+                    self.agent.get(&format!("{}/watermark", self.base)),
+                    "watermark",
+                )
+                .set("Authorization", &format!("Bearer {token}")),
+                (None, Some(_)) => super::provenance::apply_signed_read(
+                    self.signed_request("GET", "/watermark", "", b"")
+                        .map_err(|e| {
+                            Box::new(ureq::Error::from(std::io::Error::other(e.to_string())))
+                        })?,
+                    "watermark",
+                ),
+                (None, None) => quipu_read_request(
+                    self.agent.get(&format!("{}/watermark", self.base)),
+                    "watermark",
+                ),
             };
             request.call().map_err(Box::new)
         });
@@ -2062,7 +2079,20 @@ impl RemoteBackend {
                 .into_string()
                 .map_err(|e| SdError::failed(format!("reading quipu /watermark: {e}")))?,
             Err(ureq::Error::Transport(t)) => return Err(transport(&self.base, &t)),
-            Err(ureq::Error::Status(..)) => return Ok(None),
+            Err(ureq::Error::Status(code, _)) => {
+                // An older server without the endpoint falls back quietly; a
+                // refused one is a configuration problem worth saying once.
+                if matches!(code, 401 | 403)
+                    && !WATERMARK_FALLBACK_LOGGED.swap(true, Ordering::Relaxed)
+                {
+                    eprintln!(
+                        "sd: quipu answered /watermark with HTTP {code}; reading snapshots \
+                         unpinned (retried while writes land), which can fail under \
+                         steady writes"
+                    );
+                }
+                return Ok(None);
+            }
         };
         Ok(parse_watermark(&body))
     }
@@ -2362,9 +2392,6 @@ fn preflight_answer(body: &str) -> Result<(bool, bool, bool)> {
     ))
 }
 
-/// The answer to the old-vocabulary ASK on `graph`, from the server's
-/// response body. Fails closed: anything but a JSON boolean is an error,
-/// never a "no".
 /// The transaction a `/watermark` answer names, if it names a committed one.
 fn parse_watermark(body: &str) -> Option<u64> {
     serde_json::from_str::<Json>(body).ok()?["watermark_tx"]
@@ -2372,6 +2399,9 @@ fn parse_watermark(body: &str) -> Option<u64> {
         .filter(|tx| (1..=i64::MAX as u64).contains(tx))
 }
 
+/// The answer to the old-vocabulary ASK on `graph`, from the server's
+/// response body. Fails closed: anything but a JSON boolean is an error,
+/// never a "no".
 fn ask_answer(graph: &str, body: &str) -> Result<bool> {
     serde_json::from_str::<Json>(body)
         .ok()
@@ -6094,6 +6124,47 @@ mod tests {
         let snap = remote.snapshot(None).unwrap();
         assert!(snap.seeds.len() >= 20);
         assert_eq!(seeds_requests(&server.base, "/watermark") - marks, 1);
+    }
+
+    // The watermark GET authenticates like the reads it pins: the read
+    // bearer when configured, else a signed read, so a deployment that
+    // requires signed reads does not silently fall back to unpinned reads.
+    #[test]
+    fn the_watermark_read_is_signed_without_a_read_bearer() {
+        for configured in [false, true] {
+            let (base, seen) = recording_server();
+            let mut signer = super::super::attest::Signer::from_seed([7; 32], "s", "i").unwrap();
+            signer.audience = super::super::attest::Audience::LegacyV1;
+            let backend = RemoteBackend::connect(&base, "urn:g", None, Some(signer), &[])
+                .unwrap()
+                .with_read_token(configured.then(|| "FAKE_READ".into()), &[])
+                .unwrap();
+            assert_eq!(backend.watermark().unwrap(), None);
+            let requests = seen.lock().unwrap();
+            let marks: Vec<_> = requests
+                .iter()
+                .filter(|(line, _)| line.starts_with("GET /watermark "))
+                .collect();
+            assert_eq!(marks.len(), 1, "{requests:?}");
+            let headers = &marks[0].1;
+            let get = |key: &str| {
+                headers
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, v)| v.as_str())
+            };
+            assert_eq!(
+                get("authorization"),
+                configured.then_some("Bearer FAKE_READ")
+            );
+            assert_eq!(
+                get(super::super::attest::HEADER).is_some(),
+                !configured,
+                "{headers:?}"
+            );
+            assert!(get("x-quipu-source").is_some(), "{headers:?}");
+            assert!(get("x-quipu-operation").is_some(), "{headers:?}");
+        }
     }
 
     #[test]

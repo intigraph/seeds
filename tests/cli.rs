@@ -942,7 +942,8 @@ fn result_envelope_malformed_remote_read_stays_failed() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let thread = std::thread::spawn(move || {
-        for reply in ["ok", "private malformed response"] {
+        // A simple `show` is one POST /query: no health or stats preflight.
+        for reply in ["private malformed response"] {
             let (stream, _) = test_tcp::accept_until(
                 &listener,
                 std::time::Instant::now() + std::time::Duration::from_secs(30),

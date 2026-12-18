@@ -10,6 +10,11 @@ pub(super) fn dependency_edges() -> [String; 4] {
     ]
 }
 
+/// A show response that does not decode is malformed, like any other read.
+fn invalid_show(message: &str) -> SdError {
+    SdError::failed(message).with_details(json!({"category":"MALFORMED_RESPONSE"}))
+}
+
 impl RemoteBackend {
     fn show_query(&self, id: &str) -> String {
         let graphs = self.both_graphs();
@@ -42,7 +47,7 @@ impl RemoteBackend {
             &mut || {
                 let text = self.post("/query", "application/json", &body, false)?;
                 let mut value: Json = serde_json::from_str(&text)
-                    .map_err(|_| SdError::failed("invalid show query response"))?;
+                    .map_err(|_| invalid_show("invalid show query response"))?;
                 let mut facts = [Facts::new(), Facts::new()];
                 let mut linked = false;
                 let truncated = value["truncated"] == true;
@@ -63,12 +68,12 @@ impl RemoteBackend {
                                 term(&row["p"]),
                                 term(&row["o"]),
                             ) else {
-                                return Err(SdError::failed("invalid show fact"));
+                                return Err(invalid_show("invalid show fact"));
                             };
                             let graph = match g.as_str() {
                                 "0" => &mut facts[0],
                                 "1" => &mut facts[1],
-                                _ => return Err(SdError::failed("invalid show graph")),
+                                _ => return Err(invalid_show("invalid show graph")),
                             };
                             graph.entry(s).or_default().push((p, o));
                         }

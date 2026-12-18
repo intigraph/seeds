@@ -69,6 +69,7 @@ mod priority_tests;
 mod projection;
 #[cfg(unix)]
 mod read_budget;
+mod simple_show;
 mod summary;
 mod tls;
 
@@ -393,7 +394,7 @@ pub struct RemoteBackend {
     subject_page: usize,
     /// The server is a read replica, and how stale its health answer said it
     /// was (aegis-0aua).
-    replica: Option<super::replica::Staleness>,
+    replica: std::cell::OnceCell<super::replica::Staleness>,
 }
 
 /// Every request seeds sends to quipu names its client and carries the
@@ -916,6 +917,27 @@ impl RemoteBackend {
         ca_file: Option<&std::path::Path>,
         ca_sha256: Option<&str>,
     ) -> Result<Self> {
+        Self::prepare(
+            base,
+            graph,
+            token,
+            signer,
+            plain_http_ok,
+            ca_file,
+            ca_sha256,
+        )?
+        .check_health()
+    }
+
+    pub(super) fn prepare(
+        base: &str,
+        graph: &str,
+        token: Option<String>,
+        signer: Option<super::attest::Signer>,
+        plain_http_ok: &[String],
+        ca_file: Option<&std::path::Path>,
+        ca_sha256: Option<&str>,
+    ) -> Result<Self> {
         require_token_transport(base, token.is_some(), plain_http_ok)?;
         if ca_file.is_some() && !base.starts_with("https://") {
             return Err(SdError::refused(
@@ -946,10 +968,15 @@ impl RemoteBackend {
             max_write_bytes: super::config::DEFAULT_MAX_WRITE_BYTES,
             max_write_clauses: super::config::DEFAULT_MAX_WRITE_CLAUSES,
             subject_page: SUBJECT_PAGE,
-            replica: None,
+            replica: Default::default(),
         };
         b.audience = b.resolve_audience()?;
         super::result::request_phase(false);
+        Ok(b)
+    }
+
+    pub(super) fn check_health(self) -> Result<Self> {
+        let mut b = self;
         // The health check is never signed (aegis-712c). Quipu settles a signed
         // read's nonce under its writer lock BEFORE dispatch, so a signed
         // `/health` queued every sd run behind writes (~1 s per run measured,
@@ -970,7 +997,7 @@ impl RemoteBackend {
         .map_err(|e| *e);
         match health {
             Ok(response) => {
-                b.replica = super::replica::Staleness::from_headers(|name| response.header(name));
+                b.observe_replica(&response);
                 #[cfg(unix)]
                 {
                     b.graph_sets = graph_sets::Mode::from_env(&b)?;
@@ -1113,9 +1140,15 @@ impl RemoteBackend {
         &self.base
     }
 
-    /// The staleness the server stated at connect, when it is a read replica.
+    fn observe_replica(&self, response: &ureq::Response) {
+        if let Some(r) = super::replica::Staleness::from_headers(|name| response.header(name)) {
+            let _ = self.replica.set(r);
+        }
+    }
+
+    /// Staleness from the first response that identifies a replica.
     pub fn replica(&self) -> Option<&super::replica::Staleness> {
-        self.replica.as_ref()
+        self.replica.get()
     }
 
     /// Cap write requests at `bytes` (see [`Backend::max_write_bytes`]).
@@ -1271,6 +1304,9 @@ impl RemoteBackend {
         } else {
             req.send_string(body)
         };
+        if let Ok(r) | Err(ureq::Error::Status(_, r)) = &response {
+            self.observe_replica(r);
+        }
         match response {
             Ok(r) if require_substring && r.header("X-Quipu-Substring-Index") != Some("v6") => Err((false,
                 SdError::refused("remote title+description/full search requires the supported complete substring index; server did not acknowledge readiness, refusing a snapshot fallback"))),
@@ -1701,6 +1737,20 @@ impl RemoteBackend {
             _ => None,
         }));
         Ok(())
+    }
+
+    fn vocabulary_query(&self) -> String {
+        let eph = vocab::ephemeral_graph(&self.graph);
+        let legacy = vocab::LEGACY_REVISION;
+        // At most four tagged rows: bounded existence probes, never seed hydration.
+        // Empty is not cached: another writer can add ephemeral facts immediately.
+        format!(
+            "SELECT ?probe WHERE {{ {{ BIND(\"complete\" AS ?probe) }} \
+             UNION {{ SELECT (\"main_legacy\" AS ?probe) WHERE {{ GRAPH <{}> {{ ?s <{legacy}> ?r }} }} LIMIT 1 }} \
+             UNION {{ SELECT (\"eph_legacy\" AS ?probe) WHERE {{ GRAPH <{eph}> {{ ?s <{legacy}> ?r }} }} LIMIT 1 }} \
+             UNION {{ SELECT (\"eph_present\" AS ?probe) WHERE {{ GRAPH <{eph}> {{ ?s ?p ?o }} }} LIMIT 1 }} }} LIMIT 5",
+            self.graph
+        )
     }
 
     /// The graphs a snapshot reads: the project graph and its ephemeral graph.
@@ -2335,11 +2385,17 @@ pub use crate::vocab::provenance_graph;
 /// Complete bounded W3C probe results only. The sentinel proves the query
 /// produced a result; unknown, duplicate or truncated bindings refuse.
 fn preflight_answer(body: &str) -> Result<(bool, bool, bool)> {
-    let invalid = || {
-        SdError::failed("combined vocabulary/presence preflight incomplete or invalid")
-            .with_details(json!({"category":"MALFORMED_RESPONSE"}))
-    };
-    let value: Json = serde_json::from_str(body).map_err(|_| invalid())?;
+    let value: Json = serde_json::from_str(body).map_err(|_| invalid_preflight())?;
+    preflight_value(&value)
+}
+
+fn invalid_preflight() -> SdError {
+    SdError::failed("combined vocabulary/presence preflight incomplete or invalid")
+        .with_details(json!({"category":"MALFORMED_RESPONSE"}))
+}
+
+fn preflight_value(value: &Json) -> Result<(bool, bool, bool)> {
+    let invalid = invalid_preflight;
     if value.get("truncated") == Some(&Json::Bool(true)) {
         return Err(
             SdError::failed("combined vocabulary/presence preflight truncated")
@@ -3558,12 +3614,7 @@ impl Backend for RemoteBackend {
     /// `?s <edge> <item>` patterns, in both graphs.
     fn snapshot_dependents(&self, ids: &[String]) -> Result<Snapshot> {
         let items: BTreeSet<String> = ids.iter().map(|id| vocab::item_iri(id)).collect();
-        let edges = [
-            term::blocked_on(),
-            term::child_of(),
-            term::related_to(),
-            term::discovered_from(),
-        ];
+        let edges = simple_show::dependency_edges();
         let mut subjects = BTreeSet::new();
         for graph in self.both_graphs() {
             subjects.extend(self.subjects_pointing_at(&graph, &edges, &items)?);
@@ -3687,17 +3738,7 @@ impl Backend for RemoteBackend {
     }
 
     fn legacy_present(&self) -> Result<bool> {
-        let eph = vocab::ephemeral_graph(&self.graph);
-        let legacy = vocab::LEGACY_REVISION;
-        // At most four tagged rows: bounded existence probes, never seed hydration.
-        // Empty is not cached: another writer can add ephemeral facts immediately.
-        let query = format!(
-            "SELECT ?probe WHERE {{ {{ BIND(\"complete\" AS ?probe) }} \
-             UNION {{ SELECT (\"main_legacy\" AS ?probe) WHERE {{ GRAPH <{}> {{ ?s <{legacy}> ?r }} }} LIMIT 1 }} \
-             UNION {{ SELECT (\"eph_legacy\" AS ?probe) WHERE {{ GRAPH <{eph}> {{ ?s <{legacy}> ?r }} }} LIMIT 1 }} \
-             UNION {{ SELECT (\"eph_present\" AS ?probe) WHERE {{ GRAPH <{eph}> {{ ?s ?p ?o }} }} LIMIT 1 }} }} LIMIT 5",
-            self.graph
-        );
+        let query = self.vocabulary_query();
         let body = json!({"query": query});
         let answer = self.post("/query", "application/json", &body.to_string(), false)?;
         let (main_legacy, eph_legacy, eph_present) = preflight_answer(&answer)?;

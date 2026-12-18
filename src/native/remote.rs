@@ -5548,7 +5548,7 @@ mod tests {
 
     #[test]
     fn bounded_search_has_one_identity_request_and_refuses_more() {
-        for full in [false, true] {
+        for (full, any) in [(false, false), (false, true), (true, false), (true, true)] {
             let (base, seen) = recording_server_with_replies(
                 Some("v6"),
                 vec![
@@ -5563,7 +5563,8 @@ mod tests {
             let backend = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
             let error = backend
                 .search_page(&crate::engine::SearchReq {
-                    query: "needle".into(),
+                    query: "beads RETIRED".into(),
+                    any,
                     full,
                     limit: Some(1),
                     ..Default::default()
@@ -5586,6 +5587,9 @@ mod tests {
             assert_eq!(bodies.len(), 1, "{requests:?}");
             assert!(bodies[0].ends_with("LIMIT 2"), "{}", bodies[0]);
             assert_eq!(bodies[0].contains(&term::comment_on()), full);
+            for term in ["beads", "retired"] {
+                assert!(bodies[0].contains(&format!("\"{term}\"")), "{}", bodies[0]);
+            }
         }
     }
 

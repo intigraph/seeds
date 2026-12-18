@@ -4539,6 +4539,13 @@ fn search_terms_any_order_phrases_and_any() {
         ids(&sb.json(&["search", "jurassic missing", "--any"])),
         vec![id]
     );
+    let store = sb.json(&["create", "retired beads store"]);
+    assert_eq!(
+        ids(&sb.json(&["search", "beads retired"])),
+        vec![store["id"].as_str().unwrap()]
+    );
+    assert_eq!(sb.json(&["search", "beads missing"])["total"], 0);
+    assert_eq!(sb.json(&["search", "\"beads retired\""])["total"], 0);
     let zero = sb.ok(&["search", "absent missing"]);
     assert!(
         zero.contains("terms tried: [\"absent\", \"missing\"]"),

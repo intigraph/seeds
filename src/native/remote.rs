@@ -6044,7 +6044,7 @@ mod tests {
                         break;
                     }
                     let k = round % extra.len();
-                    let op = if (round / extra.len()) % 2 == 0 {
+                    let op = if (round / extra.len()).is_multiple_of(2) {
                         "INSERT"
                     } else {
                         "DELETE"

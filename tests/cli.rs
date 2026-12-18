@@ -4605,3 +4605,81 @@ fn a_repo_label_is_checked_and_a_work_seed_without_one_is_advised() {
     assert_eq!(code(&o), 5, "{}", err(&o));
     sb.ok(&["label", "add", &id, "repo:scbrown/seeds"]);
 }
+
+#[test]
+fn simple_show_uses_one_query_and_reports_replica_lag() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let sb = Sandbox::new("simple-show");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        let (stream, _) = test_tcp::accept_until(
+            &listener,
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+            || false,
+        )
+        .unwrap()
+        .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+        }
+        assert!(headers.starts_with("POST /query "), "{headers}");
+        let length = headers
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")?
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+            })
+            .unwrap();
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes).unwrap();
+        let query = serde_json::from_slice::<Value>(&bytes).unwrap();
+        let query = query["query"].as_str().unwrap();
+        assert!(query.contains("main_legacy") && query.contains("eph_legacy"));
+        assert!(query.contains("https://seeds.local/item/test-1"));
+        let fact = |p: &str, kind: &str, value: &str| {
+            serde_json::json!({
+                "g":{"type":"literal","value":"0"},
+                "s":{"type":"uri","value":"https://seeds.local/item/test-1"},
+                "p":{"type":"uri","value":p},
+                "o":{"type":kind,"value":value}
+            })
+        };
+        let body = serde_json::json!({"results":{"bindings":[
+            {"probe":{"type":"literal","value":"complete"}},
+            fact(seeds::vocab::RDF_TYPE, "uri", "https://schema.org/Action"),
+            fact("https://schema.org/identifier", "literal", "test-1"),
+            fact("https://schema.org/name", "literal", "fixture")
+        ]}})
+        .to_string();
+        write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nX-Quipu-Replica-Lag-Tx: 7\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let out = sb.run(&[
+        "--quipu",
+        &url,
+        "--graph",
+        "urn:test:board",
+        "show",
+        "test-1",
+        "--json",
+    ]);
+    worker.join().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()[0]["title"],
+        "fixture"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stderr).unwrap()["replica"]["lag_tx"],
+        7
+    );
+}

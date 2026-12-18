@@ -1909,7 +1909,26 @@ fn run_remote(cli: &Cli, cfg: &Resolved, ctx: &Ctx, url: &str) -> Result<Outcome
             "identity-required writes need an enrolled remote session key",
         ));
     }
-    let mut remote = remote::RemoteBackend::connect_with_ca(
+    let simple = match &cli.command {
+        Command::Show(a)
+            if a.ids.len() == 1
+                && !a.operations_log
+                && cli.at.is_none()
+                && std::env::var_os("SEEDS_GRAPH_SET_PROFILE").is_none() =>
+        {
+            Some(a)
+        }
+        _ => None,
+    };
+    let read_bearer = read_token(cfg, url, cfg.location_from_project)?;
+    // A read bearer already takes precedence over signing on /query. Keep
+    // an explicit store pin binding even when no signature is needed.
+    let effective_signer = effective_signer.filter(|s| {
+        simple.is_none()
+            || read_bearer.is_none()
+            || matches!(s.audience, attest::Audience::Store { pin: Some(_) })
+    });
+    let remote = remote::RemoteBackend::prepare(
         url,
         cfg.graph(),
         token(cfg, url, cfg.location_from_project)?,
@@ -1917,18 +1936,34 @@ fn run_remote(cli: &Cli, cfg: &Resolved, ctx: &Ctx, url: &str) -> Result<Outcome
         &cfg.allow_plain_http_hosts,
         cfg.ca_file.as_deref(),
         cfg.ca_sha256.as_deref(),
-    )?
-    .with_read_token(
-        read_token(cfg, url, cfg.location_from_project)?,
-        &cfg.allow_plain_http_hosts,
-    )?
+    )?;
+    let mut remote = if simple.is_some() {
+        remote
+    } else {
+        remote.check_health()?
+    }
+    .with_read_token(read_bearer, &cfg.allow_plain_http_hosts)?
     .with_max_write_bytes(cfg.max_write_bytes)
     .with_max_write_clauses(cfg.max_write_clauses);
     remote.set_lane_cap_config(cfg.lane_caps.clone());
     // Every outcome after the connect, an identity or vocabulary refusal
     // included, says when the server is a read replica.
+    let connected = (|| {
+        if let Some(a) = simple {
+            if let Some(snapshot) = remote.simple_show(&a.ids[0], &ledger_label(cfg))? {
+                let view = engine::view(&snapshot, &a.ids[0])?;
+                return show::render(
+                    a,
+                    vec![view],
+                    Some((&remote, None)),
+                    cli.wants_json(),
+                    &ctx.now,
+                );
+            }
+        }
+        run_connected(cli, cfg, ctx, &mut remote)
+    })();
     let replica = remote.replica().cloned();
-    let connected = run_connected(cli, cfg, ctx, &mut remote);
     let result = archived_refusal(cli, &remote, connected);
     match replica {
         Some(r) => with_replica(cli.wants_json(), result, &r),

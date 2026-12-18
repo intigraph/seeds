@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.43.5] - 2026-12-18
+
+### Perf
+
+- *(list)* Bind the label before checking status in seed selection (#503) ([45182e8](https://github.com/scbrown/seeds/commit/45182e8930d1f5ba4959607659fda4747953c2bd))
+
 ## [0.43.4] - 2026-12-16
 
 ### Perf

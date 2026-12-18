@@ -190,8 +190,7 @@ impl StreamBoard {
         // The manifest admits exactly the board graphs (checked above), so
         // typed Directive links are outside this store.
         backend.set_board_scope_only(true);
-        // Reads between two applied frames see one unchanged replica; memo
-        // its store-level answers (frames clear it through store_mut).
+        // Reuse store answers across proof renewals until the local head moves.
         backend.set_read_memo(true);
         Self {
             backend,
@@ -237,13 +236,13 @@ impl StreamBoard {
             ));
         }
         let outcome = match self
-            .applier
-            .apply_frame(self.backend.store_mut(), event, data, now_ms)
+            .backend
+            .apply_replica_frame(&mut self.applier, event, data, now_ms)
         {
             Ok(o) => o,
             Err(e) => {
                 self.applier.end_session();
-                return Err(e.into());
+                return Err(e);
             }
         };
         match &outcome {
@@ -342,6 +341,7 @@ impl StreamBoard {
         {
             return Err(SdError::refused("replica source or epoch changed"));
         }
+        self.backend.sync_read_memo()?;
         let local_tx = u64::try_from(self.backend.store().transaction_head()?)
             .map_err(|_| SdError::refused("invalid local replica cursor"))?;
         let source_tx = u64::try_from(p.source_tx)
@@ -397,7 +397,6 @@ impl StreamBoard {
         } else {
             self.progress(now_ms, max_ms)?
         };
-        self.backend.sync_read_memo()?;
         let value = render(&mut self.backend, progress.local_tx)?;
         Ok((value, progress, bound))
     }
@@ -408,7 +407,6 @@ impl StreamBoard {
         // No applier write can interleave this borrow. The proven committed
         // cut is the head, so scoped current-state reads preserve that cut
         // without loading comment history through a temporal snapshot.
-        self.backend.sync_read_memo()?;
         let value = engine::list(&self.backend, request, None)?;
         Ok(Projected {
             value,
@@ -426,7 +424,6 @@ impl StreamBoard {
         max_ms: u64,
     ) -> Result<Projected<Page>> {
         let (progress, bound) = self.progress(now_ms, max_ms)?;
-        self.backend.sync_read_memo()?;
         let value = engine::ready(&self.backend, ctx, request, Some(progress.local_tx))?;
         Ok(Projected {
             value,

@@ -9,8 +9,8 @@
 //! The memo holds store-level answers only (an entity's current facts, a
 //! current-state query's rows, a status selection), never an engine result,
 //! so nothing time-dependent (deferral expiry, due dates) is cached. It is
-//! keyed by the store's transaction head and dropped on every mutable store
-//! access, so a replica that applied a frame never serves an older answer.
+//! keyed by the store's transaction head. Replica frames without a commit
+//! preserve it. General mutable store access still clears it immediately.
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 

@@ -193,6 +193,61 @@ fn unmark_partial(cli: &Cli, stdout: &str) -> String {
 }
 
 #[test]
+fn ready_reuses_facts_across_heartbeat_and_renewed_proof() {
+    use crate::quipu_backend::ReadPhase;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    let mut f = Fixture::new();
+    f.prove(1, 3);
+    f.board
+        .read(4, 5000, |backend, _| {
+            backend.set_read_observer(Some(|phase, begin| {
+                if begin && matches!(phase, ReadPhase::FactsRead) {
+                    READS.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+            Ok(())
+        })
+        .unwrap();
+    let ready = |f: &mut Fixture, now| {
+        let r = f.request(&["sd", "ready", "--limit", "5"]);
+        render(&mut f.board, &f.config, &f.cfg, r, now)
+            .unwrap()
+            .result
+            .stdout
+    };
+    let first = ready(&mut f, 4);
+    let cold = READS.swap(0, Ordering::Relaxed);
+    assert!(cold > 0);
+    let heartbeat = f.session.heartbeat();
+    f.board
+        .apply_frame(heartbeat.event, &heartbeat.data, 5)
+        .unwrap();
+    f.prove(2, 1503);
+    assert_eq!(ready(&mut f, 1504), first);
+    assert_eq!(
+        READS.swap(0, Ordering::Relaxed),
+        0,
+        "cold read took {cold} fact reads"
+    );
+
+    engine::update(
+        &mut f.source,
+        &context(),
+        std::slice::from_ref(&f.id),
+        &UpdateReq {
+            title: Some("changed title".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    f.prove(3, 3003);
+    assert!(ready(&mut f, 3004).contains("changed title"));
+    assert!(READS.load(Ordering::Relaxed) > 0);
+}
+
+#[test]
 fn actual_shared_applier_renders_existing_board_plate_ready_and_show_outputs() {
     let mut f = Fixture::new();
     let r = f.request(&["sd", "list"]);
@@ -316,6 +371,7 @@ fn large_signed_replica_read_latency() {
         .transact_to_graph(&facts, &context().now, None, None, graph)
         .unwrap();
     f.prove(1, 3);
+    let mut now = 4;
     for (command, format) in [
         ("list", "json"),
         ("ready", "json"),
@@ -327,6 +383,11 @@ fn large_signed_replica_read_latency() {
         ("ready", "json"),
         ("ready", "text"),
     ] {
+        // The periodic probe runs across proof renewals even on a quiet board.
+        if format == "text" {
+            now += super::CHALLENGE_INTERVAL_MS;
+            f.prove(u8::try_from(f.challenge_calls + 1).unwrap(), now - 1);
+        }
         let args = ["sd", "--format", format, command, "--limit", "5"];
         let mut request = f.request(&args);
         request.json = format == "json";
@@ -334,7 +395,7 @@ fn large_signed_replica_read_latency() {
         let challenges_before = f.challenge_calls;
         let started = Instant::now();
         let capture = super::super::list_spans::ReaderCapture::new();
-        let got = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+        let got = render(&mut f.board, &f.config, &f.cfg, request, now).unwrap();
         let elapsed = started.elapsed();
         eprintln!("{}", capture.line().unwrap_or_default());
         drop(capture);
@@ -352,7 +413,7 @@ fn large_signed_replica_read_latency() {
         );
     }
     let request = f.request(&["sd", "ready", "--limit", "5"]);
-    assert!(render(&mut f.board, &f.config, &f.cfg, request, 5004).is_err());
+    assert!(render(&mut f.board, &f.config, &f.cfg, request, now + 5000).is_err());
 }
 
 #[test]

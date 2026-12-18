@@ -6,11 +6,13 @@ use crate::vocab::{self, term};
 pub(super) fn closed_children_guard(
     [graph, ephemeral]: [&str; 2],
     parent: &str,
+    revision: u64,
     children: &[String],
 ) -> String {
     let parent = vocab::item_iri(parent);
     let edge = term::child_of();
     let status = term::status();
+    let rev = term::revision();
     let ids: Vec<_> = children
         .iter()
         .map(|id| format!("<{}>", vocab::item_iri(id)))
@@ -18,6 +20,10 @@ pub(super) fn closed_children_guard(
     let mut guard = format!(
         r#"GRAPH <{graph}> {{ <{parent}> <{status}> ?parentStatus }}
            FILTER(?parentStatus IN ("open", "in_progress", "blocked", "deferred", "hooked"))
+           FILTER NOT EXISTS {{ GRAPH <{graph}> {{ <{parent}> <{status}> ?other .
+               FILTER(!sameTerm(?other, ?parentStatus)) }} }}
+           FILTER NOT EXISTS {{ GRAPH <{graph}> {{ <{parent}> <{rev}> ?otherRevision .
+               FILTER(!sameTerm(?otherRevision, {revision})) }} }}
            FILTER NOT EXISTS {{ GRAPH <{ephemeral}> {{ ?child <{edge}> <{parent}> }} }} "#
     );
     let extra = if ids.is_empty() {

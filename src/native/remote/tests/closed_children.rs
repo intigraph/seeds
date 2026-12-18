@@ -100,6 +100,12 @@ fn closed_children_guard_checks_the_wire_update_at_commit() {
         format!(r#"DELETE DATA {{ GRAPH <{graph}> {{ <{child}> <{status}> "closed" }} }}"#),
         format!(r#"INSERT DATA {{ GRAPH <{graph}> {{ <{child}> <{status}> "open" }} }}"#),
         format!("DELETE DATA {{ GRAPH <{graph}> {{ <{parent}> <{rev}> 1 }} }}"),
+        format!("INSERT DATA {{ GRAPH <{graph}> {{ <{parent}> <{rev}> 2 }} }}"),
+        format!(r#"INSERT DATA {{ GRAPH <{graph}> {{ <{parent}> <{status}> "closed" }} }}"#),
+        format!(r#"INSERT DATA {{ GRAPH <{graph}> {{ <{comment}> <urn:text> "occupied" }} }}"#),
+        format!(
+            r#"INSERT DATA {{ GRAPH <{graph}> {{ <urn:added> <{edge}> <{parent}> ; <{status}> "closed" }} }}"#
+        ),
     ] {
         let store = Store::new().unwrap();
         execute(&store, &initial);
@@ -116,4 +122,33 @@ fn closed_children_guard_checks_the_wire_update_at_commit() {
     assert!(after.contains(&format!("<{comment}>")));
     execute(&store, &update);
     assert_eq!(store.to_string(), after);
+}
+
+#[test]
+fn closed_children_empty_snapshot_excludes_new_children() {
+    let graph = "urn:fixture:work";
+    let guard = closed_children_guard([graph, "urn:fixture:ephemeral"], "parent", 1, &[]);
+    let parent = vocab::item_iri("parent");
+    let edge = term::child_of();
+    let status = term::status();
+    let update = format!(
+        "INSERT {{ GRAPH <{graph}> {{ <urn:marker> <urn:passed> true }} }} WHERE {{ {guard} }}"
+    );
+    let store = Store::new().unwrap();
+    execute(
+        &store,
+        &format!(
+            r#"INSERT DATA {{ GRAPH <{graph}> {{
+        <{parent}> <{status}> "open" . <urn:new> <{edge}> <{parent}>
+    }} }}"#
+        ),
+    );
+    execute(&store, &update);
+    assert!(!store.to_string().contains("<urn:marker>"));
+    execute(
+        &store,
+        &format!("DELETE DATA {{ GRAPH <{graph}> {{ <urn:new> <{edge}> <{parent}> }} }}"),
+    );
+    execute(&store, &update);
+    assert!(store.to_string().contains("<urn:marker>"));
 }

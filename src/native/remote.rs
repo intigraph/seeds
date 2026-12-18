@@ -3917,10 +3917,6 @@ impl RemoteBackend {
         let mut insert = [String::new(), String::new()];
         let mut guards = [String::new(), String::new()];
         let mut absent = String::new();
-        if let Some(children) = children {
-            let parent = &batch.seeds[0].seed.id;
-            absent = closed_children_guard(graphs, parent, children);
-        }
         let mut unions: Vec<String> = Vec::new();
         let mut var = 0usize;
         // Replacing a seed deletes only the predicates this build models: any
@@ -3956,6 +3952,9 @@ impl RemoteBackend {
             match w.expected_revision {
                 Some(r) => {
                     guards[gi].push_str(&format!("<{iri}> <{rev}> {r} . "));
+                    if let Some(children) = children {
+                        absent.push_str(&closed_children_guard(graphs, &w.seed.id, r, children));
+                    }
                     replace(gi, &iri, true, &mut delete, &mut unions);
                 }
                 // IDs remain reserved across the fixed work/log family.

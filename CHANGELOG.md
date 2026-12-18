@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.43.7] - 2026-12-18
+
+### Fixed
+
+- *(remote)* Pin one watermark per snapshot read ([1bb0ad4](https://github.com/scbrown/seeds/commit/1bb0ad40b5ba67fa2bebc1c3156641cd6702f535))
+- *(remote)* Sign the watermark read and restore its error text ([8119477](https://github.com/scbrown/seeds/commit/8119477956d51a3bf8010219ab4fb4e3b9c603c2))
+- *(remote)* Refuse a denied watermark and test the 404 fallback ([29aedf2](https://github.com/scbrown/seeds/commit/29aedf27df56be4f9a5df39f5dfee21651a52b80))
+
+### Testing
+
+- *(remote)* Use is_multiple_of in the pinned snapshot test ([2350f79](https://github.com/scbrown/seeds/commit/2350f7970bb60f08719e9d336a8e7e392aa213ee))
+
 ## [0.43.6] - 2026-12-18
 
 ### Perf

@@ -961,10 +961,7 @@ impl RemoteBackend {
         let health = retry_read(|| {
             let request = b.agent.get(&format!("{}/health", b.base));
             let request = if b.signer.is_some() {
-                super::provenance::apply_signed_read(
-                    super::provenance::apply_signed(request),
-                    "health",
-                )
+                super::provenance::apply_signed_read(request, "health")
             } else {
                 quipu_read_request(request, "health")
             };
@@ -1075,7 +1072,7 @@ impl RemoteBackend {
         body: &[u8],
     ) -> Result<ureq::Request> {
         let request = self.agent.request(method, &format!("{}{path}", self.base));
-        let mut req = super::provenance::apply_signed(request).set("Content-Type", content_type);
+        let mut req = request.set("Content-Type", content_type);
         if let Some(signer) = &self.signer {
             req = req.set(
                 super::attest::HEADER,
@@ -1201,7 +1198,7 @@ impl RemoteBackend {
             // ureq appends X- headers. Keep the background template unsigned
             // so each attempt carries only its own fresh attestation.
             let signed = if background_read {
-                super::provenance::apply_signed(request)
+                request
             } else {
                 self.signed_request("POST", path, content_type, body.as_bytes())
                     .map_err(|e| (false, e))?
@@ -1210,7 +1207,7 @@ impl RemoteBackend {
                 // aegis-dnw: a signed read still declares its source/operation.
                 super::provenance::apply_signed_read(signed, path.trim_start_matches('/'))
             } else {
-                signed
+                super::provenance::apply_signed(signed)
             }
         } else if read {
             quipu_read_request(request, path.trim_start_matches('/'))
@@ -3481,7 +3478,7 @@ impl Backend for RemoteBackend {
         let body = directive_hints_input(text, limit);
         let request = if self.signer.is_some() {
             match self.signed_request("POST", path, content_type, body.as_bytes()) {
-                Ok(request) => request,
+                Ok(request) => super::provenance::apply_signed(request),
                 Err(e) => return Some(std::thread::spawn(move || Err(e))),
             }
         } else {

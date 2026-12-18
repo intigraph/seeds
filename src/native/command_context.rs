@@ -43,6 +43,10 @@ pub(super) fn client() -> String {
     })
 }
 
+pub(super) fn command() -> Option<&'static str> {
+    CLIENT_COMMAND.with(Cell::get)
+}
+
 pub(super) struct Scope {
     source: &'static str,
     client: Option<&'static str>,
@@ -67,11 +71,6 @@ impl Scope {
             Command::Info(_) => "sd-info",
             _ => "sd-other",
         };
-        let source = SOURCE.with(|slot| {
-            let outer = slot.get();
-            slot.set(if outer == "seeds" { source } else { outer });
-            outer
-        });
         // Command::name is an exhaustive enum match of static names. No
         // argument, subject, actor, raw argv or environment enters this label.
         let command = command
@@ -79,11 +78,23 @@ impl Scope {
             .split_ascii_whitespace()
             .next()
             .expect("command name");
-        let client = CLIENT_COMMAND.with(|slot| {
+        Self::enter(Some(command), source)
+    }
+
+    #[cfg(unix)]
+    /// Carry the originating command into a worker that builds its own requests.
+    pub(super) fn inherit() -> impl FnOnce() -> Self {
+        let (client, source) = (command(), source());
+        move || Self::enter(client, source)
+    }
+
+    fn enter(client: Option<&'static str>, source: &'static str) -> Self {
+        let source = SOURCE.with(|slot| {
             let outer = slot.get();
-            slot.set(outer.or(Some(command)));
+            slot.set(if outer == "seeds" { source } else { outer });
             outer
         });
+        let client = CLIENT_COMMAND.with(|slot| slot.replace(slot.get().or(client)));
         Self { source, client }
     }
 }
@@ -112,20 +123,36 @@ mod tests {
     }
 
     #[test]
-    fn metric_client_is_command_only_for_every_request_kind() {
-        let cli =
-            super::super::cli::Cli::try_parse_from(["sd", "show", "private-subject"]).unwrap();
-        assert_eq!(client(), "seeds");
-        {
+    fn command_attribution_covers_every_request_kind() {
+        use super::super::provenance::{apply, apply_read, apply_signed, apply_signed_read};
+        for args in [
+            vec!["show", "private-id"],
+            vec!["list"],
+            vec!["ready"],
+            vec!["create", "private-title"],
+            vec!["update", "private-id", "--title", "private-title"],
+            vec!["comments", "add", "private-id", "private-text"],
+            vec!["close", "private-id"],
+            vec!["search", "private-text"],
+            vec!["reopen", "private-id"],
+        ] {
+            let cli = super::super::cli::Cli::try_parse_from(
+                std::iter::once("sd").chain(args.iter().copied()),
+            )
+            .unwrap();
             let _scope = Scope::new(&cli.command);
-            assert_eq!(client(), "seeds/show");
-            let requests = [
-                super::super::provenance::apply(ureq::get("http://localhost/unused")),
-                super::super::provenance::apply_read(ureq::get("http://localhost/unused"), "query"),
-                super::super::provenance::apply_signed(ureq::get("http://localhost/unused")),
-            ];
-            for request in requests {
-                assert_eq!(request.header("X-Quipu-Client"), Some("seeds/show"));
+            let req = || ureq::post("http://localhost/unused");
+            for request in [
+                apply(req()),
+                apply_read(req(), "query"),
+                apply_signed(req()),
+                apply_signed_read(req(), "health"),
+            ] {
+                assert_eq!(
+                    request.header("X-Quipu-Client"),
+                    Some(format!("seeds/{}", args[0]).as_str())
+                );
+                assert_eq!(request.all("X-Quipu-Operation"), [args[0]]);
             }
         }
         assert_eq!(client(), "seeds");
@@ -185,7 +212,7 @@ mod tests {
         );
         println!(
             "after: {}",
-            serde_json::json!({"source": source(&after), "operation": "query"})
+            serde_json::json!({"source": source(&after), "operation": command()})
         );
         assert!(!format!("{after:?}").contains("private-subject"));
     }

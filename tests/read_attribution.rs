@@ -146,11 +146,12 @@ fn probe(extra: &[(&str, &str)]) -> Vec<Headers> {
             .find(|(key, _)| *key == "QUIPU_SOURCE")
             .map_or("sd-show", |(_, value)| *value);
         assert_eq!(headers["x-quipu-source"], expected_source);
-        if let Some((_, operation)) = extra.iter().find(|(key, _)| *key == "QUIPU_OPERATION") {
-            assert_eq!(headers["x-quipu-operation"], *operation);
+        let expected = if extra.contains(&("QUIPU_OPERATION", "ready")) {
+            "ready"
         } else {
-            assert!(["health", "query"].contains(&headers["x-quipu-operation"].as_str()));
-        }
+            "show"
+        };
+        assert_eq!(headers["x-quipu-operation"], expected);
     }
     result
 }
@@ -198,11 +199,12 @@ fn explicit_and_known_harness_context_cross_real_transport() {
 }
 
 #[test]
-fn outer_st_command_crosses_all_five_actual_cli_requests() {
-    for headers in probe(&[("QUIPU_SOURCE", "st-anchor"), ("QUIPU_OPERATION", "show")]) {
+fn outer_st_command_crosses_all_actual_cli_requests() {
+    probe(&[("QUIPU_OPERATION", "private-123")]);
+    for headers in probe(&[("QUIPU_SOURCE", "st-anchor"), ("QUIPU_OPERATION", "ready")]) {
         assert_eq!(headers["x-quipu-source"], "st-anchor");
         assert_eq!(headers["x-quipu-task"], "sd-show");
-        assert_eq!(headers["x-quipu-operation"], "show");
+        assert_eq!(headers["x-quipu-operation"], "ready");
         assert!(!headers.contains_key("x-quipu-agent"));
     }
 }

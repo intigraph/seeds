@@ -69,7 +69,9 @@ pub(super) fn load(cfg: &Resolved, c: &Config) -> Option<Typed> {
     }
     let (sent, received) = mpsc::sync_channel(1);
     let (cfg, url) = (cfg.clone(), c.primary_url.clone());
+    let inherit = super::super::command_context::Scope::inherit();
     thread::spawn(move || {
+        let _scope = inherit();
         let _ = sent.send(super::super::directive_typed_side_read(&cfg, &url));
     });
     let targets: Vec<String> = received

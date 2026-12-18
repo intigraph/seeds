@@ -314,6 +314,21 @@ impl QuipuBackend {
         self.store.owned_mut().expect("owned backend")
     }
 
+    /// Only the replica applier may advance this store between reads. A
+    /// heartbeat or proof needs mutable access too, but does not commit data.
+    /// StreamBoard checks the transaction head before every subsequent read.
+    #[cfg(feature = "native")]
+    pub(crate) fn apply_replica_frame(
+        &mut self,
+        applier: &mut quipu::applier::Applier,
+        event: &str,
+        data: &str,
+        now_ms: u64,
+    ) -> Result<quipu::applier::Outcome> {
+        let store = self.store.owned_mut().expect("owned backend");
+        Ok(applier.apply_frame(store, event, data, now_ms)?)
+    }
+
     fn ctx(at: Option<u64>) -> Result<TemporalContext> {
         let as_of_tx = match at {
             None => None,

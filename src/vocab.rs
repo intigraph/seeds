@@ -434,6 +434,24 @@ pub(crate) fn seed_query_pattern_var_with_status_defaults(
             .collect::<Vec<_>>();
         return Some(branches.join(" UNION "));
     }
+    if let Some(label) = q.labels.iter().next() {
+        // Bind the indexed label first and check every other constraint on
+        // that bound subject. As separate groups, the status family that
+        // `--all` adds is evaluated on its own: every status fact on the
+        // board, then joined to a handful of labelled seeds.
+        let mut rest = q.clone();
+        rest.labels.remove(label);
+        let checks: String = seed_query_groups(&rest, "", subject, include_missing_status)
+            .into_iter()
+            .map(|group| format!(" FILTER EXISTS {{ {group} }}"))
+            .collect();
+        return Some(format!(
+            "{{ {subject} <{}> \"{}\" . {subject} a <{}> .{checks} }}",
+            term::label(),
+            crate::validate::escape_literal(label),
+            term::work_item(),
+        ));
+    }
     seed_query_pattern_scoped(q, "", subject, include_missing_status)
 }
 
@@ -450,10 +468,31 @@ fn seed_query_pattern_scoped(
     subject: &str,
     include_missing_status: bool,
 ) -> Option<String> {
-    use crate::validate::escape_literal;
     if q.is_unconstrained() {
         return (!scope.is_empty()).then(|| format!("{{ {scope} }}"));
     }
+    let groups = seed_query_groups(q, scope, subject, include_missing_status);
+    if groups.is_empty() {
+        return (!scope.is_empty()).then(|| format!("{{ {scope} }}"));
+    }
+    Some(
+        groups
+            .into_iter()
+            .map(|g| format!("{{ {g} }}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// One group per constraint of `q`, each a superset pattern over `subject`
+/// (alternatives joined by UNION); [`seed_query_pattern_scoped`] joins them.
+fn seed_query_groups(
+    q: &crate::backend::SeedQuery,
+    scope: &str,
+    subject: &str,
+    include_missing_status: bool,
+) -> Vec<String> {
+    use crate::validate::escape_literal;
     const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
     let lit = |v: &str| format!("\"{}\"", escape_literal(v));
     let mut n = 0;
@@ -535,16 +574,7 @@ fn seed_query_pattern_scoped(
         }
         groups.push(alts.join(" UNION "));
     }
-    if groups.is_empty() {
-        return (!scope.is_empty()).then(|| format!("{{ {scope} }}"));
-    }
-    Some(
-        groups
-            .into_iter()
-            .map(|g| format!("{{ {g} }}"))
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    groups
 }
 
 /// The class seeds wrote before the schema.org switch (aegis-bqgdr3).

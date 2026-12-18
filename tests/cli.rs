@@ -31,7 +31,11 @@ impl Sandbox {
     }
 
     fn cmd(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_sd"));
+        self.cmd_with_binary(env!("CARGO_BIN_EXE_sd").as_ref(), cwd, args)
+    }
+
+    fn cmd_with_binary(&self, binary: &Path, cwd: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(binary);
         c.args(args)
             .current_dir(cwd)
             .env("HOME", self.root.join("home"))
@@ -4647,4 +4651,43 @@ fn review_status_transitions_and_ready_visibility() {
     update("awaiting_acceptance");
     sb.ok(&["close", id, "--reason", "proof verified"]);
     assert_eq!(sb.json(&["show", id])[0]["status"], "closed");
+}
+
+/// Run with SEEDS_TEST_SD_039 pointing to the tagged 0.39.0 executable.
+#[test]
+#[ignore = "requires the sd 0.39.0 binary"]
+fn review_status_legacy_reader() {
+    let sb = Sandbox::new("legacy-review");
+    let old = std::env::var_os("SEEDS_TEST_SD_039").unwrap();
+    let reader = |args: &[&str]| {
+        let output = sb
+            .cmd_with_binary(Path::new(&old), &sb.work(), args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(reader(&["--version"]).contains("0.39.0"));
+    let open = sb.ok(&["create", "unclaimed work", "--silent"]);
+    for (title, state) in [
+        ("pending review", "in_review"),
+        ("verification", "awaiting_acceptance"),
+    ] {
+        let created = sb.ok(&["create", title, "--silent"]);
+        let id = created.trim();
+        sb.ok(&["update", id, "--status", "in_review"]);
+        if state == "awaiting_acceptance" {
+            sb.ok(&["update", id, "--status", state]);
+        }
+        let shown: Value = serde_json::from_str(&reader(&["show", id, "--json"])).unwrap();
+        assert_eq!(shown[0]["status"], state);
+    }
+    let listed: Value = serde_json::from_str(&reader(&["list", "--json"])).unwrap();
+    assert_eq!(ids(&listed).len(), 3);
+    let ready: Value = serde_json::from_str(&reader(&["ready", "--json"])).unwrap();
+    assert_eq!(ids(&ready), [open.trim()]);
 }

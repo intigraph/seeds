@@ -2624,6 +2624,8 @@ pub fn ready(b: &dyn Backend, ctx: &Ctx, req: &ReadyReq, at: Option<u64>) -> Res
         .iter()
         .filter_map(|id| snap.seeds.get(id))
         .filter(|s| s.is_board_work())
+        // A remote seed can enter review between candidate selection and hydration.
+        .filter(|s| !model::is_review_status(&s.status))
         // Iceboxed work is parked, never ready, unless asked for by lane.
         .filter(|s| {
             s.lane.as_deref() != Some(model::ICEBOX) || f.lane.as_deref() == Some(model::ICEBOX)

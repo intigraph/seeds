@@ -1936,7 +1936,13 @@ fn run_remote(cli: &Cli, cfg: &Resolved, ctx: &Ctx, url: &str) -> Result<Outcome
         cfg.ca_file.as_deref(),
         cfg.ca_sha256.as_deref(),
     )?;
-    let mut remote = if simple.is_some() {
+    // The signed vocabulary and page reads also observe replica headers.
+    // Graph-set routing still needs initialization during the health check.
+    let pinned_list = cli.at.is_some()
+        && cli.wants_json()
+        && matches!(&cli.command, Command::List(a) if matches!(a.limit, Some(1..=50)))
+        && std::env::var_os("SEEDS_GRAPH_SET_PROFILE").is_none();
+    let mut remote = if simple.is_some() || pinned_list {
         remote
     } else {
         remote.check_health()?

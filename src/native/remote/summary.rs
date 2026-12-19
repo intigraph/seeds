@@ -305,8 +305,132 @@ impl RemoteBackend {
         Ok(Snapshot::from_graphs(&main, &eph))
     }
 
+    // Exact totals need a membership scan. Keep that scan inside the store,
+    // and join bodies and incoming edges only after the ordered page cut.
+    fn pinned_page_query(&self, limit: usize) -> String {
+        let [main, eph] = self.both_graphs();
+        let visible = format!(
+            r#"FILTER NOT EXISTS {{ ?s <{}> ?hidden FILTER(sameTerm(?hidden, "closed") || sameTerm(?hidden, "deferred") || sameTerm(?hidden, "tombstone")) }}
+               FILTER NOT EXISTS {{ ?s <{}> ?kind FILTER(sameTerm(?kind, "ops") || sameTerm(?kind, "ask")) }}"#,
+            term::status(),
+            term::issue_type()
+        );
+        let members = self.effective_seeds_driven("", &visible);
+        let ordered = self.effective_seeds_driven(
+            "",
+            &format!(
+                r#"{visible}
+               OPTIONAL {{ ?s <{}> ?raw FILTER({} && ?raw <= 255) }}
+               OPTIONAL {{ ?s <{}> ?time FILTER(isLiteral(?time)) }}
+               BIND(COALESCE(?raw, 2) AS ?priority)
+               BIND(COALESCE(STR(?time), "") AS ?created)"#,
+                term::priority(),
+                nonnegative_integer_guard("?raw"),
+                term::created_at()
+            ),
+        );
+        let edges = simple_show::dependency_edges()
+            .iter()
+            .enumerate()
+            .map(|(index, edge)| format!("{{ ?s <{edge}> ?target . BIND({index} AS ?edge) }}"))
+            .collect::<Vec<_>>()
+            .join(" UNION ");
+        let sources = self.effective_seeds_driven(&format!("{{ {edges} }}"), "");
+        format!(
+            r#"SELECT ?total ?s ?g ?p ?o ?n WHERE {{
+                {{ SELECT (COUNT(DISTINCT ?id) AS ?total) WHERE {{ {members} }} }}
+                UNION {{
+                    {{ SELECT ?target (COUNT(DISTINCT ?key) AS ?n) WHERE {{
+                        {{ SELECT (?s AS ?target) WHERE {{ {ordered} }} ORDER BY ?priority ?created ?id LIMIT {limit} }}
+                        OPTIONAL {{ {{ {sources} }} BIND(CONCAT(STR(?id), "/", STR(?edge)) AS ?key) }}
+                    }} GROUP BY ?target }}
+                    {{ {{ GRAPH <{main}> {{ ?target ?p ?o }} BIND("0" AS ?g) }}
+                       UNION {{ GRAPH <{eph}> {{ ?target ?p ?o }} BIND("1" AS ?g) }} }}
+                    BIND(?target AS ?s)
+                }}
+            }} LIMIT {ROW_CAP}"#
+        )
+    }
+
+    fn pinned_page(&self, req: &engine::ListReq, limit: usize) -> Result<engine::Page> {
+        let rows = self.select(&self.pinned_page_query(limit), None)?;
+        let invalid = || SdError::failed("incomplete or malformed pinned list page");
+        if rows.len() >= ROW_CAP {
+            return Err(invalid());
+        }
+        let number = |value: Option<Obj>| {
+            match value {
+                Some(Obj::Int(n)) => usize::try_from(n).ok(),
+                Some(Obj::Str(n)) => n.parse().ok(),
+                _ => None,
+            }
+            .ok_or_else(invalid)
+        };
+        let mut total = None;
+        let mut counts = BTreeMap::new();
+        let mut facts = [Facts::new(), Facts::new()];
+        for mut row in rows {
+            if row.contains_key("total") {
+                if total.is_some() || row.len() != 1 {
+                    return Err(invalid());
+                }
+                total = Some(number(row.remove("total"))?);
+                continue;
+            }
+            let (Some(Obj::Str(g)), Some(Obj::Iri(s)), Some(Obj::Iri(p)), Some(o)) = (
+                row.remove("g"),
+                row.remove("s"),
+                row.remove("p"),
+                row.remove("o"),
+            ) else {
+                return Err(invalid());
+            };
+            let graph = match g.as_str() {
+                "0" => 0,
+                "1" => 1,
+                _ => return Err(invalid()),
+            };
+            let id = vocab::item_id(&s).ok_or_else(invalid)?;
+            let n = number(row.remove("n"))?;
+            if counts.insert(id, n).is_some_and(|previous| previous != n) {
+                return Err(invalid());
+            }
+            facts[graph].entry(s).or_default().push((p, o));
+        }
+        let total = total.ok_or_else(invalid)?;
+        let snap = Snapshot::from_graphs(&facts[0], &facts[1]);
+        let mut page = engine::list_matches_page(req, &snap)?;
+        if page.issues.len() != total.min(limit)
+            || counts.len() != page.issues.len()
+            || page
+                .issues
+                .iter()
+                .any(|seed| !counts.contains_key(&seed.id))
+        {
+            return Err(invalid());
+        }
+        page.total = total;
+        page.has_more = total > page.issues.len();
+        page.dependent_counts = counts;
+        Ok(page)
+    }
+
     pub(super) fn list_summary(&self, req: &engine::ListReq) -> Result<engine::Page> {
         let q = engine::listing_seed_query(req)?;
+        let limit = req.limit.unwrap_or_default();
+        if (1..=50).contains(&limit)
+            && self.read_pin.get().is_some()
+            && req.filter == Filter::default()
+            && !req.all
+            && !req.deferred
+            && !req.defer_until_present
+            && !req.reverse
+            && req.offset == 0
+            && req.sort.is_none()
+            && !req.skip_dependent_counts
+        {
+            return self.pinned_page(req, limit);
+        }
         // Start from the selective field index alone. Status/default UNION
         // joins can materialize the whole Action class before this restriction.
         // Metadata decoding and list_matches_page validate type and all filters.

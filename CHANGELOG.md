@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.44.2] - 2026-12-19
+
+### Testing
+
+- *(remote)* Pin scoped reads from the transaction log on older servers ([ad959a5](https://github.com/scbrown/seeds/commit/ad959a558bf8663faf5082b107df6d5570b08e3e))
+
+### Perf
+
+- *(remote)* Pinned show and list read only what they print ([def8db7](https://github.com/scbrown/seeds/commit/def8db794022ae38838f7392434b67f8f528f9c2))
+
 ## [0.44.1] - 2026-12-19
 
 ### Perf

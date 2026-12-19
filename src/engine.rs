@@ -2888,6 +2888,8 @@ pub struct UpdateReq {
     pub due: Option<String>,
     /// Refuse unless the single target still has this revision.
     pub if_revision: Option<u64>,
+    /// Exact direct children observed closed. An empty list asserts no children.
+    pub if_closed_children: Option<Vec<String>>,
     /// Exact decimal rank; empty clears it.
     pub rank: Option<String>,
     /// Work lane (`now`, `next`, `later`, `triage`, `icebox`); empty clears
@@ -3036,6 +3038,21 @@ pub fn update(
     if req.if_revision.is_some() && ids.len() != 1 {
         return Err(SdError::usage("--if-revision requires one item"));
     }
+    if let Some(children) = &req.if_closed_children {
+        if !matches!(req.if_revision, Some(1..)) || status.as_deref() != Some("closed") {
+            return Err(SdError::usage(
+                "--if-closed-children requires --status closed and a positive --if-revision",
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for child in children {
+            if child.trim().is_empty() || child == &ids[0] || !seen.insert(child) {
+                return Err(SdError::usage(
+                    "expected distinct, nonempty child IDs different from the parent",
+                ));
+            }
+        }
+    }
     let moving = req.before.as_ref().or(req.after.as_ref());
     if usize::from(req.rank.is_some())
         + usize::from(req.before.is_some())
@@ -3166,6 +3183,10 @@ pub fn update(
         let mut s = before.clone();
         if req.if_revision.is_some_and(|r| r != before.revision) {
             return Err(revision_conflict(before, req.if_revision.unwrap(), req));
+        }
+        if req.if_closed_children.is_some() && (before.status == "closed" || before.is_tombstone())
+        {
+            return Err(SdError::conflict("guarded close requires a live parent"));
         }
         if req.status.is_some() && crate::blockers::has_metadata(before) {
             let mut ledger = crate::blockers::load(before)?;
@@ -3425,6 +3446,7 @@ pub fn update(
         writes,
         "seeds:update",
         req.transition_comment.as_deref(),
+        req.if_closed_children.as_deref(),
     );
     match result {
         Err(error)
@@ -4795,6 +4817,7 @@ pub fn close_as(
         writes,
         "seeds:close",
         transition_comment,
+        None,
     )?;
     Ok((seeds, tx, warnings))
 }
@@ -4807,7 +4830,7 @@ fn finish(
     writes: Vec<SeedWrite>,
     source: &str,
 ) -> Result<(Vec<Seed>, u64)> {
-    finish_with(b, ctx, snap, ids, writes, source, None)
+    finish_with(b, ctx, snap, ids, writes, source, None, None)
 }
 
 /// One comment per seed a write actually changes, all in the write's own
@@ -4840,6 +4863,7 @@ fn transition_comments(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_with(
     b: &mut dyn Backend,
     ctx: &Ctx,
@@ -4848,6 +4872,7 @@ fn finish_with(
     writes: Vec<SeedWrite>,
     source: &str,
     transition_comment: Option<&str>,
+    closed_children: Option<&[String]>,
 ) -> Result<(Vec<Seed>, u64)> {
     // Every status/field write path (update, reopen, undefer, claim, ...)
     // commits here, so the lane cap cannot be skipped by any of them.
@@ -4860,15 +4885,16 @@ fn finish_with(
     let tx = if writes.is_empty() {
         snap.tx
     } else {
-        b.commit(
-            &WriteBatch {
-                seeds: writes,
-                comments,
-                source: source.into(),
-                ..WriteBatch::default()
-            },
-            ctx,
-        )?
+        let batch = WriteBatch {
+            seeds: writes,
+            comments,
+            source: source.into(),
+            ..WriteBatch::default()
+        };
+        match closed_children {
+            Some(children) => b.commit_if_closed_children(&batch, ctx, children)?,
+            None => b.commit(&batch, ctx)?,
+        }
     };
     let mut seeds = Vec::new();
     for id in ids {

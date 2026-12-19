@@ -243,6 +243,25 @@ text replacement; it never overrides the revision guard. Without a caller token,
 the existing backend guard still protects the command's own read-to-commit
 interval, but cannot detect an editor's stale preimage.
 
+A child can change without advancing its parent's revision. For a shared
+parent on a Quipu server, supply the complete set of direct child IDs observed
+with status `closed` alongside the parent's revision. For example, after
+checking that both children are closed, run
+
+```sh
+sd update sd-abc --status closed --if-revision 7 \
+  --if-closed-children '["sd-abc.1","sd-abc.2"]' \
+  --transition-comment "All children completed" --json
+```
+
+Use `[]` only for a verified empty set. Skip closure if the read was partial
+or any child lacks a known closed status. The server checks every listed
+edge and status, excludes extra direct children and refuses any ephemeral
+child in the same update as the revision and comment. A mismatch writes
+nothing. Reassess eligibility from a fresh complete read before trying again.
+Local and other unsupported backends refuse this option. Omitting it retains
+the ordinary revision check.
+
 A stale revision exits 4 and writes nothing. Its JSON error adds `details` with
 schema `seed-update-conflict/v1`, `item_id`, `expected_revision`,
 `current_revision`, and `field_differences`. Each difference compares a supplied

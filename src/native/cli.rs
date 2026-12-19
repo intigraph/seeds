@@ -1251,6 +1251,9 @@ pub struct UpdateArgs {
     /// Refuse if the single target has changed from this revision
     #[arg(long)]
     pub if_revision: Option<u64>,
+    /// Close only if exactly these direct children exist and all are closed (JSON array of IDs)
+    #[arg(long, value_name = "JSON", requires = "if_revision")]
+    pub if_closed_children: Option<String>,
     /// Exact decimal rank (up to nine fractional digits); empty clears it
     #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["before", "after"])]
     pub rank: Option<String>,

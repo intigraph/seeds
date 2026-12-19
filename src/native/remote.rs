@@ -2586,6 +2586,9 @@ fn sparql_obj(o: &Obj) -> String {
     }
 }
 
+mod closed_children;
+use closed_children::closed_children_guard;
+
 impl Backend for RemoteBackend {
     fn message_send(
         &mut self,
@@ -3766,6 +3769,40 @@ impl Backend for RemoteBackend {
     }
 
     fn commit(&mut self, batch: &WriteBatch, ctx: &Ctx) -> Result<u64> {
+        self.commit_inner(batch, ctx, None)
+    }
+
+    fn commit_if_closed_children(
+        &mut self,
+        batch: &WriteBatch,
+        ctx: &Ctx,
+        children: &[String],
+    ) -> Result<u64> {
+        let [write] = batch.seeds.as_slice() else {
+            return Err(SdError::refused("guarded close needs one parent"));
+        };
+        if write.seed.ephemeral
+            || write.seed.status != "closed"
+            || write.expected_revision.is_none()
+            || !batch.delete_seeds.is_empty()
+            || !batch.delete_comments.is_empty()
+            || batch.comments.iter().any(|c| c.seed != write.seed.id)
+        {
+            return Err(SdError::refused(
+                "guarded close needs a revision-checked shared parent",
+            ));
+        }
+        self.commit_inner(batch, ctx, Some(children))
+    }
+}
+
+impl RemoteBackend {
+    fn commit_inner(
+        &mut self,
+        batch: &WriteBatch,
+        ctx: &Ctx,
+        children: Option<&[String]>,
+    ) -> Result<u64> {
         if batch.is_empty() {
             return Ok(0);
         }
@@ -3915,6 +3952,9 @@ impl Backend for RemoteBackend {
             match w.expected_revision {
                 Some(r) => {
                     guards[gi].push_str(&format!("<{iri}> <{rev}> {r} . "));
+                    if let Some(children) = children {
+                        absent.push_str(&closed_children_guard(graphs, &w.seed.id, r, children));
+                    }
                     replace(gi, &iri, true, &mut delete, &mut unions);
                 }
                 // IDs remain reserved across the fixed work/log family.
@@ -4072,6 +4112,11 @@ impl Backend for RemoteBackend {
             // project graph, decides landed vs lost (aegis-w3k75d.15).
             if let Some((changed, tx)) = update_report(body) {
                 if changed == 0 {
+                    if children.is_some() {
+                        return Err(SdError::conflict(
+                            "guarded close preconditions failed; re-read parent and children",
+                        ));
+                    }
                     // A byte-identical replay may legitimately be a no-op.
                     // Matching comment fields alone cannot prove that: another
                     // actor may have won the index with the same fields.
@@ -4270,6 +4315,7 @@ fn spec_change_ids_query(graphs: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod closed_children;
     use super::*;
 
     #[test]

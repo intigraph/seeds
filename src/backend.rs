@@ -754,6 +754,19 @@ pub trait Backend {
     /// changed nothing.
     fn commit(&mut self, batch: &WriteBatch, ctx: &Ctx) -> Result<u64>;
 
+    /// Atomically close one parent only if its direct children exactly match
+    /// the supplied IDs and all are closed. A separate read cannot prove this.
+    fn commit_if_closed_children(
+        &mut self,
+        _batch: &WriteBatch,
+        _ctx: &Ctx,
+        _children: &[String],
+    ) -> Result<u64> {
+        Err(crate::error::SdError::refused(
+            "this backend cannot atomically guard child membership and status",
+        ))
+    }
+
     /// The attribution claims recorded on writes that produced a version of
     /// seed `id`, as `(revision, claims)` ([`crate::vocab::claims_query`]).
     fn claims_of(&self, id: &str) -> Result<Vec<(u64, Claims)>>;

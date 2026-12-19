@@ -3851,6 +3851,9 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                 add_acceptance: a.add_acceptance.clone(),
                 due: resolve_due(&a.due, &ctx.now)?,
                 if_revision: a.if_revision,
+                if_closed_children: a.if_closed_children.as_deref().map(|raw| {
+                    serde_json::from_str(raw).map_err(|_| SdError::usage("--if-closed-children requires a JSON array of child IDs"))
+                }).transpose()?,
                 rank: a.rank.clone(),
                 lane: a.lane.clone(),
                 icebox_reason: a.icebox_reason.clone(),

@@ -1168,76 +1168,25 @@ pub fn write_snapshot(cfg: &Resolved, path: &Path, staged: &Path) -> Result<Outc
             "--write-snapshot refuses a staged path that names the packet",
         ));
     }
-    offline_result(c.write_offline_snapshot(staged))
-}
-
-/// Stable result codes for a temporary file left behind, so the body-free
-/// `--result-json` envelope still says whether the image was published.
-pub(super) const PUBLISHED_CLEANUP_FAILED: &str = "SNAPSHOT_PUBLISHED_CLEANUP_FAILED";
-pub(super) const UNPUBLISHED_CLEANUP_FAILED: &str = "SNAPSHOT_UNPUBLISHED_CLEANUP_FAILED";
-
-/// The command's outcome: a published image (see [`offline_outcome`]), a
-/// failure whose temporary file was also left behind (its own code, nothing
-/// published), or any other error unchanged.
-fn offline_result(written: Result<snapshot::Offline>) -> Result<Outcome> {
-    match written {
-        Ok(written) => Ok(offline_outcome(&written)),
-        Err(e)
-            if e.details
-                .as_ref()
-                .is_some_and(|d| d["snapshot_cleanup"] == "failed") =>
-        {
-            let mut value = super::output::error_json(UNPUBLISHED_CLEANUP_FAILED, &e.message);
-            value["error"]["details"] = json!({"published": false});
-            Ok(Outcome {
-                code: e.exit_code(),
-                stdout: value.to_string(),
-                stderr: format!("sd: {}", e.message),
-            })
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// The command's result for a published image: exit 0, or exit 1 when the
-/// image is published and verified but a temporary file was left behind.
-fn offline_outcome(written: &snapshot::Offline) -> Outcome {
-    let mut value = json!({
-        "snapshot": written.path,
-        "replay_ms": written.replay_ms,
-        "write_ms": written.write_ms,
-        "bytes": written.bytes,
-        "source_tx": written.source_tx,
-        "verified": "resumed",
-        "published": true,
-        "network": false,
-        "socket": false,
-    });
-    let text = format!(
-        "snapshot written and resumed: {} bytes at source_tx {} (replay {} ms, write {} ms)",
-        written.bytes, written.source_tx, written.replay_ms, written.write_ms
-    );
-    // Published and verified, but a temporary file is left behind: say both,
-    // and exit non-zero so an unattended run does not miss the leftover.
-    if let Some((temp, error)) = &written.temp_left {
-        value["temp_left"] = json!({"path": temp, "error": error});
-        // The result envelope keeps only the code and category of a failure:
-        // PARTIAL with this code says the image IS published and verified.
-        value["error"] = json!({
-            "code": PUBLISHED_CLEANUP_FAILED,
-            "message": "snapshot published and verified; a temporary file was not removed",
-            "details": {"category": "PARTIAL", "published": true},
-        });
-        return Outcome {
-            code: 1,
-            stdout: value.to_string(),
-            stderr: format!(
-                "sd: {text}; but the temporary file {} was not removed: {error}; remove it by hand",
-                temp.display()
-            ),
-        };
-    }
-    super::ok(true, value, text, vec![])
+    let written = c.write_offline_snapshot(staged)?;
+    Ok(super::ok(
+        true,
+        json!({
+            "snapshot": written.path,
+            "replay_ms": written.replay_ms,
+            "write_ms": written.write_ms,
+            "bytes": written.bytes,
+            "source_tx": written.source_tx,
+            "verified": "resumed",
+            "network": false,
+            "socket": false,
+        }),
+        format!(
+            "snapshot written and resumed: {} bytes at source_tx {} (replay {} ms, write {} ms)",
+            written.bytes, written.source_tx, written.replay_ms, written.write_ms
+        ),
+        vec![],
+    ))
 }
 
 pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {

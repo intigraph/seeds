@@ -5,6 +5,8 @@ use crate::engine::{Count, CountReq, Filter};
 mod certificate;
 mod project;
 mod scoped;
+#[cfg(all(test, feature = "projection-contract-tests"))]
+mod summary_contract;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CountSource {

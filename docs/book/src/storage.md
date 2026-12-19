@@ -417,9 +417,37 @@ columns, Seeds reads its summary and validates the identifier certificate
 on `board_items` at the same transaction and row count. A truncated or inconsistent answer
 cannot supply partial counts.
 
+A summary that is stale, truncated, multi-valued, ambiguous (a non-plain
+group key) or that fails its certificate is declined, and the command reads
+SPARQL instead. A summary that contradicts itself is a broken server
+contract: a repeated group, a zero-count group, a dimension whose groups do
+not sum to the total, or an open count that disagrees with the status
+groups. That is reported as an error rather than hidden behind the
+fallback.
+
 The open count gives the ready count only in the absence of dependency and
 deferral facts. Otherwise Seeds still checks blocker status and time. Labels,
 lead time and activity retain their own queries. The snapshot guarantee covers
 the projected counts, not every field of the command. The server reads the
 selected graph's projection rows and the response size depends on group count.
 Certificates are checked per call; Seeds maintains no client-side summary cache.
+
+A projected ready count on a board that has dependencies needs a column the
+server keeps current: one that says, for each item, whether an open blocker
+or a future deferral holds it. A presence column is not enough, because a
+closed blocker keeps its edge. Until a server provides such a column, the
+projected ready count is unknown on such a board and Seeds runs the exact
+ready query.
+
+`sd stats --by-type --by-priority --by-assignee --no-activity` over a served
+summary costs three `/projections` reads (list, summary, watermark fence) and
+nine `/query` reads. That number does not grow with the number of items. The
+server's own work grows linearly with the projected rows of the selected
+graph. The contract test compares `sd stats` and `sd info` against a server
+without projections as items are added, blocked, unblocked, closed and
+deleted. It also checks the request count and the refusals:
+
+```bash
+SEEDS_TEST_PROJECTIONS_SERVER=$(command -v quipu-server) \
+  cargo test --lib --features projection-contract-tests summary_contract
+```

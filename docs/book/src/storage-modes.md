@@ -139,8 +139,8 @@ outward identifier scrub ran on it (the scrub needs an identifier-policy
 catalogue a seeds store does not carry). The marker is part of the share id, so
 it cannot be edited out.
 
-`sd export --to <dir>` writes a pendant anywhere, from any mode. `sd import
-<dir>` reads one into the configured store.
+`sd export --to <dir>` writes a pendant anywhere, from any mode.
+`sd import <dir>` reads one into the configured store.
 
 ## Mode 1: the ledger in the repository
 

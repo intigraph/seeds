@@ -31,10 +31,14 @@ sd update sd-a3f --defer 2026-10-15      # hide from ready until then
 | `--defer DATE` | hide from `ready` until this date or instant (`""` clears it) |
 | `--workflow-run RUN` | the shuttle run driving it (`""` clears it); see [Formulas](../formulas.md) |
 
-When a pull request opens, move an `open` or `in_progress` seed to `in_review`
-(◉). If it closes unmerged, return the seed to `open`. On merge, close the
-seed or move it to `awaiting_acceptance` (◷) for post-merge verification.
-Close it when verification passes or return it to `open` if verification fails.
+A pull request lifecycle integration can use `sd update --if-revision` with
+`--transition-comment` to record each status change and its evidence together.
+On opening, it moves an `open` or `in_progress` seed to `in_review` (◉).
+An unmerged close returns the seed to `open` with a comment explaining why.
+On merge, the integration records the merge commit SHA and closes the seed
+or moves it to `awaiting_acceptance` (◷) for post-merge verification.
+For a parent, [guard closure on the complete set of closed children](../storage.md).
+Verification can close the seed on success or return it to `open` on failure.
 Both states stay visible in `sd list`, keep dependents blocked and stay out
 of `sd ready`.
 

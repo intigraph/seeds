@@ -19,7 +19,8 @@ pub(super) fn closed_children_guard(
         .collect();
     let mut guard = format!(
         r#"GRAPH <{graph}> {{ <{parent}> <{status}> ?parentStatus }}
-           FILTER(?parentStatus IN ("open", "in_progress", "blocked", "deferred", "hooked"))
+           FILTER(?parentStatus IN ("open", "in_progress", "in_review", "awaiting_acceptance",
+                                    "blocked", "deferred", "hooked"))
            FILTER NOT EXISTS {{ GRAPH <{graph}> {{ <{parent}> <{status}> ?other .
                FILTER(!sameTerm(?other, ?parentStatus)) }} }}
            FILTER NOT EXISTS {{ GRAPH <{graph}> {{ <{parent}> <{rev}> ?otherRevision .

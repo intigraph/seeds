@@ -1913,7 +1913,6 @@ fn run_remote(cli: &Cli, cfg: &Resolved, ctx: &Ctx, url: &str) -> Result<Outcome
         Command::Show(a)
             if a.ids.len() == 1
                 && !a.operations_log
-                && cli.at.is_none()
                 && std::env::var_os("SEEDS_GRAPH_SET_PROFILE").is_none() =>
         {
             Some(a)
@@ -1950,12 +1949,15 @@ fn run_remote(cli: &Cli, cfg: &Resolved, ctx: &Ctx, url: &str) -> Result<Outcome
     // included, says when the server is a read replica.
     let connected = (|| {
         if let Some(a) = simple {
+            if let Some(at) = cli.at {
+                remote.pin_reads(at);
+            }
             if let Some(snapshot) = remote.simple_show(&a.ids[0], &ledger_label(cfg))? {
                 let view = engine::view(&snapshot, &a.ids[0])?;
                 return show::render(
                     a,
                     vec![view],
-                    Some((&remote, None)),
+                    Some((&remote, cli.at)),
                     cli.wants_json(),
                     &ctx.now,
                 );
@@ -2070,6 +2072,11 @@ fn run_connected_inner(
     }
     if let Command::Unarchive(a) = &cli.command {
         return archive_cli::unarchive(cli.wants_json(), ctx, remote, a);
+    }
+    // A pinned show or list reads only what it prints, as of its pin, instead
+    // of every fact of both graphs (about 40 queries on a large board).
+    if let (Some(at), Command::Show(_) | Command::List(_)) = (cli.at, &cli.command) {
+        remote.pin_reads(at);
     }
     match &cli.command {
         Command::Export(a) => {

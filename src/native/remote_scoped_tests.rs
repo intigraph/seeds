@@ -1821,3 +1821,135 @@ fn the_capped_closed_window_read_is_exact_at_the_cap_and_none_past_it() {
         4
     );
 }
+
+/// A show or list pinned with `--at` reads only what it prints, as of its
+/// pin, and prints exactly what a whole snapshot as of that pin prints. The
+/// writes after the pin must not show through either way.
+#[test]
+fn pinned_scoped_reads_print_what_a_pinned_whole_snapshot_prints() {
+    let Some(server) = quipu_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER to a quipu-server binary to run this");
+        return;
+    };
+    let graph = "https://seeds.local/project/pinned";
+    let (snap, n) = corpus();
+    let mut a = load(&server.base, graph, &snap);
+    // Compatibility servers expose the transaction log before /watermark.
+    let pin = super::tests::latest_tx(&a);
+    assert!(pin > 0, "fixture must have committed");
+    let c = ctx();
+    engine::comment_add(&mut a, &c, &n[0], "after the pin", None).unwrap();
+    engine::update(
+        &mut a,
+        &c,
+        &ids(&[n[1].as_str()]),
+        &UpdateReq {
+            status: Some("in_progress".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let late = CreateReq {
+        title: "created after the pin".into(),
+        parent: Some(n[2].clone()),
+        ..Default::default()
+    };
+    engine::create(&mut a, &c, &late).unwrap();
+
+    let mut pinned = RemoteBackend::connect(&server.base, graph, None, None, &[]).unwrap();
+    pinned.subject_page = 7;
+    pinned.pin_reads(pin);
+    assert_eq!(pinned.read_pin(), Some(pin));
+    let whole = Whole(&mut a);
+    let mut all_ids: Vec<String> = whole
+        .snapshot(Some(pin))
+        .unwrap()
+        .seeds
+        .keys()
+        .cloned()
+        .collect();
+    all_ids.push("nope".into());
+
+    let show = |b: &dyn Backend, v: &[String]| match engine::show(b, v, Some(pin)) {
+        Ok(views) => format!("show {v:?}\n{}", output::show_json(&views)),
+        Err(e) => format!("show {v:?} {}", err(&e)),
+    };
+    let mut shows: Vec<Vec<String>> = all_ids.iter().map(|id| vec![id.clone()]).collect();
+    shows.push(ids(&[n[3].as_str(), n[1].as_str(), n[EPH].as_str()]));
+    let mut compared = 0;
+    for v in &shows {
+        assert_eq!(
+            show(&pinned, v),
+            show(&whole, v),
+            "a pinned scoped show differs"
+        );
+        compared += 1;
+    }
+    assert!(compared > 60);
+    assert!(!show(&pinned, &ids(&[n[0].as_str()])).contains("after the pin"));
+    let current = engine::show(&*whole.0, &ids(&[n[0].as_str()]), None).unwrap();
+    assert!(output::show_json(&current)
+        .to_string()
+        .contains("after the pin"));
+
+    let f = |set: &dyn Fn(&mut Filter)| {
+        let mut f = Filter::default();
+        set(&mut f);
+        f
+    };
+    let filters = [
+        Filter::default(),
+        f(&|f: &mut Filter| f.status = Some("open".into())),
+        f(&|f: &mut Filter| f.labels = vec!["infra".into()]),
+        f(&|f: &mut Filter| f.issue_type = Some("task".into())),
+        f(&|f: &mut Filter| f.parent = Some(n[EPIC].as_str().into())),
+        f(&|f: &mut Filter| f.ids = ids(&[n[1].as_str(), n[2].as_str(), "nope"])),
+        f(&|f: &mut Filter| f.title_contains = Some("seed 1".into())),
+    ];
+    for filter in &filters {
+        for (all, deferred, limit, offset, sort) in [
+            (false, false, None, 0, None),
+            (true, true, Some(2), 0, None),
+            (true, false, Some(0), 0, Some("created")),
+            (false, true, Some(5), 3, Some("id")),
+        ] {
+            let req = ListReq {
+                filter: filter.clone(),
+                all,
+                limit,
+                sort: sort.map(str::to_string),
+                offset,
+                deferred,
+                ..ListReq::default()
+            };
+            let list = |b: &dyn Backend| match engine::list(b, &req, Some(pin)) {
+                Ok(p) => format!(
+                    "{}\n{}\n{:?}",
+                    output::seeds_json(&p.issues),
+                    output::page_text(&p, "matching"),
+                    p.dependent_counts
+                ),
+                Err(e) => err(&e),
+            };
+            assert_eq!(
+                list(&pinned),
+                list(&whole),
+                "a pinned scoped list differs: {req:?}"
+            );
+        }
+    }
+    let every = ListReq {
+        all: true,
+        limit: Some(0),
+        ..ListReq::default()
+    };
+    let titles = |b: &dyn Backend, at| {
+        engine::list(b, &every, at)
+            .unwrap()
+            .issues
+            .iter()
+            .any(|s| s.title == "created after the pin")
+    };
+    assert!(!titles(&pinned, Some(pin)));
+    assert!(titles(&*whole.0, None));
+}

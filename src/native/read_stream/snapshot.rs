@@ -30,6 +30,9 @@ pub(super) struct Offline {
     pub write_ms: u128,
     pub bytes: u64,
     pub source_tx: i64,
+    /// A temporary file that could not be removed after publication, and why.
+    /// The image is published and verified; only the cleanup failed.
+    pub temp_left: Option<(PathBuf, String)>,
 }
 
 /// Where a startup replica came from, for the startup log line.
@@ -84,12 +87,27 @@ impl Config {
     /// command reads or the reader serves from. The image goes to a temporary
     /// file this call creates exclusively; it is resumed from there under the
     /// same pin, and only then published to `staged` with `link()`, which
-    /// never replaces an existing file. The temporary file is always removed,
-    /// and nothing else is: on any error `staged` was never created.
+    /// never replaces an existing file. Removal of the temporary file is always
+    /// attempted, and nothing else is ever removed; a removal that fails is
+    /// reported (see [`Self::write_offline_snapshot_using`]). On any error
+    /// `staged` was never created.
     pub(super) fn write_offline_snapshot_with(
         &self,
         staged: &Path,
         fill: impl FnOnce(&StreamBoard, &Path, &mut fs::File) -> Result<()>,
+    ) -> Result<Offline> {
+        self.write_offline_snapshot_using(staged, fill, |temp| fs::remove_file(temp))
+    }
+
+    /// [`Self::write_offline_snapshot_with`], with the temporary file's removal
+    /// injected (tests). A removal that fails is reported, never ignored: on
+    /// error it is appended to the error; after publication the image stays
+    /// published and [`Offline::temp_left`] names the file left behind.
+    pub(super) fn write_offline_snapshot_using(
+        &self,
+        staged: &Path,
+        fill: impl FnOnce(&StreamBoard, &mut fs::File) -> Result<()>,
+        remove: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> Result<Offline> {
         private_parent(staged, "staged snapshot")?;
         if fs::symlink_metadata(staged).is_ok() {
@@ -128,23 +146,39 @@ impl Config {
                 // The reported cursor is the RESUMED image's, never the bootstrap's.
                 self.verify_image(&temp, replayed_tx)
             })
-            .and_then(|tx| match fs::hard_link(&temp, staged) {
-                Ok(()) => Ok(tx),
+            // The size is the verified temporary file's, read before
+            // publication, so nothing after link() can fail the run.
+            .and_then(|tx| io(fs::symlink_metadata(&temp)).map(|m| (tx, m.len())))
+            .and_then(|(tx, bytes)| match fs::hard_link(&temp, staged) {
+                Ok(()) => Ok((tx, bytes)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(SdError::refused(
                     "staged path exists now (created after the check); it was not replaced",
                 )),
                 Err(e) => io(Err(e)),
             });
-        let _ = fs::remove_file(&temp);
-        let source_tx = published?;
-        let write_ms = writing.elapsed().as_millis();
-        let bytes = io(fs::symlink_metadata(staged))?.len();
+        let removed = remove(&temp).err().map(|r| r.to_string());
+        let (source_tx, bytes) = match published {
+            Ok(done) => done,
+            Err(mut e) => {
+                if let Some(r) = &removed {
+                    e.message = format!(
+                        "{}; the temporary file {} was not removed: {r}",
+                        e.message,
+                        temp.display()
+                    );
+                    e.details = Some(json!({"snapshot_cleanup": "failed", "published": false}));
+                }
+                return Err(e);
+            }
+        };
+        let temp_left = removed.map(|r| (temp.clone(), r));
         Ok(Offline {
             path: staged.to_path_buf(),
             replay_ms,
-            write_ms,
+            write_ms: writing.elapsed().as_millis(),
             bytes,
             source_tx,
+            temp_left,
         })
     }
 

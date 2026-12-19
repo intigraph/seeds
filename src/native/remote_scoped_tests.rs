@@ -1953,3 +1953,149 @@ fn pinned_scoped_reads_print_what_a_pinned_whole_snapshot_prints() {
     assert!(!titles(&pinned, Some(pin)));
     assert!(titles(&*whole.0, None));
 }
+
+#[test]
+fn pinned_small_list_bounds_large_cohorts() {
+    let Some(server) = quipu_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER");
+        return;
+    };
+    let graph = "https://seeds.local/project/paged#operations-log";
+    let (snap, _) = corpus();
+    let mut a = load(&server.base, graph, &snap);
+    for chunk in 0..5 {
+        let mut triples = String::new();
+        for i in 0..100 {
+            let id = format!("bulk-{chunk}-{i:04}");
+            triples += &format!(
+                r#"<{}> a <{}> ; <{}> "{id}" ; <{}> "{}" ."#,
+                vocab::item_iri(&id),
+                term::work_item(),
+                term::identifier(),
+                term::description(),
+                "x".repeat(512)
+            );
+        }
+        a.post(
+            "/update",
+            "application/sparql-update",
+            &format!("INSERT DATA {{ GRAPH <{graph}> {{ {triples} }} }}"),
+            true,
+        )
+        .unwrap();
+    }
+    let item = |id: &str| {
+        format!(
+            r#"<{}> a <{}> ; <{}> "{id}" ; <{}> 0"#,
+            vocab::item_iri(id),
+            term::work_item(),
+            term::identifier(),
+            term::priority()
+        )
+    };
+    let target = vocab::item_iri("first");
+    let insert = |graph: &str, triples: String| {
+        a.post(
+            "/update",
+            "application/sparql-update",
+            &format!("INSERT DATA {{ GRAPH <{graph}> {{ {triples} }} }}"),
+            true,
+        )
+        .unwrap();
+    };
+    insert("urn:other", format!("{} .", item("foreign")));
+    insert(
+        graph,
+        format!(
+            r#"{} ; <{}> "closed" . {} ; <{}> <{target}> ."#,
+            item("first"),
+            term::status(),
+            item("shadowed"),
+            term::blocked_on()
+        ),
+    );
+    insert(
+        &vocab::ephemeral_graph(graph),
+        format!(
+            "{} . {} . {} ; <{}> <{target}> ; <{}> <{target}> .",
+            item("first"),
+            item("shadowed"),
+            item("source"),
+            term::blocked_on(),
+            term::related_to()
+        ),
+    );
+    let pin = super::tests::latest_tx(&a);
+    insert(graph, format!("{} .", item("after")));
+    a.subject_page = 1000;
+    let mut pinned = RemoteBackend::connect(&server.base, graph, None, None, &[]).unwrap();
+    pinned.pin_reads(pin);
+    for limit in [3, 50] {
+        let req = ListReq {
+            limit: Some(limit),
+            ..Default::default()
+        };
+        let expected = output::list_json(&engine::list(&Whole(&mut a), &req, Some(pin)).unwrap());
+        let requests = || super::tests::seeds_requests(&server.base, "/query");
+        let before = requests();
+        let page = engine::list(&pinned, &req, Some(pin)).unwrap();
+        assert_eq!(requests() - before, 1);
+        let actual = output::list_json(&page);
+        assert!(page.total > 500);
+        assert_eq!(page.issues[0].id, "first");
+        assert!(page.issues[0].ephemeral);
+        assert_eq!(page.dependent_counts["first"], 2);
+        assert_eq!(actual["issues"].as_array().unwrap().len(), limit);
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn pinned_small_list_keeps_current_admission_and_rejects_incomplete_pages() {
+    use crate::native::attest::Signer;
+    let (base, worker) = super::gateway_tests::server(vec![
+        (200, r#"{"store_id":"urn:uuid:list-fixture"}"#),
+        (
+            200,
+            r#"{"results":{"bindings":[{"probe":{"type":"literal","value":"complete"}}]}}"#,
+        ),
+        (
+            200,
+            r#"{"results":{"bindings":[{"total":{"type":"literal","value":"0"}}]}}"#,
+        ),
+        (
+            200,
+            r#"{"results":{"bindings":[{"total":{"type":"literal","value":"1"}}]}}"#,
+        ),
+        (200, r#"{"results":{"bindings":[]},"truncated":true}"#),
+        (403, "denied"),
+    ]);
+    let signer = Signer::from_seed([91; 32], "fixture-session", "urn:fixture:issuer").unwrap();
+    let mut remote =
+        RemoteBackend::prepare(&base, "urn:board", None, Some(signer), &[], None, None).unwrap();
+    remote.pin_reads(42);
+    assert!(!remote.legacy_present().unwrap());
+    let req = ListReq {
+        limit: Some(3),
+        ..Default::default()
+    };
+    let read = || engine::list(&remote, &req, Some(42));
+    assert_eq!(read().unwrap().total, 0);
+    assert!(read().is_err());
+    assert!(read().is_err());
+    assert!(read().unwrap_err().message.contains("403"));
+    let requests = worker.join().unwrap();
+    assert!(requests[0].starts_with("GET /stats "));
+    let query = |index: usize| {
+        assert!(requests[index].starts_with("POST /query "));
+        serde_json::from_str::<serde_json::Value>(requests[index].split_once('\n').unwrap().1)
+            .unwrap()
+    };
+    assert!(query(1).get("tx").is_none());
+    let page = query(2);
+    assert_eq!(page["tx"], 42);
+    assert!(page["query"]
+        .as_str()
+        .unwrap()
+        .contains("ORDER BY ?priority ?created ?id LIMIT 3"));
+}

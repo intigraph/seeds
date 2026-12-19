@@ -6490,7 +6490,7 @@ mod tests {
             .sum()
     }
 
-    fn seeds_requests(base: &str, endpoint: &str) -> u64 {
+    pub(super) fn seeds_requests(base: &str, endpoint: &str) -> u64 {
         let text = ureq::get(&format!("{base}/metrics"))
             .call()
             .unwrap()

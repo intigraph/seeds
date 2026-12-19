@@ -10,14 +10,36 @@ receipt; do not use its artifact transaction as a source pin. Historical work-it
 reads through `show --at` remain a separate supported operation.
 
 Where the ledger lives is configuration ([Configuration](config.md)). There are
-three arrangements, and they compose.
+three arrangements beyond the local default; the pendant and sync compose on a local store.
 
 | mode | config | the ledger lives | reads need | writes go |
 |---|---|---|---|---|
-| **local** (default) | nothing, or `[quipu] store` | a quipu store file, `.seeds/seeds.db` | nothing | the file |
-| **1. repo-local pendant** | `[pendant] dir = ".seeds/pendant"` | a **pendant** committed in the repository, plus a local working store | nothing: clone the repo and you have the board | the working store, then exported to the pendant in the same command |
-| **2. remote** | `[quipu] url = "https://…"` | a quipu server | the server | the server, live, over HTTP |
-| **3. sync** | a local store (with or without a pendant) and `[sync] remote = "https://…"` | both | nothing | locally; `sd sync` exchanges with the remote |
+| **local** (default) | nothing, or `[quipu] store` (`--store`, `SEEDS_QUIPU_STORE`) | a quipu store file: by default `.seeds/seeds.db` in the nearest `.seeds/` (walking up, else the current directory), or `.quipu/local.db` in a [Quipu project](#quipu-project-graphs) | nothing | the file, created on the first write |
+| **1. repo-local pendant** | `[pendant] dir = ".seeds/pendant"` (`SEEDS_PENDANT_DIR`) with a local store | a **pendant** committed in the repository, plus a local working store | nothing: clone the repo and you have the board | the working store, then exported to the pendant in the same command |
+| **2. remote** | `[quipu] url = "https://…"` (`--quipu`, `SEEDS_QUIPU_URL`) | a quipu server | the server | the server, live, over HTTP |
+| **3. sync** | a local store (with or without a pendant) and `[sync] remote = "https://…"` (`SEEDS_SYNC_REMOTE`, `sd sync --remote`) | both | nothing | locally; `sd sync` exchanges with the remote |
+
+How the row is chosen:
+
+- **Local or remote is one choice.** Flags, then environment, then the
+  nearest project file, then the user file, then the default
+  ([Configuration](config.md#precedence)); the highest layer that
+  names a `store` or a `url` decides, and a layer that names both is refused.
+  A configured server that cannot be reached is an error, never a fallback to
+  a local store.
+- **A pendant composes only with a local store.** `[pendant] dir` follows the
+  environment, then the project file, then the user file. With a local store
+  it turns on mode 1. With a remote location it is only where `sd export`
+  writes when no `--to` is given; reads and writes go to the server and do not
+  touch it.
+- **Sync composes only with a local store.** `sd sync --remote` wins over
+  `SEEDS_SYNC_REMOTE`, then the project file, then the user file. When the
+  location is itself a server, `sd sync` is a usage error (exit 2): there is no
+  second store to merge.
+- **A read before the first write** to a local store without a pendant
+  answers from an empty graph and says no store exists yet; it creates
+  nothing. With a pendant, the read first loads the pendant into a new
+  working store.
 
 In every mode the core is the same: the same verbs, the same WorkItem facts,
 the same [compare-and-set](storage.md#how-a-write-lands). The native CLI picks

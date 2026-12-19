@@ -204,6 +204,30 @@ fn subjects_query(graph: &str, subjects: &[&String]) -> String {
     )
 }
 
+/// A `/query` body answered as of transaction `tx`. A body that already names
+/// a different transaction refuses: one pinned command never mixes states.
+fn pin_query_body(body: &str, tx: u64) -> Result<String> {
+    let mut value: Json = serde_json::from_str(body)
+        .map_err(|_| SdError::failed("a pinned read has an unreadable query body"))?;
+    let Some(object) = value.as_object_mut() else {
+        return Err(SdError::failed(
+            "a pinned read has an unreadable query body",
+        ));
+    };
+    match object.get("tx") {
+        None => {
+            object.insert("tx".into(), json!(tx));
+        }
+        Some(found) if found.as_u64() == Some(tx) => {}
+        Some(_) => {
+            return Err(SdError::refused(
+                "a pinned read asked for another transaction; nothing was sent",
+            ))
+        }
+    }
+    Ok(value.to_string())
+}
+
 /// Whether this process has already said that a snapshot needed the
 /// full-scan fallback (said once, not per snapshot).
 static FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -397,6 +421,9 @@ pub struct RemoteBackend {
     /// The server is a read replica, and how stale its health answer said it
     /// was (aegis-0aua).
     replica: std::cell::OnceCell<super::replica::Staleness>,
+    /// Every read query is answered as of this transaction
+    /// ([`RemoteBackend::pin_reads`]); `None` reads current state.
+    read_pin: std::cell::Cell<Option<u64>>,
 }
 
 /// Every request seeds sends to quipu names its client and carries the
@@ -971,6 +998,7 @@ impl RemoteBackend {
             max_write_clauses: super::config::DEFAULT_MAX_WRITE_CLAUSES,
             subject_page: SUBJECT_PAGE,
             replica: Default::default(),
+            read_pin: std::cell::Cell::new(None),
         };
         b.audience = b.resolve_audience()?;
         super::result::request_phase(false);
@@ -1168,6 +1196,26 @@ impl RemoteBackend {
         self
     }
 
+    /// Answer every read query as of transaction `at`, so a pinned read
+    /// (`--at`) can use the scoped reads ([`Backend::read_pin`]) instead of a
+    /// whole-graph snapshot. A pinned backend is for reads only: a write
+    /// refuses. Graph-set reads keep their own routing and stay unpinned.
+    pub(crate) fn pin_reads(&mut self, at: u64) {
+        #[cfg(unix)]
+        if self.graph_sets.is_some() {
+            return;
+        }
+        self.read_pin.set(Some(at));
+    }
+
+    /// Run `read` against current state, whatever this backend is pinned to.
+    fn unpinned<T>(&self, read: impl FnOnce() -> T) -> T {
+        let pin = self.read_pin.replace(None);
+        let out = read();
+        self.read_pin.set(pin);
+        out
+    }
+
     fn post(&self, path: &str, content_type: &str, body: &str, auth: bool) -> Result<String> {
         self.send(path, content_type, body, auth)
             .map_err(|(_, e)| e)
@@ -1184,6 +1232,20 @@ impl RemoteBackend {
         body: &str,
         auth: bool,
     ) -> std::result::Result<String, (bool, SdError)> {
+        let pinned;
+        let body = match self.read_pin.get() {
+            Some(_) if auth || path != "/query" => {
+                return Err((
+                    false,
+                    SdError::refused("a read pinned with --at cannot write; nothing was sent"),
+                ))
+            }
+            Some(tx) => {
+                pinned = pin_query_body(body, tx).map_err(|e| (false, e))?;
+                pinned.as_str()
+            }
+            None => body,
+        };
         let search_remaining = self
             .search_deadline
             .get()
@@ -3319,6 +3381,10 @@ impl Backend for RemoteBackend {
         true
     }
 
+    fn read_pin(&self) -> Option<u64> {
+        self.read_pin.get()
+    }
+
     /// The named seeds and their comments: the seeds by IRI, the comments
     /// found by a bound `schema:parentItem` pattern per seed, in both graphs.
     fn snapshot_seed_at(&self, id: &str, at: Option<u64>) -> Result<Snapshot> {
@@ -3742,10 +3808,12 @@ impl Backend for RemoteBackend {
         Some(self.max_write_bytes)
     }
 
+    /// The old-vocabulary gate reads current state, also for a pinned read.
     fn legacy_present(&self) -> Result<bool> {
         let query = self.vocabulary_query();
         let body = json!({"query": query});
-        let answer = self.post("/query", "application/json", &body.to_string(), false)?;
+        let answer =
+            self.unpinned(|| self.post("/query", "application/json", &body.to_string(), false))?;
         let (main_legacy, eph_legacy, eph_present) = preflight_answer(&answer)?;
         if eph_present {
             self.ephemeral_seen.set(true);
@@ -5639,6 +5707,61 @@ mod tests {
                 assert!(bodies[0].contains(&format!("\"{term}\"")), "{}", bodies[0]);
             }
         }
+    }
+
+    #[test]
+    fn a_pinned_query_body_names_its_pin_once() {
+        let body = pin_query_body(r#"{"query":"ASK {}"}"#, 7).unwrap();
+        let value: Json = serde_json::from_str(&body).unwrap();
+        assert_eq!(value, json!({"query": "ASK {}", "tx": 7}));
+        let same = pin_query_body(r#"{"query":"ASK {}","tx":7}"#, 7).unwrap();
+        assert_eq!(serde_json::from_str::<Json>(&same).unwrap(), value);
+        let other = pin_query_body(r#"{"query":"ASK {}","tx":8}"#, 7).unwrap_err();
+        assert_eq!(other.kind, ErrorKind::Refused);
+        assert!(pin_query_body("ASK {}", 7).is_err());
+        assert!(pin_query_body("[1]", 7).is_err());
+    }
+
+    #[test]
+    fn a_pinned_show_gates_vocabulary_on_current_state_and_reads_the_item_at_its_pin() {
+        let (base, seen) = recording_server_with_replies(
+            None,
+            vec![
+                (
+                    "200 OK",
+                    r#"{"results":{"bindings":[{"probe":{"type":"literal","value":"complete"}}]}}"#,
+                ),
+                ("200 OK", r#"{"results":{"bindings":[]}}"#),
+            ],
+        );
+        let mut backend = RemoteBackend::connect(&base, "urn:board", None, None, &[]).unwrap();
+        backend.pin_reads(7);
+        assert!(backend.simple_show("sd-one", "fixture").unwrap().is_none());
+        // A pinned backend never writes and sends nothing when asked to.
+        let write = backend
+            .post("/query", "application/json", r#"{"query":"ASK {}"}"#, true)
+            .unwrap_err();
+        assert_eq!(write.kind, ErrorKind::Refused);
+        let requests = seen.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            3,
+            "health, the vocabulary gate, one item read"
+        );
+        let body = |i: usize| -> Json {
+            let (_, body) = requests[i]
+                .1
+                .iter()
+                .find(|(k, _)| k == "test-body")
+                .unwrap();
+            serde_json::from_str(body).unwrap()
+        };
+        assert!(body(1).get("tx").is_none(), "the gate reads current state");
+        assert!(body(1)["query"].as_str().unwrap().contains("main_legacy"));
+        assert_eq!(body(2)["tx"], 7);
+        let item = body(2)["query"].as_str().unwrap().to_string();
+        assert!(item.contains(&vocab::item_iri("sd-one")));
+        assert!(!item.contains("main_legacy"));
     }
 
     #[test]

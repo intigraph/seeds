@@ -48,5 +48,14 @@ A write with `--at` is refused (exit 2): a write always applies to the current
 state. `tests/core.rs` (`at_pins_a_seed_to_an_earlier_transaction`) and
 `tests/cli.rs` run the demo above.
 
+On a remote project, a pinned `show` or `list` costs what the current read
+costs: every query it sends names the pin, so it reads only the items it
+prints (one item query for an isolated seed) instead of every fact of the
+project graph as of the pin. The old-vocabulary gate still reads current
+state. A pinned read never writes; a write request on a pinned connection is
+refused before it is sent. `remote_scoped_tests.rs`
+(`pinned_scoped_reads_print_what_a_pinned_whole_snapshot_prints`) proves the
+pinned answers equal a whole snapshot as of the same transaction.
+
 The cross-team pin (payload hash plus transaction plus IRI) requires a verified source snapshot receipt; current remote pendant export
 is unpinned and cannot supply that receipt.

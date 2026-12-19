@@ -595,6 +595,14 @@ pub trait Backend {
         false
     }
 
+    /// The transaction every read of this backend is pinned to, if any. A
+    /// pinned backend answers its scoped reads as of that transaction, so a
+    /// read `--at` the same transaction can stay scoped instead of taking a
+    /// whole [`Backend::snapshot`]. `None` (the default): reads are current.
+    fn read_pin(&self) -> Option<u64> {
+        None
+    }
+
     /// The current state of the named seeds, WITHOUT the guarantee that
     /// their comments are included (a listing never prints them). Like every
     /// scoped read it may return more than asked (the default returns

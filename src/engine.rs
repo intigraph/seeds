@@ -767,9 +767,11 @@ fn with_archived(b: &dyn Backend, snap: &mut Snapshot, ids: &[String]) -> Result
 
 /// Whether a command should read only the items it answers from
 /// ([`Backend::scoped_reads`]): current state on a backend that indexes it.
-/// A pinned read (`--at`) keeps the whole snapshot as of that transaction.
+/// A pinned read (`--at`) keeps the whole snapshot as of that transaction,
+/// unless the backend itself is pinned to exactly that transaction
+/// ([`Backend::read_pin`]): then its scoped reads already answer as of it.
 fn scoped(b: &dyn Backend, at: Option<u64>) -> bool {
-    at.is_none() && b.scoped_reads()
+    b.scoped_reads() && at == b.read_pin()
 }
 
 /// Everything [`view`] reads for `ids`: the seeds and their comments, the

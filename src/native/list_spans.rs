@@ -251,6 +251,9 @@ impl Backend for Measured<'_> {
     fn scoped_reads(&self) -> bool {
         self.inner.scoped_reads()
     }
+    fn read_pin(&self) -> Option<u64> {
+        self.inner.read_pin()
+    }
     fn snapshot(&self, at: Option<u64>) -> Result<Snapshot> {
         self.span.query(|| self.inner.snapshot(at))
     }

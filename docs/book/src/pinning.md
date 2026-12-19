@@ -42,20 +42,37 @@ ledger, without either team exposing the rest of its history.
 
 ## Status
 
-`--at <tx>` works on every read (`show`, `list`, `ready`, `count`,
-`dep list`, `comments list`). Every write prints its transaction as `(tx N)`.
-A write with `--at` is refused (exit 2): a write always applies to the current
-state. `tests/core.rs` (`at_pins_a_seed_to_an_earlier_transaction`) and
-`tests/cli.rs` run the demo above.
+The transaction numbers in the demo are illustrative; use the `(tx N)` your
+own writes print.
+
+`--at <tx>` pins the board reads: `show`, `list`, `ready`, `count`,
+`search`, `blocked`, `stale`, `stats`, `graph`, `lint`, `orphans`,
+`changelog`, `epic status`, `dep list`, `comments list` and `label list`.
+Every write prints its transaction as `(tx N)`, and `--json` carries it as
+`tx`. A write with `--at` is refused (exit 2): a write always applies to the
+current state.
+
+Some reads take no pin and refuse `--at` with exit 2: `history` (it already
+lists every version), the `blockers` commands, the spec delivery reads
+(`spec-events`, `spec-changes`, `spec-receipt`, `spec-query-definition`),
+the remote `show --operations-log`, and `cutover`. A remote `export --at` is refused
+(exit 5), since no historical source receipt exists. A local `export` does not
+pin: it writes the current state whatever `--at` says.
+
+`tests/core.rs` (`at_pins_a_seed_to_an_earlier_transaction`) and
+`tests/cli.rs` (`comments_from_a_file_and_pins_through_the_cli`) pin a seed
+to the transaction before its title and priority changed, and check that the
+current read still shows the change.
 
 On a remote project, a pinned `show` or `list` costs what the current read
 costs: every query it sends names the pin, so it reads only the items it
 prints (one item query for an isolated seed) instead of every fact of the
 project graph as of the pin. The old-vocabulary gate still reads current
 state. A pinned read never writes; a write request on a pinned connection is
-refused before it is sent. `remote_scoped_tests.rs`
+refused before it is sent. `src/native/remote_scoped_tests.rs`
 (`pinned_scoped_reads_print_what_a_pinned_whole_snapshot_prints`) proves the
-pinned answers equal a whole snapshot as of the same transaction.
+pinned answers equal a whole snapshot as of the same transaction; it runs only
+when `SEEDS_TEST_QUIPU_SERVER` names a quipu-server binary.
 
 The cross-team pin (payload hash plus transaction plus IRI) requires a verified source snapshot receipt; current remote pendant export
 is unpinned and cannot supply that receipt.

@@ -1834,10 +1834,9 @@ fn pinned_scoped_reads_print_what_a_pinned_whole_snapshot_prints() {
     let graph = "https://seeds.local/project/pinned";
     let (snap, n) = corpus();
     let mut a = load(&server.base, graph, &snap);
-    let pin = a
-        .watermark()
-        .unwrap()
-        .expect("the server reports a watermark");
+    // Compatibility servers expose the transaction log before /watermark.
+    let pin = super::tests::latest_tx(&a);
+    assert!(pin > 0, "fixture must have committed");
     let c = ctx();
     engine::comment_add(&mut a, &c, &n[0], "after the pin", None).unwrap();
     engine::update(

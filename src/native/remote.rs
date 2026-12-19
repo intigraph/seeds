@@ -6074,7 +6074,7 @@ mod tests {
     }
 
     /// The store's newest transaction id.
-    fn latest_tx(remote: &RemoteBackend) -> u64 {
+    pub(super) fn latest_tx(remote: &RemoteBackend) -> u64 {
         let body = ureq::get(&format!("{}/transactions", remote.base))
             .call()
             .unwrap()

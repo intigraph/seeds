@@ -182,7 +182,13 @@ listing and read marks until an explicit expiry lifecycle is implemented.
 This scope option neither archives messages nor changes inbox configuration.
 
 Remote listings page message subjects before fetching their facts, so a server
-result cap cannot split a message into a false malformed record. `msg list`
+result cap cannot split a message into a false malformed record. Each subject
+query is bound to the recipient (and, for `--unread`, to messages without a
+read mark and inside the TTL cutoff) and carries a `LIMIT` of 4096; the engine
+evaluates the whole recipient pattern before that limit, so pages are large and
+an unread backlog of a thousand messages is one subject read plus a few fact
+reads of at most 512 messages each. A page or fact read that reaches its limit
+is taken as possibly cut short: subjects page on, facts split. `msg list`
 returns good messages and names genuinely malformed records on stderr; those
 records are omitted, not repaired or marked read. Counts refuse malformed
 records rather than claiming a complete unread total. Transport failures,

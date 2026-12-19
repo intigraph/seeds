@@ -62,6 +62,8 @@ pub mod history;
 mod inbox;
 mod message_listing;
 #[cfg(test)]
+mod message_store_tests;
+#[cfg(test)]
 mod message_tests;
 mod owner_query;
 #[cfg(test)]

@@ -3,8 +3,31 @@
 use super::*;
 
 type Rows = Vec<BTreeMap<String, Obj>>;
-const SUBJECT_PAGE: usize = 128;
-const FACT_LIMIT: usize = 1000;
+
+/// How a listing pages its reads. Every page and fact read stays under the
+/// server's 10,000-row cap, and an answer that reaches its own `LIMIT` is
+/// treated as possibly cut short: subjects page on, facts split in half.
+///
+/// The engine evaluates the whole recipient pattern before `ORDER BY` and
+/// `LIMIT`, so every subject page costs a full scan of the recipient's
+/// messages in the window. Pages are therefore large: a backlog of a thousand
+/// unread messages is one subject read and a few fact reads, not one read per
+/// hundred messages, each rescanning the mailbox.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Subjects per page (the subject query's `LIMIT`).
+    subject_page: usize,
+    /// Subjects hydrated per fact read.
+    fact_subjects: usize,
+    /// The fact read's `LIMIT`; a read that reaches it is split.
+    fact_limit: usize,
+}
+
+const LIMITS: Limits = Limits {
+    subject_page: 4096,
+    fact_subjects: 512,
+    fact_limit: 8192,
+};
 const MAX_PAGES: usize = 1024;
 /// The most windows an unread recipient read queries directly, one exact
 /// window per subject query. A seven-day TTL selects at most two windows
@@ -71,6 +94,7 @@ fn subject_pattern(recipient: &str, sent_filter: &str) -> String {
 fn facts(
     window: &str,
     subjects: &[String],
+    fact_limit: usize,
     select: &mut impl FnMut(&str) -> Result<(Rows, bool)>,
 ) -> Result<Rows> {
     let values = subjects
@@ -78,9 +102,9 @@ fn facts(
         .map(|s| format!("<{s}>"))
         .collect::<Vec<_>>()
         .join(" ");
-    let query = format!("SELECT ?m ?p ?o WHERE {{ VALUES ?m {{ {values} }} GRAPH <{window}> {{ ?m ?p ?o }} }} LIMIT {FACT_LIMIT}");
+    let query = format!("SELECT ?m ?p ?o WHERE {{ VALUES ?m {{ {values} }} GRAPH <{window}> {{ ?m ?p ?o }} }} LIMIT {fact_limit}");
     let (rows, truncated) = select(&query)?;
-    if truncated || rows.len() >= FACT_LIMIT {
+    if truncated || rows.len() >= fact_limit {
         if subjects.len() <= 1 {
             return Err(SdError::failed(format!(
                 "message fact coverage exceeded for {} in {window}",
@@ -88,8 +112,8 @@ fn facts(
             )));
         }
         let mid = subjects.len() / 2;
-        let mut left = facts(window, &subjects[..mid], select)?;
-        left.extend(facts(window, &subjects[mid..], select)?);
+        let mut left = facts(window, &subjects[..mid], fact_limit, select)?;
+        left.extend(facts(window, &subjects[mid..], fact_limit, select)?);
         return Ok(left);
     }
     Ok(rows)
@@ -101,7 +125,7 @@ pub(super) fn collect(
     since: Option<&str>,
     select: impl FnMut(&str) -> Result<(Rows, bool)>,
 ) -> Result<crate::message::Listing> {
-    collect_selected(windows, recipient, since, false, select)
+    collect_selected(windows, recipient, since, false, LIMITS, select)
 }
 
 /// Only messages without a literal `schema:dateRead` in their window, which is
@@ -117,7 +141,7 @@ pub(super) fn collect_unread(
     since: Option<&str>,
     select: impl FnMut(&str) -> Result<(Rows, bool)>,
 ) -> Result<crate::message::Listing> {
-    collect_selected(windows, recipient, since, true, select)
+    collect_selected(windows, recipient, since, true, LIMITS, select)
 }
 
 fn collect_selected(
@@ -125,6 +149,7 @@ fn collect_selected(
     recipient: Option<&str>,
     since: Option<&str>,
     unread: bool,
+    limits: Limits,
     mut select: impl FnMut(&str) -> Result<(Rows, bool)>,
 ) -> Result<crate::message::Listing> {
     let mut out = crate::message::Listing::default();
@@ -178,9 +203,9 @@ fn collect_selected(
             } else {
                 format!("FILTER(STR(?m) > \"{}\")", escape_literal(&after))
             };
-            let query = format!("SELECT DISTINCT ?m WHERE {{ GRAPH <{window}> {{ {} . {cursor} }} }} ORDER BY STR(?m) LIMIT {SUBJECT_PAGE}", subject_pattern(&recipient, &sent_filter));
+            let query = format!("SELECT DISTINCT ?m WHERE {{ GRAPH <{window}> {{ {} . {cursor} }} }} ORDER BY STR(?m) LIMIT {}", subject_pattern(&recipient, &sent_filter), limits.subject_page);
             let (rows, truncated) = select(&query)?;
-            if truncated || rows.len() > SUBJECT_PAGE {
+            if truncated || rows.len() > limits.subject_page {
                 return Err(SdError::failed(format!(
                     "incomplete message subject page in {window}"
                 )));
@@ -203,7 +228,11 @@ fn collect_selected(
             if !subjects.is_empty() {
                 let mut by: BTreeMap<String, Vec<Fact>> =
                     subjects.iter().map(|s| (s.clone(), Vec::new())).collect();
-                for row in facts(window, &subjects, &mut select)? {
+                let mut fact_rows = Vec::new();
+                for batch in subjects.chunks(limits.fact_subjects) {
+                    fact_rows.extend(facts(window, batch, limits.fact_limit, &mut select)?);
+                }
+                for row in fact_rows {
                     let (Some(Obj::Iri(m)), Some(Obj::Iri(p)), Some(o)) =
                         (row.get("m"), row.get("p"), row.get("o"))
                     else {
@@ -231,7 +260,7 @@ fn collect_selected(
                     }
                 }
             }
-            if rows.len() < SUBJECT_PAGE {
+            if rows.len() < limits.subject_page {
                 complete = true;
                 break;
             }
@@ -314,7 +343,7 @@ mod tests {
             assert!(q.contains(&lead), "{q}");
             assert!(q.contains(&not_read), "{q}");
             assert!(q.contains("FILTER(?sent >="), "{q}");
-            assert!(q.contains(&format!("LIMIT {SUBJECT_PAGE}")), "{q}");
+            assert!(q.contains(&format!("LIMIT {}", LIMITS.subject_page)), "{q}");
         }
     }
 
@@ -460,14 +489,22 @@ mod tests {
             .iter()
             .map(|m| crate::message::message_iri(&m.id))
             .collect();
+        // Small limits force subject paging, several fact batches per page and
+        // fact splits, against a server that silently caps at the fact limit.
+        let limits = Limits {
+            subject_page: 128,
+            fact_subjects: 128,
+            fact_limit: 1000,
+        };
         let mut page = 0;
         let mut fact_splits = 0;
-        let listing = collect(&[window], None, None, |query| {
+        let listing = collect_selected(&[window], None, None, false, limits, |query| {
             if query.starts_with("SELECT DISTINCT") {
+                assert!(query.contains(&format!("LIMIT {}", limits.subject_page)));
                 if page > 0 {
                     assert!(query.contains(&subjects[page - 1]));
                 }
-                let end = (page + SUBJECT_PAGE).min(subjects.len());
+                let end = (page + limits.subject_page).min(subjects.len());
                 let rows = subjects[page..end]
                     .iter()
                     .map(|s| BTreeMap::from([("m".into(), Obj::Iri(s.clone()))]))
@@ -487,16 +524,60 @@ mod tests {
                     }
                 }
             }
-            if rows.len() >= FACT_LIMIT {
+            if rows.len() >= limits.fact_limit {
                 fact_splits += 1;
             }
-            rows.truncate(FACT_LIMIT); // Same silent cap as the observed W3C response.
+            rows.truncate(limits.fact_limit); // A silent server cap at the fact limit.
             Ok((rows, false))
         })
         .unwrap();
         assert!(fact_splits > 0);
         assert_eq!(listing.messages, expected);
         assert!(listing.warnings.is_empty());
+    }
+
+    #[test]
+    fn an_unread_backlog_is_one_subject_read_and_few_fact_reads() {
+        // A lead with ~950 unread messages in a window: the subject scan runs
+        // once, not once per small page, and facts hydrate in a few batches.
+        let window = "https://example.org/project/mail/messages/2026-W45".to_string();
+        let expected: Vec<_> = (0..950).map(message).collect();
+        let subjects: Vec<_> = expected
+            .iter()
+            .map(|m| crate::message::message_iri(&m.id))
+            .collect();
+        let (mut subject_reads, mut fact_reads) = (0, 0);
+        let listing = collect_unread(&[window], Some("reader"), None, |query| {
+            if query.starts_with("SELECT DISTINCT") {
+                subject_reads += 1;
+                assert!(query.contains(&format!("LIMIT {}", LIMITS.subject_page)));
+                let rows = subjects
+                    .iter()
+                    .map(|s| BTreeMap::from([("m".into(), Obj::Iri(s.clone()))]))
+                    .collect();
+                return Ok((rows, false));
+            }
+            fact_reads += 1;
+            assert!(query.contains(&format!("LIMIT {}", LIMITS.fact_limit)));
+            let mut rows = Vec::new();
+            for (m, subject) in expected.iter().zip(&subjects) {
+                if query.contains(&format!("<{subject}>")) {
+                    for (p, o) in m.facts() {
+                        rows.push(BTreeMap::from([
+                            ("m".into(), Obj::Iri(subject.clone())),
+                            ("p".into(), Obj::Iri(p)),
+                            ("o".into(), o),
+                        ]));
+                    }
+                }
+            }
+            assert!(rows.len() < LIMITS.fact_limit);
+            Ok((rows, false))
+        })
+        .unwrap();
+        assert_eq!(listing.messages, expected);
+        assert_eq!(subject_reads, 1);
+        assert_eq!(fact_reads, 2);
     }
 
     #[test]

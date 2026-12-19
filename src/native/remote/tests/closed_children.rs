@@ -14,6 +14,12 @@ fn execute(store: &Store, update: &str) {
 
 #[test]
 fn closed_children_guard_checks_the_wire_update_at_commit() {
+    for state in ["open", "in_review", "awaiting_acceptance"] {
+        check_guarded_close(state);
+    }
+}
+
+fn check_guarded_close(state: &str) {
     let graph = "urn:fixture:work";
     let ctx = ctx83l();
     let mut local = crate::quipu_backend::QuipuBackend::in_memory(graph).unwrap();
@@ -26,6 +32,7 @@ fn closed_children_guard_checks_the_wire_update_at_commit() {
         },
     )
     .unwrap();
+    seed.status = state.into();
     let parent = vocab::item_iri(&seed.id);
     let comment = vocab::comment_iri(&seed.id, 1);
     let (base, seen) =
@@ -82,7 +89,7 @@ fn closed_children_guard_checks_the_wire_update_at_commit() {
     let ephemeral = vocab::ephemeral_graph(graph);
     let initial = format!(
         r#"INSERT DATA {{ GRAPH <{graph}> {{
-        <{parent}> <{rev}> 1 ; <{status}> "open" .
+        <{parent}> <{rev}> 1 ; <{status}> "{state}" .
         <{child}> <{edge}> <{parent}> ; <{status}> "closed" .
     }} }}"#
     );
@@ -119,6 +126,7 @@ fn closed_children_guard_checks_the_wire_update_at_commit() {
     execute(&store, &update);
     let after = store.to_string();
     assert!(after.contains(&format!(r#"<{parent}> <{status}> "closed""#)));
+    assert!(!after.contains(&format!(r#"<{parent}> <{status}> "{state}""#)));
     assert!(after.contains(&format!("<{comment}>")));
     execute(&store, &update);
     assert_eq!(store.to_string(), after);

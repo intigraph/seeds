@@ -4748,6 +4748,25 @@ fn review_status_transitions_and_ready_visibility() {
     let created = sb.ok(&["create", "review example", "--silent"]);
     let id = created.trim();
     let update = |state: &str| sb.ok(&["update", id, "--status", state]);
+    let transition = |state: &str, evidence: &str| {
+        let revision = sb.json(&["show", id])[0]["revision"].to_string();
+        sb.ok(&[
+            "update",
+            id,
+            "--if-revision",
+            &revision,
+            "--status",
+            state,
+            "--transition-comment",
+            evidence,
+        ]);
+        let comments = sb.json(&["comments", "list", id]);
+        assert!(comments
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["text"] == evidence));
+    };
     let refuse = |state: &str| {
         let before = sb.json(&["show", id]);
         assert!(!sb.run(&["update", id, "--status", state]).status.success());
@@ -4756,7 +4775,8 @@ fn review_status_transitions_and_ready_visibility() {
     assert_eq!(ids(&sb.json(&["ready"])), [id]);
     refuse("awaiting_acceptance");
     update("in_review");
-    update("open");
+    assert!(ids(&sb.json(&["ready"])).is_empty());
+    transition("open", "Pull request closed unmerged");
     assert_eq!(ids(&sb.json(&["ready"])), [id]);
     update("in_progress");
     refuse("awaiting_acceptance");
@@ -4775,7 +4795,11 @@ fn review_status_transitions_and_ready_visibility() {
     update("open");
     assert_eq!(ids(&sb.json(&["ready"])), [id]);
     update("in_review");
-    update("closed");
+    transition(
+        "closed",
+        "Merged at 0123456789abcdef0123456789abcdef01234567",
+    );
+    assert!(ids(&sb.json(&["ready"])).is_empty());
     refuse("in_review");
     refuse("awaiting_acceptance");
     update("open");

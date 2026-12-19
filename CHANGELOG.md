@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.44.1] - 2026-12-19
+
+### Perf
+
+- *(msg)* Read an unread backlog in one subject page and few fact batches (#521) ([ae6dfcf](https://github.com/scbrown/seeds/commit/ae6dfcf4fc5f867b207b5ea5d59c9de5272042e1))
+
 ## [0.44.0] - 2026-12-19
 
 ### Added

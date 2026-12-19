@@ -946,7 +946,7 @@ impl Backend for QuipuBackend {
         if let Some(at) = at {
             input["tx"] = at.into();
         }
-        let (result, truncated) = quipu::mcp::query_result(&self.store, &input)?;
+        let (result, truncated) = quipu::observed_query_result(&self.store, &input)?;
         let (_, bytes) =
             quipu::w3c::serialize(&self.store, &result, quipu::w3c::ResultFormat::SparqlJson)?
                 .ok_or_else(|| SdError::refused("blocker query must return ASK or SELECT"))?;

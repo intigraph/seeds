@@ -2071,7 +2071,7 @@ dependencies = [
 [[package]]
 name = "quipu-ai"
 version = "0.19.23"
-source = "git+https://github.com/intigraph/quipu?rev=2e3d357ecf310cf1fcc6dd8e39441891f465e5b4#2e3d357ecf310cf1fcc6dd8e39441891f465e5b4"
+source = "git+https://github.com/intigraph/quipu?rev=7fa6c64f74343054d33754e1fbf7a02e15ce331d#7fa6c64f74343054d33754e1fbf7a02e15ce331d"
 dependencies = [
  "base64 0.22.1",
  "bigdecimal",

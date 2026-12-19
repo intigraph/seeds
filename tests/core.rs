@@ -6461,3 +6461,129 @@ fn review_status_overrides_stale_ready_candidates() {
         assert_eq!(page.issues[0].id, open);
     }
 }
+
+#[test]
+fn deploy_operation_owner_controls_claim_and_assignment() {
+    let mut b = backend();
+    let ordinary = mk(&mut b, "ordinary task", 1);
+    let (operation, _) = engine::create(
+        &mut b,
+        &ctx(2),
+        &CreateReq {
+            title: "reservation".into(),
+            labels: vec!["deploy-operation".into()],
+            assignee: Some("controller".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let claim = UpdateReq {
+        claim: true,
+        ..Default::default()
+    };
+    for req in [
+        claim.clone(),
+        UpdateReq {
+            assignee: Some("tester".into()),
+            remove_labels: vec!["deploy-operation".into()],
+            force: true,
+            ..Default::default()
+        },
+        UpdateReq {
+            assignee: Some(String::new()),
+            ..Default::default()
+        },
+    ] {
+        let err = engine::update(
+            &mut b,
+            &ctx(3),
+            &[ordinary.clone(), operation.id.clone()],
+            &req,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Refused);
+        assert!(err.to_string().contains(&operation.id));
+        assert!(err.to_string().contains("expected owner controller"));
+    }
+    let snap = b.snapshot(None).unwrap();
+    assert_eq!(snap.get(&operation.id).unwrap(), &operation);
+    assert!(snap.get(&ordinary).unwrap().assignee.is_none());
+    let owner = Ctx {
+        actor: "controller".into(),
+        ..ctx(4)
+    };
+    let ids = std::slice::from_ref(&operation.id);
+    engine::update(
+        &mut b,
+        &owner,
+        ids,
+        &UpdateReq {
+            assignee: Some(owner.actor.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    engine::update(&mut b, &owner, ids, &claim).unwrap();
+    engine::update(&mut b, &ctx(5), &[ordinary], &claim).unwrap();
+}
+
+#[test]
+fn deploy_operation_without_owner_is_never_recruited() {
+    let mut b = backend();
+    let ordinary = mk(&mut b, "ordinary task", 1);
+    let (operation, tx) = engine::create(
+        &mut b,
+        &ctx(2),
+        &CreateReq {
+            title: "reservation".into(),
+            labels: vec!["deploy-operation".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let expected = vec![ordinary];
+    assert_eq!(ready_ids(&b, 3), expected);
+    assert_eq!(b.ready_ids(None).unwrap(), expected);
+    assert_eq!(b.ready_ids(Some(tx)).unwrap(), expected);
+    assert_eq!(
+        engine::ready_by_model(&b.snapshot(None).unwrap(), &ctx(3).now),
+        expected
+    );
+    let ids = std::slice::from_ref(&operation.id);
+    let err = engine::update(
+        &mut b,
+        &ctx(4),
+        ids,
+        &UpdateReq {
+            claim: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Refused);
+    assert!(err.to_string().contains("expected owner UNKNOWN"));
+    engine::update(
+        &mut b,
+        &ctx(5),
+        ids,
+        &UpdateReq {
+            status: Some("deferred".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        engine::ready(
+            &b,
+            &ctx(6),
+            &ReadyReq {
+                include_deferred: true,
+                ..Default::default()
+            },
+            None
+        )
+        .unwrap()
+        .total,
+        1
+    );
+}

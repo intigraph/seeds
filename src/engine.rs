@@ -1334,6 +1334,7 @@ pub(crate) fn hidden_kind_count_in(
                         || (s.status == "deferred"
                             && (r.include_deferred || (!s.ephemeral && lapsed_deferral(s, now))));
                     eligible
+                        && !s.labels.contains(vocab::DEPLOY_OPERATION)
                         && snap.open_blockers(s).is_empty()
                         && (r.include_deferred || !is_deferred(s, now))
                         && (s.lane.as_deref() != Some(model::ICEBOX)
@@ -2626,6 +2627,7 @@ pub fn ready(b: &dyn Backend, ctx: &Ctx, req: &ReadyReq, at: Option<u64>) -> Res
         .iter()
         .filter_map(|id| snap.seeds.get(id))
         .filter(|s| s.is_board_work())
+        .filter(|s| !s.labels.contains(vocab::DEPLOY_OPERATION))
         // A remote seed can enter review between candidate selection and hydration.
         .filter(|s| !model::is_review_status(&s.status))
         // Iceboxed work is parked, never ready, unless asked for by lane.
@@ -2749,7 +2751,9 @@ pub fn ready_by_model(snap: &Snapshot, now: &str) -> Vec<String> {
         .filter(|s| !is_deferred(s, now))
         // Ephemeral seeds are never ready (br); the SPARQL definition gets
         // this by reading only the project graph.
-        .filter(|s| !s.ephemeral && s.is_board_work())
+        .filter(|s| {
+            !s.ephemeral && s.is_board_work() && !s.labels.contains(vocab::DEPLOY_OPERATION)
+        })
         .map(|s| s.id.clone())
         .collect()
 }
@@ -3185,6 +3189,20 @@ pub fn update(
         let mut s = before.clone();
         if req.if_revision.is_some_and(|r| r != before.revision) {
             return Err(revision_conflict(before, req.if_revision.unwrap(), req));
+        }
+        // Check the stored owner and label before applying any part of this edit.
+        if (req.claim || req.assignee.is_some())
+            && before.status != "closed"
+            && !before.is_tombstone()
+            && before.labels.contains(vocab::DEPLOY_OPERATION)
+        {
+            let owner = before.assignee.as_deref().filter(|a| !a.trim().is_empty());
+            if owner != Some(ctx.actor.as_str()) {
+                return Err(SdError::refused(format!(
+                    "{id}: cannot claim or assign deploy-operation, expected owner {}",
+                    owner.unwrap_or("UNKNOWN (unassigned)")
+                )));
+            }
         }
         if req.if_closed_children.is_some() && (before.status == "closed" || before.is_tombstone())
         {
@@ -4710,7 +4728,7 @@ fn set_status_as(
 
 /// An admission remains live independently of its tracker's lifecycle.
 fn require_terminal_deploy_admission(seed: &Seed) -> Result<()> {
-    let marked = seed.labels.contains("deploy-operation");
+    let marked = seed.labels.contains(vocab::DEPLOY_OPERATION);
     let refused = |detail: &str| {
         SdError::refused(format!(
             "{}: deploy admission {detail}; resolve or cancel it before closing. \

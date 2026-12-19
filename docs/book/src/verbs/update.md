@@ -1,7 +1,9 @@
 # sd update
 
 Change one or more seeds. All the named seeds change in one transaction, or
-none do.
+none do. Only the current assignee can claim or set the assignee of a live
+seed labelled `deploy-operation`. If the seed has no owner, seeds refuses
+both operations.
 
 ```bash
 sd update sd-a3f --status in_progress --add-label parser

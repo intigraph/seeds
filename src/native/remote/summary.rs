@@ -841,6 +841,11 @@ impl RemoteBackend {
                 if !r.include_deferred {
                     fields += &format!(" FILTER NOT EXISTS {{ ?s <{}> ?hidden_future FILTER(STR(?hidden_future) > {}) }}",term::defer_until(),literal(now));
                 }
+                fields += &format!(
+                    " FILTER NOT EXISTS {{ ?s <{}> \"{}\" }}",
+                    term::label(),
+                    vocab::DEPLOY_OPERATION
+                );
                 // Open ephemeral rows are never ready; include-deferred is the
                 // sole readiness path which admits ephemeral deferred rows.
                 fields += &format!(" FILTER(!EXISTS {{ GRAPH <{}> {{ ?s a <{}> }} }} || (?status = \"deferred\" && {}))", vocab::ephemeral_graph(&self.graph), term::work_item(), r.include_deferred);

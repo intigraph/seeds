@@ -1,5 +1,8 @@
 # sd ready
 
+Seeds labelled `deploy-operation` never appear in ready results, even with
+`--include-deferred`.
+
 List seeds that are ready to work on: status `open`, no `blocks` dependency on
 a seed that is not closed, and no defer date in the future. Sorted by priority,
 then explicit rank. For tied ranks (or unranked work), operator-directive

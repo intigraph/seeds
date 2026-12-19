@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.44.3] - 2026-12-19
+
+### Documentation
+
+- *(pinning)* List the reads --at pins and the ones that refuse it (#525) ([9c675af](https://github.com/scbrown/seeds/commit/9c675afe9cc8b27c006f3510946a12f1f37aa48c))
+- *(storage-modes)* Match the mode table to how sd selects storage (#526) ([cb6a523](https://github.com/scbrown/seeds/commit/cb6a523b9a043b6acf085ecdd52616021a64ecc6))
+
+### Fixed
+
+- *(seeds)* Protect deploy-operation ownership and exclude reservations from ready (#527) ([2d05703](https://github.com/scbrown/seeds/commit/2d05703232e1f36513d48332d34a02c3265350b1))
+
+### Perf
+
+- *(remote)* Bound pinned list pages before fetching facts and counts (#529) ([7aed5ba](https://github.com/scbrown/seeds/commit/7aed5ba1af507fb2dbb306853d92a1dce7f5370a))
+
 ## [0.44.2] - 2026-12-19
 
 ### Testing

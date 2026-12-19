@@ -1,5 +1,7 @@
 //! Quipu selects its capture mode once per process.
 #![cfg(all(unix, feature = "native"))]
+// The test re-executes itself so capture mode is chosen in a fresh process.
+#![allow(clippy::disallowed_types)]
 
 use quipu::search_outcome::{
     observation::{emit, Call, Surface},

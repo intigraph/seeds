@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-19
+
+### Added
+
+- *(status)* Exclude review and acceptance stages from ready work (#515) ([a579da1](https://github.com/scbrown/seeds/commit/a579da152c6b5701a4584a52c0ca4683001cd09e))
+- *(update)* Guard parent closure on exact closed children (#516) ([52e2a47](https://github.com/scbrown/seeds/commit/52e2a473dd45609d9108bc3468aaf88b2c38e67e))
+
+### Fixed
+
+- *(blockers)* Observe embedded queries once per logical call (#518) ([dcc0a88](https://github.com/scbrown/seeds/commit/dcc0a882b8c006d92dea356e4db60376cc3430c0))
+- *(update)* Allow guarded parent closure from review and acceptance (#520) ([7fdb79b](https://github.com/scbrown/seeds/commit/7fdb79b5b2e6cd226e4ab9b317787e005980a85d))
+
+### Testing
+
+- *(stats)* Prove sd stats and info over the served project summary (#519) ([c455ba6](https://github.com/scbrown/seeds/commit/c455ba67aa1ab8d5331fd480e7eece0fae557818))
+
 ## [0.43.9] - 2026-12-18
 
 ### Testing

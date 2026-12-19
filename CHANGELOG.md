@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.43.9] - 2026-12-18
+
+### Testing
+
+- *(search)* Cover reversed terms and bounded remote requests (#513) ([0be9c78](https://github.com/scbrown/seeds/commit/0be9c78ec5e98b3cf479b1dc4192c6f83bec10b3))
+
+### Perf
+
+- *(remote)* Show an isolated work item in one query (#512) ([cb3ed63](https://github.com/scbrown/seeds/commit/cb3ed633d2f99d64fa190a913175d8d20e915159))
+
 ## [0.43.8] - 2026-12-18
 
 ### Added

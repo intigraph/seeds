@@ -6423,3 +6423,41 @@ fn create_closed_invalid_input_writes_nothing_and_default_still_opens() {
     assert!(seed.closed_at.is_none());
     assert!(seed.close_reason.is_none());
 }
+
+#[test]
+fn review_status_overrides_stale_ready_candidates() {
+    struct StaleCandidates(QuipuBackend, Vec<String>);
+    impl Backend for StaleCandidates {
+        fn ready_ids(&self, _: Option<u64>) -> seeds::error::Result<Vec<String>> {
+            Ok(self.1.clone())
+        }
+        fn snapshot(&self, at: Option<u64>) -> seeds::error::Result<seeds::model::Snapshot> {
+            self.0.snapshot(at)
+        }
+        fn claims_of(&self, id: &str) -> seeds::error::Result<Vec<(u64, seeds::backend::Claims)>> {
+            self.0.claims_of(id)
+        }
+        fn commit(&mut self, _: &WriteBatch, _: &Ctx) -> seeds::error::Result<u64> {
+            unreachable!()
+        }
+    }
+    let mut b = backend();
+    let open = mk(&mut b, "unclaimed work", 1);
+    let id = mk(&mut b, "review work", 2);
+    let mut stale = StaleCandidates(b, vec![open.clone(), id.clone()]);
+    for state in ["in_review", "awaiting_acceptance"] {
+        engine::update(
+            &mut stale.0,
+            &ctx(3),
+            std::slice::from_ref(&id),
+            &UpdateReq {
+                status: Some(state.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let page = engine::ready(&stale, &ctx(4), &ReadyReq::default(), None).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.issues[0].id, open);
+    }
+}

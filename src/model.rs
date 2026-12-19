@@ -12,6 +12,8 @@ pub const STATUSES: &[&str] = &[
     "open",
     "hooked",
     "in_progress",
+    "in_review",
+    "awaiting_acceptance",
     "blocked",
     "deferred",
     "closed",
@@ -31,6 +33,10 @@ pub const TYPES: &[&str] = &[
 pub const DEP_TYPES: &[&str] = &["blocks", "related", "parent-child", "discovered-from"];
 /// The default priority, as in br.
 pub const DEFAULT_PRIORITY: u8 = 2;
+
+pub(crate) fn is_review_status(status: &str) -> bool {
+    matches!(status, "in_review" | "awaiting_acceptance")
+}
 
 /// Validate a status token.
 pub fn parse_status(s: &str) -> Result<String> {
@@ -1094,7 +1100,7 @@ impl Comment {
 pub fn action_status(status: &str, outcome: Option<&str>) -> Option<&'static str> {
     match status {
         "open" | "hooked" | "blocked" | "deferred" => Some("PotentialActionStatus"),
-        "in_progress" => Some("ActiveActionStatus"),
+        "in_progress" | "in_review" | "awaiting_acceptance" => Some("ActiveActionStatus"),
         "closed" => match outcome.unwrap_or("done") {
             "done" => Some("CompletedActionStatus"),
             _ => Some("FailedActionStatus"),

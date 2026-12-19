@@ -1281,7 +1281,7 @@ pub struct UpdateArgs {
     /// New owner (usually an email; "" clears it)
     #[arg(long)]
     pub owner: Option<String>,
-    /// New status: open, in_progress, blocked, deferred or closed
+    /// New status: open, hooked, in_progress, in_review, awaiting_acceptance, blocked, deferred or closed
     #[arg(short, long)]
     pub status: Option<String>,
     /// New priority

@@ -364,6 +364,8 @@ fn status_glyph(s: &Seed) -> &'static str {
     match s.status.as_str() {
         "closed" => "✓",
         "in_progress" => "◐",
+        "in_review" => "◉",
+        "awaiting_acceptance" => "◷",
         "blocked" => "●",
         "deferred" => "❄",
         _ => "○",

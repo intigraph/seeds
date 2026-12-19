@@ -42,7 +42,15 @@ pub(super) struct HintMode<'a> {
 /// What hint mode found: the candidates, and why the lookup is UNKNOWN.
 pub(super) type HintResult = (Vec<Hint>, Option<String>);
 
-const ACTIVE: [&str; 5] = ["open", "hooked", "in_progress", "blocked", "deferred"];
+const ACTIVE: [&str; 7] = [
+    "open",
+    "hooked",
+    "in_progress",
+    "in_review",
+    "awaiting_acceptance",
+    "blocked",
+    "deferred",
+];
 
 fn create_hint_subject(req: &CreateReq) -> bool {
     !req.status

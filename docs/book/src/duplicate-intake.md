@@ -3,8 +3,8 @@
 `sd create` compares title and description with active seeds before writing.
 Canonical-name matches at **0.99**, or configured embedding matches at **0.92**,
 refuse with exit 5 and existing IDs:
-comment on those seeds instead. Active means open, hooked, in progress, blocked,
-or deferred in this project, including its ephemeral graph. Closed and archived
+comment on those seeds instead. Active means open, hooked, in progress, in review,
+awaiting acceptance, blocked or deferred in this project, including its ephemeral graph. Closed and archived
 work does not block a new issue. This is a similarity gate, not automatic merging.
 
 Local stores reuse Quipu's canonical-name resolver (including Jaro-Winkler)

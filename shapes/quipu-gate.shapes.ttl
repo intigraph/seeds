@@ -39,7 +39,7 @@ seeds:RemoteBoardActionShape a sh:NodeShape ;
     sh:property [ sh:path schema:name ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:equals rdfs:label ] ;
     sh:property [ sh:path rdfs:label ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
     sh:property [ sh:path schema:version ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:integer ] ;
-    sh:property [ sh:path seeds:status ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ("open" "hooked" "in_progress" "blocked" "deferred" "closed" "tombstone") ] ;
+    sh:property [ sh:path seeds:status ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ("open" "hooked" "in_progress" "in_review" "awaiting_acceptance" "blocked" "deferred" "closed" "tombstone") ] ;
     sh:property [ sh:path seeds:priority ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:integer ; sh:minInclusive 0 ; sh:maxInclusive 4 ] ;
     sh:property [ sh:path seeds:issueType ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
     sh:property [ sh:path schema:dateCreated ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:dateTime ] ;

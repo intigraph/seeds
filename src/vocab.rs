@@ -106,7 +106,7 @@ pub mod term {
     pub fn blocked_on() -> String {
         quechua("blockedOn")
     }
-    /// `seeds:status`: the precise tracker status, one of seven. The field the
+    /// `seeds:status`: the precise tracker status. The field the
     /// claim compare-and-set reads.
     pub fn status() -> String {
         seeds("status")
@@ -458,7 +458,13 @@ pub(crate) fn seed_query_pattern_var_with_status_defaults(
 pub(crate) fn open_family_status(status: &str) -> bool {
     matches!(
         status,
-        "open" | "in_progress" | "blocked" | "hooked" | "deferred"
+        "open"
+            | "in_progress"
+            | "in_review"
+            | "awaiting_acceptance"
+            | "blocked"
+            | "hooked"
+            | "deferred"
     )
 }
 

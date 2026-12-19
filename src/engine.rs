@@ -188,6 +188,11 @@ fn new_seed(
     }
     if let Some(st) = &req.status {
         let st = model::parse_status(st)?;
+        if model::is_review_status(&st) {
+            return Err(SdError::usage(
+                "start open or in_progress, then update to in_review",
+            ));
+        }
         if st == model::TOMBSTONE {
             return Err(SdError::usage(format!(
                 "create cannot start a seed as {st}; create it, then sd close or sd delete it"
@@ -2619,6 +2624,8 @@ pub fn ready(b: &dyn Backend, ctx: &Ctx, req: &ReadyReq, at: Option<u64>) -> Res
         .iter()
         .filter_map(|id| snap.seeds.get(id))
         .filter(|s| s.is_board_work())
+        // A remote seed can enter review between candidate selection and hydration.
+        .filter(|s| !model::is_review_status(&s.status))
         // Iceboxed work is parked, never ready, unless asked for by lane.
         .filter(|s| {
             s.lane.as_deref() != Some(model::ICEBOX) || f.lane.as_deref() == Some(model::ICEBOX)
@@ -3347,6 +3354,12 @@ pub fn update(
             s.labels.remove(&l);
         }
         if let Some(st) = &status {
+            if !review_transition_allowed(&before.status, st) {
+                return Err(SdError::refused(format!(
+                    "{id}: cannot change status from {} to {st}",
+                    before.status
+                )));
+            }
             if st == "closed" {
                 // Metadata edits in this same request cannot erase an open
                 // admission, or add one to an item being closed.
@@ -4058,6 +4071,9 @@ pub fn defer_with(
         |s| {
             refuse_ask_deferral(s)?;
             Ok(match s.status.as_str() {
+                state if model::is_review_status(state) => {
+                    Some(format!("cannot defer {state} issue"))
+                }
                 "closed" => Some("cannot defer closed issue".to_string()),
                 model::TOMBSTONE => Some("cannot defer a deleted seed".to_string()),
                 _ => None,
@@ -4622,6 +4638,18 @@ fn clear_deferral(s: &mut Seed) {
         out.push_str(&notes[copied..]);
         s.notes = Some(out);
     }
+}
+
+// Only constrain edges touching the review lifecycle. Repeated events are idempotent.
+fn review_transition_allowed(from: &str, to: &str) -> bool {
+    from == to
+        || (!model::is_review_status(from) && !model::is_review_status(to))
+        || matches!(
+            (from, to),
+            ("open" | "in_progress", "in_review")
+                | ("in_review", "awaiting_acceptance")
+                | ("in_review" | "awaiting_acceptance", "open" | "closed")
+        )
 }
 
 fn set_status(s: &mut Seed, status: &str, now: &str, reason: Option<&str>) {

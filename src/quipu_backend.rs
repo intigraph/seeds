@@ -549,10 +549,10 @@ impl QuipuBackend {
     fn ready_ids_current(&self) -> Result<Vec<String>> {
         let g = &self.graph_iri;
         let open = format!(
-            "SELECT ?item ?id WHERE {{ GRAPH <{g}> {{ ?item <{}> \"open\" . ?item a <{}> ; <{}> ?id }} }}",
+            "SELECT ?item ?id WHERE {{ GRAPH <{g}> {{ ?item <{}> \"open\" . ?item a <{}> ; <{}> ?id . FILTER NOT EXISTS {{ ?item <{}> \"{}\" }} }} }}",
             term::status(),
             term::work_item(),
-            term::identifier()
+            term::identifier(), term::label(), vocab::DEPLOY_OPERATION
         );
         let edges = format!(
             "SELECT ?item ?bs WHERE {{ GRAPH <{g}> {{ ?item <{}> \"open\" . ?item <{}> ?blocker . ?blocker <{}> ?bs . ?item a <{}> }} }}",

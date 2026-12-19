@@ -227,9 +227,11 @@ impl RemoteBackend {
             // Even a closed blocker leaves an edge. A mere presence column
             // cannot distinguish it from an open one or compare a deadline.
             if ask(format!(
-                "{{ ?s <{}> ?target }} UNION {{ ?s <{}> ?until }}",
+                "{{ ?s <{}> ?target }} UNION {{ ?s <{}> ?until }} UNION {{ ?s <{}> \"{}\" }}",
                 term::blocked_on(),
-                term::defer_until()
+                term::defer_until(),
+                term::label(),
+                crate::vocab::DEPLOY_OPERATION
             ))? {
                 result.ready = None;
             }

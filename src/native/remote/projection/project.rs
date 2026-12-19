@@ -297,6 +297,166 @@ mod tests {
         }
     }
 
+    /// A server that answers by route and body, so a whole `stats` call runs
+    /// without pinning its request order. Returns every request it saw.
+    fn routed(
+        summary: Json,
+        edges: bool,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<Vec<String>>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let list = json!({"actions":["summary"],"declared":[{"name":"board_items","key":term::status(),"columns":[
+            {"name":"identifier","predicate":term::identifier()},
+            {"name":"type","predicate":term::issue_type()},
+            {"name":"priority","predicate":term::priority()},
+            {"name":"assignee","predicate":term::assigned_to()}
+        ]}]});
+        let tx = summary["tx"].clone();
+        let worker = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while let Some((stream, _)) =
+                crate::native::test_tcp::accept_until(&listener, deadline, || {
+                    stopped.load(std::sync::atomic::Ordering::SeqCst)
+                })
+                .unwrap()
+            {
+                let mut reader = BufReader::new(stream);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                let body = String::from_utf8(bytes).unwrap();
+                let reply = if first.contains("/projections") {
+                    if body.contains("\"list\"") {
+                        list.to_string()
+                    } else if body.contains("\"summary\"") {
+                        summary.to_string()
+                    } else {
+                        json!({"tx":tx,"total":0,"truncated":false}).to_string()
+                    }
+                } else if body.contains("ASK") {
+                    let edge = body.contains(&term::blocked_on());
+                    json!({"boolean": edge && edges}).to_string()
+                } else if first.contains("/query")
+                    && body.contains("AS ?n")
+                    && !body.contains("GROUP BY")
+                {
+                    json!({"head":{"vars":["n"]},"results":{"bindings":[
+                        {"n":{"type":"literal","value":"0"}}]}})
+                    .to_string()
+                } else if first.contains("/query") {
+                    json!({"head":{"vars":[]},"results":{"bindings":[]}}).to_string()
+                } else {
+                    "ok".to_string()
+                };
+                seen.push(format!("{first}{body}"));
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+            seen
+        });
+        (base, stop, worker)
+    }
+
+    #[test]
+    fn stats_reads_status_type_priority_and_assignee_from_one_summary() {
+        let mut summary = answer();
+        summary["total"] = json!(4);
+        summary["counts"]["open"] = json!(3);
+        summary["certificate"]["rows"] = json!(4);
+        summary["certificate"]["members"] = json!(4);
+        summary["dimensions"] = json!({
+            "key":{"truncated":false,"groups":[
+                {"value":"open","plain":true,"n":3},{"value":"closed","plain":true,"n":1}]},
+            "type":{"truncated":false,"groups":[
+                {"value":"bug","plain":true,"n":1},{"value":null,"n":3}]},
+            "priority":{"truncated":false,"groups":[{"value":1,"n":1},{"value":null,"n":3}]},
+            "assignee":{"truncated":false,"groups":[
+                {"value":{"iri":vocab::principal_iri("alice")},"n":1},{"value":null,"n":3}]}
+        });
+        let req = || StatsReq {
+            by_type: true,
+            by_priority: true,
+            by_assignee: true,
+            ..Default::default()
+        };
+        let ctx = crate::backend::Ctx {
+            now: "2026-12-18T12:00:00Z".into(),
+            actor: "tester".into(),
+            prefix: "s".into(),
+            claims: Default::default(),
+        };
+        for (edges, truncated) in [(false, false), (true, false), (false, true)] {
+            let mut summary = summary.clone();
+            summary["dimensions"]["assignee"]["truncated"] = json!(truncated);
+            let (base, stop, worker) = routed(summary, edges);
+            let remote = RemoteBackend::connect(&base, "urn:project", None, None, &[]).unwrap();
+            let stats = remote.stats_summary(&ctx, req()).unwrap();
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let requests = worker.join().unwrap();
+            let summaries = requests
+                .iter()
+                .filter(|r| r.contains("\"summary\""))
+                .count();
+            assert_eq!(summaries, 1, "one summary read per stats call");
+            let grouped = requests
+                .iter()
+                .filter(|r| r.contains("/query") && r.contains("GROUP BY"))
+                .count();
+            if truncated {
+                // An incomplete answer supplies no counts at all.
+                assert_eq!(grouped, 4, "{requests:#?}");
+                continue;
+            }
+            assert_eq!(grouped, 0, "{requests:#?}");
+            assert_eq!((stats.total, stats.open, stats.closed), (4, 3, 1));
+            assert_eq!(
+                stats.breakdowns,
+                vec![
+                    ("type", vec![("bug".into(), 1), ("task".into(), 3)]),
+                    ("priority", vec![("P1".into(), 1), ("P2".into(), 3)]),
+                    (
+                        "assignee",
+                        vec![("(unassigned)".into(), 3), ("alice".into(), 1)]
+                    ),
+                ]
+            );
+            // Blocker edges leave ready to the exact dependency query.
+            assert_eq!(stats.ready, if edges { 0 } else { 3 });
+            let ready_queries = requests
+                .iter()
+                .filter(|r| {
+                    r.contains("/query") && r.contains(&term::defer_until()) && !r.contains("ASK")
+                })
+                .count();
+            assert_eq!(ready_queries, usize::from(edges), "{requests:#?}");
+            assert!(requests.len() <= 16, "{}", requests.len());
+        }
+    }
+
     #[test]
     fn summary_fences_external_facts_and_retains_dependency_queries() {
         let list = json!({"actions":["summary"],"declared":[{"name":"board_items","key":term::status(),"columns":[

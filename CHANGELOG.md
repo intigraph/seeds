@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.44.3] - 2026-12-19
+
+### Documentation
+
+- *(pinning)* List the reads --at pins and the ones that refuse it (#525) ([9c675af](https://github.com/scbrown/seeds/commit/9c675afe9cc8b27c006f3510946a12f1f37aa48c))
+- *(storage-modes)* Match the mode table to how sd selects storage (#526) ([cb6a523](https://github.com/scbrown/seeds/commit/cb6a523b9a043b6acf085ecdd52616021a64ecc6))
+
 ## [0.44.2] - 2026-12-19
 
 ### Testing

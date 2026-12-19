@@ -9,7 +9,12 @@ type Rows = Vec<BTreeMap<String, Obj>>;
 pub(super) const PROJECT: &str = "https://example.org/mail";
 
 pub(super) fn message(recipient: &str, n: usize, read: bool) -> Message {
-    let sent_at = format!("2026-11-02T{:02}:{:02}:{:02}Z", n / 3600 % 24, n / 60 % 60, n % 60);
+    let sent_at = format!(
+        "2026-11-02T{:02}:{:02}:{:02}Z",
+        n / 3600 % 24,
+        n / 60 % 60,
+        n % 60
+    );
     let text = format!("message {recipient} {n}");
     let mut m = Message {
         id: crate::message::message_id(None, recipient, &sent_at, &text),
@@ -114,7 +119,7 @@ pub(super) fn select(store: &Store, q: &str) -> (Rows, bool, u64) {
 }
 
 #[test]
-fn many_read_and_few_unread_returns_exactly_the_unread_in_three_reads() {
+fn many_read_and_few_unread_returns_exactly_the_unread_in_two_reads() {
     let mut all = Vec::new();
     for n in 0..3000 {
         all.push(message("reader", n, true));
@@ -159,11 +164,10 @@ fn many_read_and_few_unread_returns_exactly_the_unread_in_three_reads() {
     assert_eq!(queries[0].1, 3);
     assert!(queries[1].0.contains(" LIMIT "), "{}", queries[1].0);
     // The read listing still returns every message, read or not.
-    let everything =
-        message_listing::collect(&windows, Some("reader"), None, |q| {
-            let (rows, truncated, _) = select(&store, q);
-            Ok((rows, truncated))
-        })
-        .unwrap();
+    let everything = message_listing::collect(&windows, Some("reader"), None, |q| {
+        let (rows, truncated, _) = select(&store, q);
+        Ok((rows, truncated))
+    })
+    .unwrap();
     assert_eq!(everything.messages.len(), 3003);
 }

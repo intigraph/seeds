@@ -2025,6 +2025,28 @@ fn pinned_small_list_bounds_large_cohorts() {
             term::related_to()
         ),
     );
+    // Neither half of an identity alone makes a member or a dependent.
+    // An edge in another graph cannot borrow the main graph's identity.
+    insert(
+        graph,
+        format!(
+            r#"<urn:no-type> <{}> "incomplete" ; <{}> <{target}> .
+               <urn:no-id> a <{}> ; <{}> <{target}> . {} ."#,
+            term::identifier(),
+            term::related_to(),
+            term::work_item(),
+            term::blocked_on(),
+            item("valid"),
+        ),
+    );
+    insert(
+        &vocab::ephemeral_graph(graph),
+        format!(
+            "<{}> <{}> <{target}> .",
+            vocab::item_iri("valid"),
+            term::child_of()
+        ),
+    );
     let pin = super::tests::latest_tx(&a);
     insert(graph, format!("{} .", item("after")));
     a.subject_page = 1000;
@@ -2098,9 +2120,17 @@ fn pinned_small_list_keeps_current_admission_and_rejects_incomplete_pages() {
     assert!(sparql.contains("ORDER BY ?priority ?created ?id LIMIT 3"));
     assert!(!sparql.contains("NOT EXISTS"));
     assert!(sparql.contains("GROUP BY ?s HAVING(COUNT(?ident) > 0"));
+    assert!(sparql.contains("COUNT(?action) > 0"));
+    let (_, after_page) = sparql.split_once("LIMIT 3").unwrap();
+    let (edges, validation) = after_page.split_once("AS ?owner").unwrap();
     for edge in super::simple_show::dependency_edges() {
-        assert!(sparql.contains(&format!("?s <{edge}> ?target ; a <{}>", term::work_item())));
+        assert_eq!(
+            edges.matches(&format!("?source <{edge}> ?target")).count(),
+            2
+        );
     }
+    assert!(!edges.contains(&term::identifier()));
+    assert!(validation.contains(&format!("?owner a <{}>", term::work_item())));
 }
 
 #[test]

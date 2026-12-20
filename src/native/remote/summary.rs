@@ -319,11 +319,12 @@ impl RemoteBackend {
             )
         };
         // Older servers compare every pair for MINUS and OPTIONAL. Group
-        // narrow predicate scans by subject instead. Only the Action branch
-        // supplies the seed's single identifier, so field-only rows cannot
-        // create members. Apply shadowing after grouping each graph.
+        // narrow predicate scans by subject instead. Keep type and identifier
+        // separate too. Historical reads can otherwise probe the identifier
+        // index once per Action. Both must be present in the same graph.
         let visible = format!(
-            r#"{{ ?s a <{action}> ; <{identifier}> ?ident .
+            r#"{{ ?s a <{action}> BIND(1 AS ?action) }}
+               UNION {{ ?s <{identifier}> ?ident .
                    FILTER(isLiteral(?ident) && sameTerm(?ident, STR(?ident))) }}
                UNION {{ ?s <{}> ?hidden FILTER(sameTerm(?hidden, "closed") || sameTerm(?hidden, "deferred") || sameTerm(?hidden, "tombstone")) }}
                UNION {{ ?s <{}> ?kind FILTER(sameTerm(?kind, "ops") || sameTerm(?kind, "ask")) }}"#,
@@ -331,7 +332,7 @@ impl RemoteBackend {
             term::issue_type()
         );
         let group =
-            "GROUP BY ?s HAVING(COUNT(?ident) > 0 && COUNT(?hidden) = 0 && COUNT(?kind) = 0)";
+            "GROUP BY ?s HAVING(COUNT(?ident) > 0 && COUNT(?action) > 0 && COUNT(?hidden) = 0 && COUNT(?kind) = 0)";
         let members = effective(&format!(
             "SELECT ?s (SAMPLE(?ident) AS ?id) WHERE {{ {visible} }} {group}"
         ));
@@ -350,27 +351,40 @@ impl RemoteBackend {
             nonnegative_integer_guard("?raw"),
             term::created_at()
         ));
-        // Keep each edge and its source identity in one basic graph
-        // pattern. Joining the combined edge set to all Actions exceeds
-        // the subject lookup threshold even on moderately sized boards.
-        let edges = simple_show::dependency_edges()
-            .iter()
-            .enumerate()
-            .map(|(index, edge)| format!(
-                "{{ ?s <{edge}> ?target ; a <{action}> ; <{identifier}> ?id . BIND({index} AS ?edge) }}"
-            ))
-            .collect::<Vec<_>>()
-            .join(" UNION ");
-        let sources = effective(&format!(
-            "{{ {edges} }} FILTER(isLiteral(?id) && sameTerm(?id, STR(?id)))"
-        ));
+        // Join narrow incoming edges to the page before validating their
+        // sources. Keep the lookup subject bound even for an empty OPTIONAL
+        // so the server can probe by subject. Only a real edge contributes.
+        // A failed BIND (1/0) leaves the key unbound for shadowed main
+        // sources. COUNT then ignores them without dropping a target whose
+        // only incoming edges are shadowed. Match shadows by identifier.
+        let edges = |graph: &str, origin: usize| {
+            simple_show::dependency_edges()
+                .iter()
+                .enumerate()
+                .map(|(index, edge)| format!(
+                    "{{ GRAPH <{graph}> {{ ?source <{edge}> ?target }} BIND({index} AS ?edge) BIND({origin} AS ?origin) }}"
+                ))
+                .collect::<Vec<_>>()
+                .join(" UNION ")
+        };
+        let main_edges = edges(&main, 0);
+        let eph_edges = edges(&eph, 1);
         format!(
             r#"SELECT ?total ?s ?g ?p ?o ?n WHERE {{
                 {{ SELECT (COUNT(DISTINCT ?id) AS ?total) WHERE {{ {members} }} }}
                 UNION {{
                     {{ SELECT ?target (COUNT(DISTINCT ?key) AS ?n) WHERE {{
                         {{ SELECT (?s AS ?target) WHERE {{ {ordered} }} ORDER BY ?priority ?created ?id LIMIT {limit} }}
-                        OPTIONAL {{ {{ {sources} }} BIND(CONCAT(STR(?id), "/", STR(?edge)) AS ?key) }}
+                        OPTIONAL {{ {main_edges} UNION {eph_edges} }}
+                        BIND(COALESCE(?source, ?target) AS ?owner)
+                        OPTIONAL {{
+                            {{ GRAPH <{main}> {{ ?owner a <{action}> ; <{identifier}> ?id }} BIND(0 AS ?fromGraph) }}
+                            UNION {{ GRAPH <{eph}> {{ ?owner a <{action}> ; <{identifier}> ?id }} BIND(1 AS ?fromGraph) }}
+                            FILTER(?origin = ?fromGraph && isLiteral(?id) && sameTerm(?id, STR(?id)))
+                        }}
+                        BIND(COALESCE(?id, ?target) AS ?check)
+                        OPTIONAL {{ GRAPH <{eph}> {{ ?shadow a <{action}> ; <{identifier}> ?check }} }}
+                        BIND(IF(?origin = 1 || !BOUND(?shadow), CONCAT(STR(?id), "/", STR(?edge)), 1/0) AS ?key)
                     }} GROUP BY ?target }}
                     {{ {{ GRAPH <{main}> {{ ?target ?p ?o }} BIND("0" AS ?g) }}
                        UNION {{ GRAPH <{eph}> {{ ?target ?p ?o }} BIND("1" AS ?g) }} }}

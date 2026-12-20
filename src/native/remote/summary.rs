@@ -309,59 +309,58 @@ impl RemoteBackend {
     // and join bodies and incoming edges only after the ordered page cut.
     fn pinned_page_query(&self, limit: usize) -> String {
         let [main, eph] = self.both_graphs();
-        // Correlated NOT EXISTS probes repeat historical lookups for
-        // every candidate. MINUS builds exclusion sets keyed by subject
-        // (visibility) and identifier (shadowing) once per branch.
         let identifier = term::identifier();
         let action = term::work_item();
-        let effective = |drive: &str, fields: &str| {
-            // Above the store's subject-probe threshold a plain join
-            // compares every edge to every action. A keyed OPTIONAL
-            // plus the required identifier guard keeps the inner join
-            // semantics without that pairwise comparison.
-            let identity = format!("?s a <{action}> ; <{identifier}> ?id .");
-            let candidates = if drive.is_empty() {
-                identity
-            } else {
-                format!("{drive} OPTIONAL {{ {identity} }}")
-            };
-            let body = format!(
-                r#"{candidates}
-                FILTER(isLiteral(?id) && sameTerm(?id, STR(?id))) {fields}"#
-            );
+        let effective = |body: &str| {
             format!(
                 "{{ GRAPH <{main}> {{ {body} }}
                 MINUS {{ GRAPH <{eph}> {{ ?shadow a <{action}> ; <{identifier}> ?id }} }}
             }} UNION {{ GRAPH <{eph}> {{ {body} }} }}"
             )
         };
+        // Older servers compare every pair for MINUS and OPTIONAL. Group
+        // narrow predicate scans by subject instead. Only the Action branch
+        // supplies the seed's single identifier, so field-only rows cannot
+        // create members. Apply shadowing after grouping each graph.
         let visible = format!(
-            r#"MINUS {{ ?s <{}> ?hidden FILTER(sameTerm(?hidden, "closed") || sameTerm(?hidden, "deferred") || sameTerm(?hidden, "tombstone")) }}
-               MINUS {{ ?s <{}> ?kind FILTER(sameTerm(?kind, "ops") || sameTerm(?kind, "ask")) }}"#,
+            r#"{{ ?s a <{action}> ; <{identifier}> ?ident .
+                   FILTER(isLiteral(?ident) && sameTerm(?ident, STR(?ident))) }}
+               UNION {{ ?s <{}> ?hidden FILTER(sameTerm(?hidden, "closed") || sameTerm(?hidden, "deferred") || sameTerm(?hidden, "tombstone")) }}
+               UNION {{ ?s <{}> ?kind FILTER(sameTerm(?kind, "ops") || sameTerm(?kind, "ask")) }}"#,
             term::status(),
             term::issue_type()
         );
-        let members = effective("", &visible);
-        let ordered = effective(
-            "",
-            &format!(
-                r#"{visible}
-               OPTIONAL {{ ?s <{}> ?raw FILTER({} && ?raw <= 255) }}
-               OPTIONAL {{ ?s <{}> ?time FILTER(isLiteral(?time)) }}
-               BIND(COALESCE(?raw, 2) AS ?priority)
-               BIND(COALESCE(STR(?time), "") AS ?created)"#,
-                term::priority(),
-                nonnegative_integer_guard("?raw"),
-                term::created_at()
-            ),
-        );
+        let group =
+            "GROUP BY ?s HAVING(COUNT(?ident) > 0 && COUNT(?hidden) = 0 && COUNT(?kind) = 0)";
+        let members = effective(&format!(
+            "SELECT ?s (SAMPLE(?ident) AS ?id) WHERE {{ {visible} }} {group}"
+        ));
+        let ordered = effective(&format!(
+            r#"{{ SELECT ?s (SAMPLE(?ident) AS ?id) (MIN(?raw) AS ?rank) (MIN(?time) AS ?stamp) WHERE {{
+                {visible}
+                UNION {{ ?s <{}> ?raw FILTER({} && ?raw <= 255) }}
+                UNION {{ ?s <{}> ?time FILTER(isLiteral(?time)) }}
+            }} {group} }}
+            BIND(COALESCE(?rank, 2) AS ?priority)
+            BIND(COALESCE(STR(?stamp), "") AS ?created)"#,
+            term::priority(),
+            nonnegative_integer_guard("?raw"),
+            term::created_at()
+        ));
+        // Keep each edge and its source identity in one basic graph
+        // pattern. Joining the combined edge set to all Actions exceeds
+        // the subject lookup threshold even on moderately sized boards.
         let edges = simple_show::dependency_edges()
             .iter()
             .enumerate()
-            .map(|(index, edge)| format!("{{ ?s <{edge}> ?target . BIND({index} AS ?edge) }}"))
+            .map(|(index, edge)| format!(
+                "{{ ?s <{edge}> ?target ; a <{action}> ; <{identifier}> ?id . BIND({index} AS ?edge) }}"
+            ))
             .collect::<Vec<_>>()
             .join(" UNION ");
-        let sources = effective(&format!("{{ {edges} }}"), "");
+        let sources = effective(&format!(
+            "{{ {edges} }} FILTER(isLiteral(?id) && sameTerm(?id, STR(?id)))"
+        ));
         format!(
             r#"SELECT ?total ?s ?g ?p ?o ?n WHERE {{
                 {{ SELECT (COUNT(DISTINCT ?id) AS ?total) WHERE {{ {members} }} }}

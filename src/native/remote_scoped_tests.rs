@@ -2097,7 +2097,10 @@ fn pinned_small_list_keeps_current_admission_and_rejects_incomplete_pages() {
     let sparql = page["query"].as_str().unwrap();
     assert!(sparql.contains("ORDER BY ?priority ?created ?id LIMIT 3"));
     assert!(!sparql.contains("NOT EXISTS"));
-    assert!(sparql.contains(&format!("OPTIONAL {{ ?s a <{}>", term::work_item())));
+    assert!(sparql.contains("GROUP BY ?s HAVING(COUNT(?ident) > 0"));
+    for edge in super::simple_show::dependency_edges() {
+        assert!(sparql.contains(&format!("?s <{edge}> ?target ; a <{}>", term::work_item())));
+    }
 }
 
 #[test]

@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.44.6] - 2026-12-20
+
+### Perf
+
+- *(inbox)* Check unread recipients before loading message facts (#538) ([c26b79f](https://github.com/scbrown/seeds/commit/c26b79f6954598e3eb686568e61af25a79056d6c))
+
 ## [0.44.5] - 2026-12-20
 
 ### Fixed

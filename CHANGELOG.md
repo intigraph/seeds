@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.44.7] - 2026-12-20
+
+### Testing
+
+- *(remote)* Generate disk fixtures for pinned list history (#540) ([553dc66](https://github.com/scbrown/seeds/commit/553dc663bcc60f58edf2f4347507380434ee6ae6))
+
 ## [0.44.6] - 2026-12-20
 
 ### Perf

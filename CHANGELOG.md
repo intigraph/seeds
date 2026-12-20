@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.44.4] - 2026-12-20
+
+### Fixed
+
+- *(remote)* Bound pinned page joins and resolve exact shows in one snapshot (#532) ([f322a87](https://github.com/scbrown/seeds/commit/f322a875d6ddcb16af549ecceb6dd9a4a2d410ad))
+
+### Perf
+
+- *(create)* Batch child ID checks across related graphs (#533) ([b65e592](https://github.com/scbrown/seeds/commit/b65e592e03ada2e45f39f9af6ca34ad842461962))
+
 ## [0.44.3] - 2026-12-19
 
 ### Documentation

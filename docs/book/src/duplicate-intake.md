@@ -57,10 +57,12 @@ titles, the `inbox` label), ephemeral seeds and machine records (`ops`, `ask`).
 Canonical-name matches at **0.90** (Jaro-Winkler included) and the remote
 embedding candidates become hints. Nothing is merged.
 
-The hinted side is filtered the same way. A new inbox pointer, ephemeral
-seed or machine record gets no hints and records no hint facts, so it never
-appears in `sd dupes` and `--strict` never refuses it for a hint. `sd dupes`
-also skips any such seed that already carries a hint.
+Creates with `--status closed`, inbox pointers, ephemeral seeds and machine
+records skip the recently closed snapshot, advisory matching and directive
+lookup. They record no hint facts. The active duplicate gate still runs,
+and `--strict` still refuses an UNKNOWN check. A parent alone does not
+change these checks. `sd dupes` also skips ineligible seeds that already
+carry hints.
 
 The create succeeds (exit 0). The top three candidates are printed on stderr
 with id, status, score and title, and recorded on the new seed:

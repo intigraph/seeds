@@ -213,53 +213,60 @@ pub(super) fn admit(
     let Some(hint) = hint else {
         return Ok(None);
     };
-    let corpus: BTreeMap<_, _> = snap
-        .seeds
-        .values()
-        .filter(|s| {
-            (ACTIVE.contains(&s.status.as_str()) || s.status == "closed") && hint_eligible(s, now)
-        })
-        .map(|s| (vocab::item_iri(&s.id), s))
-        .collect();
-    // Never hint a pair already judged: overridden gate candidates (now
-    // related), recorded or requested distinctFrom, or the seed itself.
-    let mut judged: BTreeSet<String> = excused.iter().map(|s| s.to_string()).collect();
-    judged.extend(hint.distinct_from.iter().cloned());
-    if let Some(me) = hint.existing {
-        judged.insert(me.to_string());
-        judged.extend(distinct_partners(snap.seeds.values(), me));
-    }
-    let mut found = crate::intake::name_candidates_at(
-        corpus.values().copied(),
-        &req.title,
-        req.description.as_deref(),
-        crate::intake::HINT_NAME_THRESHOLD,
-    )?;
-    // Remote name matches get the same hint floor as local ones; embedding
-    // candidates are already at Quipu's resolver threshold.
-    found.extend(remote.into_iter().filter(|c| {
-        corpus.contains_key(&c.iri)
-            && (!c.matched_on.starts_with("canonical_name:")
-                || c.score >= crate::intake::HINT_NAME_THRESHOLD)
-    }));
-    found.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.iri.cmp(&b.iri)));
-    let mut seen = BTreeSet::new();
-    found.retain(|c| seen.insert(c.iri.clone()));
-    let hints: Vec<Hint> = found
-        .into_iter()
-        .filter(|c| subject && !judged.contains(&corpus[&c.iri].id))
-        .take(crate::intake::HINT_TOP)
-        .map(|c| {
-            let s = corpus[&c.iri];
-            Hint {
-                id: s.id.clone(),
-                title: s.title.clone(),
-                status: s.status.clone(),
-                score: c.score,
-                matched_on: c.matched_on,
-            }
-        })
-        .collect();
+    // The refusal gate is complete. Only live subjects need a second
+    // canonical-name pass at the lower hint threshold.
+    let hints: Vec<Hint> = if subject {
+        let corpus: BTreeMap<_, _> = snap
+            .seeds
+            .values()
+            .filter(|s| {
+                (ACTIVE.contains(&s.status.as_str()) || s.status == "closed")
+                    && hint_eligible(s, now)
+            })
+            .map(|s| (vocab::item_iri(&s.id), s))
+            .collect();
+        // Never hint a pair already judged: overridden gate candidates (now
+        // related), recorded or requested distinctFrom, or the seed itself.
+        let mut judged: BTreeSet<String> = excused.iter().map(|s| s.to_string()).collect();
+        judged.extend(hint.distinct_from.iter().cloned());
+        if let Some(me) = hint.existing {
+            judged.insert(me.to_string());
+            judged.extend(distinct_partners(snap.seeds.values(), me));
+        }
+        let mut found = crate::intake::name_candidates_at(
+            corpus.values().copied(),
+            &req.title,
+            req.description.as_deref(),
+            crate::intake::HINT_NAME_THRESHOLD,
+        )?;
+        // Remote name matches get the same hint floor as local ones; embedding
+        // candidates are already at Quipu's resolver threshold.
+        found.extend(remote.into_iter().filter(|c| {
+            corpus.contains_key(&c.iri)
+                && (!c.matched_on.starts_with("canonical_name:")
+                    || c.score >= crate::intake::HINT_NAME_THRESHOLD)
+        }));
+        found.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.iri.cmp(&b.iri)));
+        let mut seen = BTreeSet::new();
+        found.retain(|c| seen.insert(c.iri.clone()));
+        found
+            .into_iter()
+            .filter(|c| !judged.contains(&corpus[&c.iri].id))
+            .take(crate::intake::HINT_TOP)
+            .map(|c| {
+                let s = corpus[&c.iri];
+                Hint {
+                    id: s.id.clone(),
+                    title: s.title.clone(),
+                    status: s.status.clone(),
+                    score: c.score,
+                    matched_on: c.matched_on,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     if !hint.distinct_from.is_empty() {
         // Each --distinct-from must name a seed that exists.
         let known = b.snapshot_items(hint.distinct_from)?;
@@ -946,6 +953,49 @@ mod tests {
         );
         let mut strict = req.clone();
         assert!(admit(&remote, &mut strict, &[], None, Some(&mode(&[], true))).is_err());
+    }
+
+    #[test]
+    fn closed_child_keeps_the_refusal_gate_and_distinct_checks() {
+        let (inner, ids) = board(&[OLD]);
+        let mut remote = Remote {
+            name_score: Some(1.0),
+            inner,
+            candidate: vocab::item_iri(&ids[0]),
+            fail: false,
+            closed_reads: Default::default(),
+            closed_over_cap: false,
+        };
+        let mut req = CreateReq {
+            title: "Completed review".into(),
+            description: Some("same underlying problem".into()),
+            status: Some("closed".into()),
+            reason: Some("Recorded".into()),
+            parent: Some(ids[0].clone()),
+            ..Default::default()
+        };
+        let err = admit(&remote, &mut req, &[], None, Some(&mode(&[], false))).unwrap_err();
+        assert!(err.message.contains("near-duplicate"), "{err:?}");
+
+        remote.fail = true;
+        let err = admit(&remote, &mut req, &[], None, Some(&mode(&[], true))).unwrap_err();
+        assert!(err.message.contains("UNKNOWN"), "{err:?}");
+        let missing = ["fixture-missing".to_string()];
+        let err = admit(&remote, &mut req, &[], None, Some(&mode(&missing, false))).unwrap_err();
+        assert!(err.message.contains(&missing[0]), "{err:?}");
+
+        let (hints, unknown) = admit(&remote, &mut req, &[], None, Some(&mode(&ids, false)))
+            .unwrap()
+            .unwrap();
+        assert!(hints.is_empty() && unknown.is_some());
+        assert_eq!(remote.closed_reads.get(), 0);
+        assert_eq!(
+            req.extra,
+            vec![(
+                crate::intake::DISTINCT_FROM.to_string(),
+                Obj::Iri(vocab::item_iri(&ids[0]))
+            )]
+        );
     }
 
     #[test]

@@ -2047,6 +2047,17 @@ fn pinned_small_list_bounds_large_cohorts() {
             term::child_of()
         ),
     );
+    // A target whose only incoming edge lacks a source identity must
+    // remain on the page with a zero count.
+    insert(
+        graph,
+        format!(
+            "{} . <urn:no-id> <{}> <{}> .",
+            item("lone"),
+            term::blocked_on(),
+            vocab::item_iri("lone")
+        ),
+    );
     let pin = super::tests::latest_tx(&a);
     insert(graph, format!("{} .", item("after")));
     a.subject_page = 1000;
@@ -2067,6 +2078,7 @@ fn pinned_small_list_bounds_large_cohorts() {
         assert_eq!(page.issues[0].id, "first");
         assert!(page.issues[0].ephemeral);
         assert_eq!(page.dependent_counts["first"], 2);
+        assert_eq!(page.dependent_counts["lone"], 0);
         assert_eq!(actual["issues"].as_array().unwrap().len(), limit);
         assert_eq!(actual, expected);
     }
@@ -2119,8 +2131,16 @@ fn pinned_small_list_keeps_current_admission_and_rejects_incomplete_pages() {
     let sparql = page["query"].as_str().unwrap();
     assert!(sparql.contains("ORDER BY ?priority ?created ?id LIMIT 3"));
     assert!(!sparql.contains("NOT EXISTS"));
-    assert!(sparql.contains("GROUP BY ?s HAVING(COUNT(?ident) > 0"));
-    assert!(sparql.contains("COUNT(?action) > 0"));
+    let exclusion = format!(r#"MINUS {{ ?s <{}> "closed" }}"#, term::status());
+    let identity = format!("?s <{}> ?ident", term::identifier());
+    for scan in sparql.split(&exclusion).skip(1) {
+        assert!(scan
+            .split_once("GROUP BY ?s")
+            .unwrap()
+            .0
+            .contains(&identity));
+    }
+    assert_eq!(sparql.matches(&exclusion).count(), 4);
     let (_, after_page) = sparql.split_once("LIMIT 3").unwrap();
     let (edges, validation) = after_page.split_once("AS ?owner").unwrap();
     for edge in super::simple_show::dependency_edges() {
@@ -2130,7 +2150,9 @@ fn pinned_small_list_keeps_current_admission_and_rejects_incomplete_pages() {
         );
     }
     assert!(!edges.contains(&term::identifier()));
-    assert!(validation.contains(&format!("?owner a <{}>", term::work_item())));
+    let lookup = validation.split_once("AS ?check").unwrap().0;
+    assert!(lookup.contains(&format!("?owner a <{}>", term::work_item())));
+    assert!(!lookup.contains("OPTIONAL"));
 }
 
 #[test]

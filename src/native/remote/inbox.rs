@@ -38,12 +38,27 @@ pub(super) fn collect(
             )
         })
         .unwrap_or_default();
-    // Give each recipient lookup a constant graph. Keep the read guard
-    // in that graph and bind the window for the global count and ordering.
+    // Drive from one indexed recipient relation. Check read state before
+    // expanding dates or type. The inner limit keeps the date join within
+    // Quipu's subject bind limit even for an overflowing mailbox. Apply all
+    // eligibility tests before it so expired mail cannot crowd out live mail.
     let to = vocab::principal_iri(recipient);
-    let pattern = scope.iter().map(|w| format!(
-        "{{ GRAPH <{w}> {{ ?m <{s}recipient> <{to}> ; <{s}dateSent> ?sent ; a <{s}Message> . {cutoff} FILTER NOT EXISTS {{ ?m <{s}dateRead> ?read . FILTER(isLiteral(?read)) }} }} BIND(<{w}> AS ?window) }}"
-    )).collect::<Vec<_>>().join(" UNION ");
+    let pattern = scope
+        .iter()
+        .map(|w| {
+            format!(
+                "{{ GRAPH <{w}> {{
+                    {{ SELECT DISTINCT ?m WHERE {{
+                        ?m <{s}recipient> <{to}> .
+                        FILTER NOT EXISTS {{ ?m <{s}dateRead> ?read . FILTER(isLiteral(?read)) }}
+                        FILTER EXISTS {{ ?m <{s}dateSent> ?sent ; a <{s}Message> . {cutoff} }}
+                    }} LIMIT {FACT_CAP} }}
+                    ?m <{s}dateSent> ?sent . {cutoff}
+                }} BIND(<{w}> AS ?window) }}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ");
     // Share the matching work between the count and page. A sentinel cap
     // prevents a partial match set from becoming an understated total.
     let query = format!(
@@ -260,7 +275,10 @@ mod tests {
                         }
                         return Ok((matched, mode == "truncated-match"));
                     }
-                    assert!(!query.contains("?m ?p ?o }"));
+                    assert!(query.contains(&format!(
+                        "GRAPH <{w}> {{ <{}> ?p ?o",
+                        crate::message::message_iri(&m.id)
+                    )));
                     assert!(query.contains(&crate::message::message_iri(&m.id)));
                     assert!(!query.contains(&crate::message::message_iri(&later.id)));
                     assert!(!query.contains("recipient>"));

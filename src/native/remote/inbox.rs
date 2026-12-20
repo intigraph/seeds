@@ -22,17 +22,9 @@ pub(super) fn collect(
     if windows.is_empty() {
         return Ok(Default::default());
     }
-    let values = windows
+    let scope: BTreeSet<_> = windows.iter().collect();
+    let dataset = scope
         .iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|w| format!("<{w}>"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let dataset = windows
-        .iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
         .map(|w| format!("FROM NAMED <{w}>"))
         .collect::<Vec<_>>()
         .join(" ");
@@ -46,9 +38,12 @@ pub(super) fn collect(
             )
         })
         .unwrap_or_default();
-    // Start with the selective recipient index before expanding message type.
-    // Triple order affects the remote engine's nested BGP work on large windows.
-    let pattern = format!("VALUES ?window {{ {values} }} GRAPH ?window {{ ?m <{s}recipient> <{}> ; <{s}dateSent> ?sent ; a <{s}Message> . {cutoff} FILTER NOT EXISTS {{ ?m <{s}dateRead> ?read . FILTER(isLiteral(?read)) }} }}", vocab::principal_iri(recipient));
+    // Give each recipient lookup a constant graph. Keep the read guard
+    // in that graph and bind the window for the global count and ordering.
+    let to = vocab::principal_iri(recipient);
+    let pattern = scope.iter().map(|w| format!(
+        "{{ GRAPH <{w}> {{ ?m <{s}recipient> <{to}> ; <{s}dateSent> ?sent ; a <{s}Message> . {cutoff} FILTER NOT EXISTS {{ ?m <{s}dateRead> ?read . FILTER(isLiteral(?read)) }} }} BIND(<{w}> AS ?window) }}"
+    )).collect::<Vec<_>>().join(" UNION ");
     // Share the matching work between the count and page. A sentinel cap
     // prevents a partial match set from becoming an understated total.
     let query = format!(
@@ -91,12 +86,17 @@ pub(super) fn collect(
         });
     }
     let expected: BTreeSet<_> = page.iter().map(|(key, _)| key.clone()).collect();
+    // A VALUES join can evaluate the unconstrained triple pattern first.
+    // At most 50 constant subjects need facts, each in its original window.
     let bindings = page
         .iter()
-        .map(|((w, m), _)| format!("(<{w}> <{m}>)"))
+        .map(|((w, m), _)| {
+            format!("{{ GRAPH <{w}> {{ <{m}> ?p ?o }} BIND(<{w}> AS ?window) BIND(<{m}> AS ?m) }}")
+        })
         .collect::<Vec<_>>()
-        .join(" ");
-    let query = format!("SELECT ?window ?m ?p ?o {dataset} WHERE {{ VALUES (?window ?m) {{ {bindings} }} GRAPH ?window {{ ?m ?p ?o }} }} LIMIT {FACT_CAP}");
+        .join(" UNION ");
+    let query =
+        format!("SELECT ?window ?m ?p ?o {dataset} WHERE {{ {bindings} }} LIMIT {FACT_CAP}");
     let (rows, truncated) = select(&query)?;
     if truncated || rows.len() >= FACT_CAP {
         return Err(SdError::failed("incomplete inbox fact coverage"));
@@ -260,7 +260,7 @@ mod tests {
                         }
                         return Ok((matched, mode == "truncated-match"));
                     }
-                    assert!(query.contains("VALUES (?window ?m)"));
+                    assert!(!query.contains("?m ?p ?o }"));
                     assert!(query.contains(&crate::message::message_iri(&m.id)));
                     assert!(!query.contains(&crate::message::message_iri(&later.id)));
                     assert!(!query.contains("recipient>"));

@@ -171,3 +171,40 @@ fn many_read_and_few_unread_returns_exactly_the_unread_in_two_reads() {
     .unwrap();
     assert_eq!(everything.messages.len(), 3003);
 }
+
+#[test]
+fn inbox_work_in_a_shared_window() {
+    let unread: Vec<_> = (1..=3).map(|n| message("reader", n, false)).collect();
+    let window = window_graph(PROJECT, &unread[0].sent_at).unwrap();
+    for noise in [0, 5000] {
+        let mut all = unread.clone();
+        all.push(message("reader", 0, true));
+        all.extend((0..noise).map(|n| message("other", n, n % 2 == 0)));
+        let store = store_with(&all);
+        let mut work = Vec::new();
+        let page = inbox::collect(
+            PROJECT,
+            std::slice::from_ref(&window),
+            "reader",
+            Some("2026-11-01T00:00:00Z"),
+            2,
+            |q| {
+                let (rows, truncated, bgp) = select(&store, q);
+                work.push(bgp);
+                Ok((rows, truncated))
+            },
+        )
+        .unwrap();
+        eprintln!("noise={noise} work={work:?}");
+        assert_eq!(work.len(), 2);
+        assert!(work.iter().all(|n| (1..=32).contains(n)), "{work:?}");
+        assert_eq!(page.total, 3);
+        assert_eq!(
+            page.messages,
+            vec![
+                (window.clone(), unread[0].clone()),
+                (window.clone(), unread[1].clone())
+            ]
+        );
+    }
+}

@@ -309,33 +309,61 @@ impl RemoteBackend {
     // and join bodies and incoming edges only after the ordered page cut.
     fn pinned_page_query(&self, limit: usize) -> String {
         let [main, eph] = self.both_graphs();
+        let identifier = term::identifier();
+        let action = term::work_item();
+        let effective = |body: &str| {
+            format!(
+                "{{ GRAPH <{main}> {{ {body} }}
+                MINUS {{ GRAPH <{eph}> {{ ?shadow a <{action}> ; <{identifier}> ?id }} }}
+            }} UNION {{ GRAPH <{eph}> {{ {body} }} }}"
+            )
+        };
+        // Older servers compare every pair for MINUS and OPTIONAL. Group
+        // narrow predicate scans by subject instead. Only the Action branch
+        // supplies the seed's single identifier, so field-only rows cannot
+        // create members. Apply shadowing after grouping each graph.
         let visible = format!(
-            r#"FILTER NOT EXISTS {{ ?s <{}> ?hidden FILTER(sameTerm(?hidden, "closed") || sameTerm(?hidden, "deferred") || sameTerm(?hidden, "tombstone")) }}
-               FILTER NOT EXISTS {{ ?s <{}> ?kind FILTER(sameTerm(?kind, "ops") || sameTerm(?kind, "ask")) }}"#,
+            r#"{{ ?s a <{action}> ; <{identifier}> ?ident .
+                   FILTER(isLiteral(?ident) && sameTerm(?ident, STR(?ident))) }}
+               UNION {{ ?s <{}> ?hidden FILTER(sameTerm(?hidden, "closed") || sameTerm(?hidden, "deferred") || sameTerm(?hidden, "tombstone")) }}
+               UNION {{ ?s <{}> ?kind FILTER(sameTerm(?kind, "ops") || sameTerm(?kind, "ask")) }}"#,
             term::status(),
             term::issue_type()
         );
-        let members = self.effective_seeds_driven("", &visible);
-        let ordered = self.effective_seeds_driven(
-            "",
-            &format!(
-                r#"{visible}
-               OPTIONAL {{ ?s <{}> ?raw FILTER({} && ?raw <= 255) }}
-               OPTIONAL {{ ?s <{}> ?time FILTER(isLiteral(?time)) }}
-               BIND(COALESCE(?raw, 2) AS ?priority)
-               BIND(COALESCE(STR(?time), "") AS ?created)"#,
-                term::priority(),
-                nonnegative_integer_guard("?raw"),
-                term::created_at()
-            ),
-        );
+        let group =
+            "GROUP BY ?s HAVING(COUNT(?ident) > 0 && COUNT(?hidden) = 0 && COUNT(?kind) = 0)";
+        let members = effective(&format!(
+            "SELECT ?s (SAMPLE(?ident) AS ?id) WHERE {{ {visible} }} {group}"
+        ));
+        // Some servers return zero for MIN over no bindings. Count the
+        // valid values so missing fields still use the listing defaults.
+        let ordered = effective(&format!(
+            r#"{{ SELECT ?s (SAMPLE(?ident) AS ?id) (MIN(?raw) AS ?rank) (MIN(?time) AS ?stamp)
+                     (COUNT(?raw) AS ?ranks) (COUNT(?time) AS ?stamps) WHERE {{
+                {visible}
+                UNION {{ ?s <{}> ?raw FILTER({} && ?raw <= 255) }}
+                UNION {{ ?s <{}> ?time FILTER(isLiteral(?time)) }}
+            }} {group} }}
+            BIND(IF(?ranks > 0, ?rank, 2) AS ?priority)
+            BIND(IF(?stamps > 0, STR(?stamp), "") AS ?created)"#,
+            term::priority(),
+            nonnegative_integer_guard("?raw"),
+            term::created_at()
+        ));
+        // Keep each edge and its source identity in one basic graph
+        // pattern. Joining the combined edge set to all Actions exceeds
+        // the subject lookup threshold even on moderately sized boards.
         let edges = simple_show::dependency_edges()
             .iter()
             .enumerate()
-            .map(|(index, edge)| format!("{{ ?s <{edge}> ?target . BIND({index} AS ?edge) }}"))
+            .map(|(index, edge)| format!(
+                "{{ ?s <{edge}> ?target ; a <{action}> ; <{identifier}> ?id . BIND({index} AS ?edge) }}"
+            ))
             .collect::<Vec<_>>()
             .join(" UNION ");
-        let sources = self.effective_seeds_driven(&format!("{{ {edges} }}"), "");
+        let sources = effective(&format!(
+            "{{ {edges} }} FILTER(isLiteral(?id) && sameTerm(?id, STR(?id)))"
+        ));
         format!(
             r#"SELECT ?total ?s ?g ?p ?o ?n WHERE {{
                 {{ SELECT (COUNT(DISTINCT ?id) AS ?total) WHERE {{ {members} }} }}

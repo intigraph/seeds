@@ -2094,8 +2094,179 @@ fn pinned_small_list_keeps_current_admission_and_rejects_incomplete_pages() {
     assert!(query(1).get("tx").is_none());
     let page = query(2);
     assert_eq!(page["tx"], 42);
-    assert!(page["query"]
-        .as_str()
-        .unwrap()
-        .contains("ORDER BY ?priority ?created ?id LIMIT 3"));
+    let sparql = page["query"].as_str().unwrap();
+    assert!(sparql.contains("ORDER BY ?priority ?created ?id LIMIT 3"));
+    assert!(!sparql.contains("NOT EXISTS"));
+    assert!(sparql.contains("GROUP BY ?s HAVING(COUNT(?ident) > 0"));
+    for edge in super::simple_show::dependency_edges() {
+        assert!(sparql.contains(&format!("?s <{edge}> ?target ; a <{}>", term::work_item())));
+    }
+}
+
+#[test]
+fn pinned_operations_page_with_dense_history() {
+    let Some(server) = quipu_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER");
+        return;
+    };
+    let graph = "https://seeds.local/project/history#operations-log";
+    let writer = RemoteBackend::connect(&server.base, graph, None, None, &[]).unwrap();
+    let insert = |triples: String| {
+        writer
+            .post(
+                "/update",
+                "application/sparql-update",
+                &format!("INSERT DATA {{ GRAPH <{graph}> {{ {triples} }} }}"),
+                true,
+            )
+            .unwrap();
+    };
+    // Two edges per item cross the store's 16,384-row subject
+    // lookup threshold. Only one edge kind points into the page.
+    for chunk in 0..140 {
+        let mut triples = String::new();
+        for i in chunk * 100..(chunk + 1) * 100 {
+            let id = format!("entry-{i:05}");
+            triples += &format!(
+                r#"<{}> a <{}> ; <{}> "{id}" ; <{}> "{}" ; <{}> "{}" ; <{}> {} ; <{}> "2026-01-01" ; <{}> "{}" ; <{}> <{}> ; <{}> <{}> ."#,
+                vocab::item_iri(&id),
+                term::work_item(),
+                term::identifier(),
+                term::status(),
+                if i % 5 == 0 { "open" } else { "closed" },
+                term::issue_type(),
+                if i % 10 == 0 { "ops" } else { "task" },
+                term::priority(),
+                i % 3,
+                term::created_at(),
+                term::description(),
+                "x".repeat(512),
+                term::related_to(),
+                vocab::item_iri("off-page"),
+                term::blocked_on(),
+                vocab::item_iri(&format!("entry-{:05}", i % 100))
+            );
+        }
+        insert(triples);
+    }
+    let pin = super::tests::latest_tx(&writer);
+    insert(format!(
+        r#"<{}> a <{}> ; <{}> "after" ; <{}> 0 ."#,
+        vocab::item_iri("after"),
+        term::work_item(),
+        term::identifier(),
+        term::priority()
+    ));
+    let mut reader = RemoteBackend::connect(&server.base, graph, None, None, &[]).unwrap();
+    reader.pin_reads(pin);
+    let requests = || super::tests::seeds_requests(&server.base, "/query");
+    let before = requests();
+    let start = std::time::Instant::now();
+    let result = engine::list(
+        &reader,
+        &ListReq {
+            limit: Some(3),
+            ..Default::default()
+        },
+        Some(pin),
+    );
+    eprintln!(
+        "dense page {:?}, queries {}",
+        start.elapsed(),
+        requests() - before
+    );
+    let page = result.unwrap();
+    assert_eq!(requests() - before, 1);
+    assert_eq!(page.total, 1400);
+    assert!(page.has_more);
+    let json = output::list_json(&page);
+    assert_eq!(json["issues"].as_array().unwrap().len(), 3);
+    for (issue, id) in page
+        .issues
+        .iter()
+        .zip(["entry-00015", "entry-00045", "entry-00075"])
+    {
+        assert_eq!(issue.id, id);
+        assert_eq!(page.dependent_counts[id], 140);
+    }
+}
+
+#[test]
+fn pinned_exact_show_tracks_moves_and_deletes_at_the_pin() {
+    let Some(server) = quipu_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER");
+        return;
+    };
+    let graph = "https://seeds.local/project/moves#operations-log";
+    let eph = vocab::ephemeral_graph(graph);
+    let writer = RemoteBackend::connect(&server.base, graph, None, None, &[]).unwrap();
+    let item = |id: &str| {
+        format!(
+            r#"<{}> a <{}> ; <{}> "{id}" ."#,
+            vocab::item_iri(id),
+            term::work_item(),
+            term::identifier()
+        )
+    };
+    let change = |verb: &str, graph: &str, facts: String| {
+        writer
+            .post(
+                "/update",
+                "application/sparql-update",
+                &format!("{verb} DATA {{ GRAPH <{graph}> {{ {facts} }} }}"),
+                true,
+            )
+            .unwrap();
+    };
+    change(
+        "INSERT",
+        graph,
+        format!(
+            "{} {} <{}> <{}> <{}> .",
+            item("one"),
+            item("two"),
+            vocab::item_iri("two"),
+            term::blocked_on(),
+            vocab::item_iri("one")
+        ),
+    );
+    let first = super::tests::latest_tx(&writer);
+    change("DELETE", graph, item("one"));
+    change("INSERT", &eph, item("one"));
+    let moved = super::tests::latest_tx(&writer);
+    change("DELETE", &eph, item("one"));
+    change("INSERT", "urn:other", item("one"));
+    let deleted = super::tests::latest_tx(&writer);
+    change("INSERT", graph, item("one"));
+    for (pin, id, expected) in [
+        (first, "one", Some(false)),
+        (moved, "one", Some(true)),
+        (moved, "two", Some(false)),
+        (deleted, "one", None),
+        (first, "missing", None),
+    ] {
+        let mut reader =
+            RemoteBackend::prepare(&server.base, graph, None, None, &[], None, None).unwrap();
+        reader.pin_reads(pin);
+        let requests = || super::tests::seeds_requests(&server.base, "/query");
+        let before = requests();
+        let snapshot = reader.simple_show(id, "fixture").unwrap().unwrap();
+        assert_eq!(requests() - before, 2);
+        let result = engine::view(&snapshot, id);
+        if let Some(ephemeral) = expected {
+            let view = result.unwrap();
+            assert_eq!(view.seed.ephemeral, ephemeral);
+            assert_eq!(view.dependencies.len() + view.dependents.len(), 1);
+            let reference = writer.snapshot(Some(pin)).unwrap();
+            assert_eq!(
+                output::show_json(&[view]),
+                output::show_json(&[engine::view(&reference, id).unwrap()])
+            );
+        } else {
+            assert_eq!(
+                result.err().unwrap().kind,
+                crate::error::ErrorKind::NotFound
+            );
+        }
+    }
 }

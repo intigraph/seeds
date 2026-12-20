@@ -5736,7 +5736,12 @@ mod tests {
         );
         let mut backend = RemoteBackend::connect(&base, "urn:board", None, None, &[]).unwrap();
         backend.pin_reads(7);
-        assert!(backend.simple_show("sd-one", "fixture").unwrap().is_none());
+        assert!(backend
+            .simple_show("sd-one", "fixture")
+            .unwrap()
+            .unwrap()
+            .seeds
+            .is_empty());
         // A pinned backend never writes and sends nothing when asked to.
         let write = backend
             .post("/query", "application/json", r#"{"query":"ASK {}"}"#, true)

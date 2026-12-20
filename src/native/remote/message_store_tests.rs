@@ -171,3 +171,97 @@ fn many_read_and_few_unread_returns_exactly_the_unread_in_two_reads() {
     .unwrap();
     assert_eq!(everything.messages.len(), 3003);
 }
+
+#[test]
+fn inbox_work_in_a_shared_window() {
+    let unread: Vec<_> = (1..=3).map(|n| message("reader", n, false)).collect();
+    let window = window_graph(PROJECT, &unread[0].sent_at).unwrap();
+    let mut baseline = None;
+    for noise in [0, 5000] {
+        let mut all = unread.clone();
+        all.push(message("reader", 0, true));
+        all.extend((0..noise).map(|n| message("other", n, n % 2 == 0)));
+        let store = store_with(&all);
+        store.enable_statement_profile();
+        let span = quipu::statement_profile::Span::arm();
+        let mut work = Vec::new();
+        let page = inbox::collect(
+            PROJECT,
+            std::slice::from_ref(&window),
+            "reader",
+            Some("2026-11-01T00:00:00Z"),
+            2,
+            |q| {
+                let (rows, truncated, bgp) = select(&store, q);
+                work.push(bgp);
+                Ok((rows, truncated))
+            },
+        )
+        .unwrap();
+        let sql = span.finish().unwrap();
+        let counts = (sql.statements, sql.rows);
+        eprintln!("noise={noise} work={work:?} sql={counts:?}");
+        assert!(!store.read_model_is_resident());
+        assert!(sql.statements > 0 && sql.rows > 0);
+        assert_eq!(counts, *baseline.get_or_insert(counts));
+        assert_eq!(work.len(), 2);
+        assert!(work.iter().all(|n| (1..=32).contains(n)), "{work:?}");
+        assert_eq!(page.total, 3);
+        assert_eq!(
+            page.messages,
+            vec![
+                (window.clone(), unread[0].clone()),
+                (window.clone(), unread[1].clone())
+            ]
+        );
+    }
+}
+
+#[test]
+fn inbox_checks_read_state_before_fetching_dates() {
+    let mut all: Vec<_> = (0..1500).map(|n| message("reader", n, true)).collect();
+    let unread = message("reader", 1500, false);
+    all.push(unread.clone());
+    let window = window_graph(PROJECT, &unread.sent_at).unwrap();
+    let store = store_with(&all);
+    store.enable_statement_profile();
+    let cutoff = "2026-11-01T00:00:00Z";
+    // Compare to expanding type and date for every delivery before filtering.
+    let s = vocab::SCHEMA;
+    let to = vocab::principal_iri("reader");
+    let eager = format!(
+        "SELECT DISTINCT ?window ?m ?sent FROM NAMED <{window}> WHERE {{
+        VALUES ?window {{ <{window}> }} GRAPH ?window {{
+            ?m <{s}recipient> <{to}> ; <{s}dateSent> ?sent ; a <{s}Message> .
+            FILTER(?sent >= \"{cutoff}\"^^<{}>)
+            FILTER NOT EXISTS {{ ?m <{s}dateRead> ?read . FILTER(isLiteral(?read)) }}
+        }} }} LIMIT 4096",
+        vocab::XSD_DATE_TIME
+    );
+    let span = quipu::statement_profile::Span::arm();
+    let (rows, truncated, _) = select(&store, &eager);
+    let before = span.finish().unwrap();
+    assert!(!truncated);
+    assert_eq!(rows.len(), 1);
+    let span = quipu::statement_profile::Span::arm();
+    let page = inbox::collect(
+        PROJECT,
+        std::slice::from_ref(&window),
+        "reader",
+        Some(cutoff),
+        1,
+        |q| {
+            let (rows, truncated, _) = select(&store, q);
+            Ok((rows, truncated))
+        },
+    )
+    .unwrap();
+    let after = span.finish().unwrap();
+    eprintln!(
+        "eager match vs inbox including payload: statements {} -> {}, rows {} -> {}",
+        before.statements, after.statements, before.rows, after.rows
+    );
+    assert_eq!(page.total, 1);
+    assert_eq!(page.messages, vec![(window, unread)]);
+    assert!(after.rows < before.rows);
+}

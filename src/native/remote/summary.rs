@@ -318,23 +318,23 @@ impl RemoteBackend {
             }} UNION {{ GRAPH <{eph}> {{ {body} }} }}"
             )
         };
-        // Reject hidden Actions before probing identifiers and sort fields.
-        // Separate constant exclusions let the largest one shrink the next
-        // input. Missing and non-string values still get the list defaults.
-        let status = term::status();
-        let kind = term::issue_type();
+        // Older servers compare every pair for MINUS and OPTIONAL. Group
+        // narrow predicate scans by subject instead. Keep type and identifier
+        // separate too. Historical reads can otherwise probe the identifier
+        // index once per Action. Both must be present in the same graph.
         let visible = format!(
-            r#"?s a <{action}> .
-               MINUS {{ ?s <{status}> "closed" }}
-               MINUS {{ ?s <{status}> "deferred" }}
-               MINUS {{ ?s <{status}> "tombstone" }}
-               MINUS {{ ?s <{kind}> "ops" }}
-               MINUS {{ ?s <{kind}> "ask" }}
-               ?s <{identifier}> ?ident .
-               FILTER(isLiteral(?ident) && sameTerm(?ident, STR(?ident)))"#
+            r#"{{ ?s a <{action}> BIND(1 AS ?action) }}
+               UNION {{ ?s <{identifier}> ?ident .
+                   FILTER(isLiteral(?ident) && sameTerm(?ident, STR(?ident))) }}
+               UNION {{ ?s <{}> ?hidden FILTER(sameTerm(?hidden, "closed") || sameTerm(?hidden, "deferred") || sameTerm(?hidden, "tombstone")) }}
+               UNION {{ ?s <{}> ?kind FILTER(sameTerm(?kind, "ops") || sameTerm(?kind, "ask")) }}"#,
+            term::status(),
+            term::issue_type()
         );
+        let group =
+            "GROUP BY ?s HAVING(COUNT(?ident) > 0 && COUNT(?action) > 0 && COUNT(?hidden) = 0 && COUNT(?kind) = 0)";
         let members = effective(&format!(
-            "SELECT ?s (SAMPLE(?ident) AS ?id) WHERE {{ {visible} }} GROUP BY ?s"
+            "SELECT ?s (SAMPLE(?ident) AS ?id) WHERE {{ {visible} }} {group}"
         ));
         // Some servers return zero for MIN over no bindings. Count the
         // valid values so missing fields still use the listing defaults.
@@ -342,9 +342,9 @@ impl RemoteBackend {
             r#"{{ SELECT ?s (SAMPLE(?ident) AS ?id) (MIN(?raw) AS ?rank) (MIN(?time) AS ?stamp)
                      (COUNT(?raw) AS ?ranks) (COUNT(?time) AS ?stamps) WHERE {{
                 {visible}
-                OPTIONAL {{ ?s <{}> ?raw FILTER({} && ?raw <= 255) }}
-                OPTIONAL {{ ?s <{}> ?time FILTER(isLiteral(?time)) }}
-            }} GROUP BY ?s }}
+                UNION {{ ?s <{}> ?raw FILTER({} && ?raw <= 255) }}
+                UNION {{ ?s <{}> ?time FILTER(isLiteral(?time)) }}
+            }} {group} }}
             BIND(IF(?ranks > 0, ?rank, 2) AS ?priority)
             BIND(IF(?stamps > 0, STR(?stamp), "") AS ?created)"#,
             term::priority(),

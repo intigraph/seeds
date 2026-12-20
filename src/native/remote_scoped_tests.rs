@@ -2131,16 +2131,10 @@ fn pinned_small_list_keeps_current_admission_and_rejects_incomplete_pages() {
     let sparql = page["query"].as_str().unwrap();
     assert!(sparql.contains("ORDER BY ?priority ?created ?id LIMIT 3"));
     assert!(!sparql.contains("NOT EXISTS"));
-    let exclusion = format!(r#"MINUS {{ ?s <{}> "closed" }}"#, term::status());
-    let identity = format!("?s <{}> ?ident", term::identifier());
-    for scan in sparql.split(&exclusion).skip(1) {
-        assert!(scan
-            .split_once("GROUP BY ?s")
-            .unwrap()
-            .0
-            .contains(&identity));
-    }
-    assert_eq!(sparql.matches(&exclusion).count(), 4);
+    let (scans, _) = sparql.split_once("LIMIT 3").unwrap();
+    assert_eq!(scans.matches("GROUP BY ?s HAVING(COUNT(?ident) > 0 && COUNT(?action) > 0 && COUNT(?hidden) = 0 && COUNT(?kind) = 0)").count(), 4);
+    assert!(!scans.contains("OPTIONAL"));
+    assert!(!scans.contains("MINUS { ?s"));
     let (_, after_page) = sparql.split_once("LIMIT 3").unwrap();
     let (edges, validation) = after_page.split_once("AS ?owner").unwrap();
     for edge in super::simple_show::dependency_edges() {

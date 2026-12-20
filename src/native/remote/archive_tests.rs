@@ -937,3 +937,66 @@ fn operations_log_moves_only_closed_ops_with_comments_and_roundtrips() {
     assert_eq!(r.family_facts_for_test(&r.graph.clone(), &ids), before);
     assert!(r.snapshot_items(&[ordinary]).unwrap().seeds.len() == 1);
 }
+
+#[test]
+fn child_batch_replay() {
+    use super::tests::{seeds_queries, seeds_requests};
+    let Some(server) = server_or_skip() else {
+        return;
+    };
+    let mut r = RemoteBackend::connect(&server.base, "urn:children", None, None, &[]).unwrap();
+    let c = ctx();
+    for batch in [false, true] {
+        let parent = create(&mut r, &c, if batch { "bulk" } else { "single" }, None);
+        let item = |i: usize| engine::BulkItem {
+            req: CreateReq {
+                title: format!("attempt {i}"),
+                parent: Some(parent.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Start with a dense prefix on both runs.
+        for chunk in 0..6 {
+            let prefix: Vec<_> = (0..10).map(|i| item(100 + chunk * 10 + i)).collect();
+            engine::create_many(&mut r, &c, &prefix, false).unwrap();
+        }
+        let queries = seeds_queries(&server.base);
+        let writes = seeds_requests(&server.base, "/update");
+        let graphs = seeds_requests(&server.base, "/graphs");
+        let attempts: Vec<_> = (0..15).map(item).collect();
+        let receipts = if batch {
+            let (seeds, tx) = engine::create_many(&mut r, &c, &attempts, false).unwrap();
+            output::with_tx(output::seeds_json(&seeds), Some(tx))
+        } else {
+            serde_json::Value::Array(
+                attempts
+                    .iter()
+                    .map(|a| {
+                        let (seed, tx) = engine::create(&mut r, &c, &a.req).unwrap();
+                        output::with_tx(seed.to_json(), Some(tx))
+                    })
+                    .collect(),
+            )
+        };
+        let updates = seeds_requests(&server.base, "/update") - writes;
+        let reads = seeds_queries(&server.base) - queries + seeds_requests(&server.base, "/graphs")
+            - graphs;
+        eprintln!("batch={batch} reads={reads} updates={updates}");
+        assert_eq!(updates, if batch { 1 } else { 15 });
+        assert!(reads + updates <= 20 * updates);
+        for (i, attempt) in attempts.iter().enumerate() {
+            assert_eq!(receipts[i]["id"], format!("{parent}.{}", 61 + i));
+            assert_eq!(receipts[i]["title"], attempt.req.title);
+            assert!(receipts[i]["tx"].is_u64());
+            if batch {
+                assert_eq!(receipts[i]["tx"], receipts[0]["tx"]);
+            }
+        }
+        let before = seeds_requests(&server.base, "/update");
+        let mut invalid = attempts;
+        invalid[12].req.priority = Some("invalid".into());
+        assert!(engine::create_many(&mut r, &c, &invalid, false).is_err());
+        assert_eq!(seeds_requests(&server.base, "/update"), before);
+    }
+}

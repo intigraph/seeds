@@ -56,7 +56,10 @@ from br, both so that nothing is dropped silently: sd keeps the whole body
 item with both a body and a `### Description`, refuses the file (exit 2) and
 writes nothing.
 `--file` takes no per-seed flags; `--dry-run`, `--silent` and `--json` apply.
-`--json` is an array of the new seeds.
+`--json` returns one seed per input heading in file order. Each result carries
+the assigned `id` and the shared transaction `tx`. A dry run returns `null` for `tx`.
+Sibling creations share a bounded lookup of occupied IDs. Separate invocations
+remain separate transactions.
 
 **`--json`**: the new seed object (the keys under [list](list.md)) plus `tx`
 (`null` for `--dry-run`).

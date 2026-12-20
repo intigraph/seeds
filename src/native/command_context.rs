@@ -142,17 +142,31 @@ mod tests {
             .unwrap();
             let _scope = Scope::new(&cli.command);
             let req = || ureq::post("http://localhost/unused");
-            for request in [
-                apply(req()),
-                apply_read(req(), "query"),
-                apply_signed(req()),
-                apply_signed_read(req(), "health"),
+            for (request, operation) in [
+                (apply(req()), args[0]),
+                (
+                    apply_read(req(), "query"),
+                    if args[0] == "create" {
+                        "query"
+                    } else {
+                        args[0]
+                    },
+                ),
+                (apply_signed(req()), args[0]),
+                (
+                    apply_signed_read(req(), "health"),
+                    if args[0] == "create" {
+                        "health"
+                    } else {
+                        args[0]
+                    },
+                ),
             ] {
                 assert_eq!(
                     request.header("X-Quipu-Client"),
                     Some(format!("seeds/{}", args[0]).as_str())
                 );
-                assert_eq!(request.all("X-Quipu-Operation"), [args[0]]);
+                assert_eq!(request.all("X-Quipu-Operation"), [operation]);
             }
         }
         assert_eq!(client(), "seeds");

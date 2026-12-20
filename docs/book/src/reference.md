@@ -93,8 +93,8 @@ keeps growing.
 ### Remote request task attribution
 
 Every remote CLI request, including health probes and signed writes, sends
-`X-Quipu-Client: seeds/<command>` and `X-Quipu-Operation: <command>`.
-The parsed top-level name stays the same across requests. For example,
+`X-Quipu-Client: seeds/<command>`. The default `X-Quipu-Operation` is the
+parsed top-level command. For example,
 `sd comments add` sends `comments` and `sd status` sends `stats`.
 Library calls outside a CLI scope use client `seeds` and default to the
 read endpoint or `other` for writes.
@@ -103,6 +103,12 @@ A wrapper can set `QUIPU_OPERATION` to a label from Quipu’s operation allowlis
 (such as `show`, `ready` or `list`) or a recognized wrapper verb (`create`,
 `update`, `comment`, `comments`, `close`, `reopen`, `anchor` or `inbox`).
 Other values fall back to the parsed command.
+
+When the parsed or wrapper operation is `create`, reads declare their endpoint
+(such as `health` or `query`) and mutation requests declare `create`. Count
+confirmed creations from successful results. A single update can create
+several seeds, and a refused attempt can create none.
+
 No arguments, item IDs or free text enter the operation header. Quipu can
 group unknown operations under `other`.
 

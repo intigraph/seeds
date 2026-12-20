@@ -2123,17 +2123,20 @@ mod tests {
     }
 
     #[test]
-    fn every_verb_declares_its_canonical_operation() {
+    fn read_operations_use_the_command_except_during_create() {
         for (args, name, _) in CASES {
             let cli = parse(args);
             let _scope = super::super::command_context::Scope::new(&cli.command);
             let headers = super::super::provenance::read_declarations_from(|_| None, "health");
+            let command = name.split_whitespace().next().unwrap();
+            let expected = if command == "create" {
+                "health"
+            } else {
+                command
+            };
             assert_eq!(
                 headers[1],
-                (
-                    "X-Quipu-Operation",
-                    name.split_whitespace().next().unwrap().to_owned()
-                ),
+                ("X-Quipu-Operation", expected.to_owned()),
                 "{args:?}"
             );
         }

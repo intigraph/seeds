@@ -1,5 +1,5 @@
 //! Generate a fresh disk fixture for an offline pinned list benchmark.
-//! Build in memory and serialize once. Budget at least twice the database size.
+//! Build in memory. Allow disk space for two database images during export.
 //! Run `cargo run --release --example pinned_list_fixture -- NEW_DIR < shape.json`.
 //! Shape fields use frequencies so no source identifiers or fact values are needed.
 //! `items` rows give count, transaction depth, Action assertions, hidden flag and
@@ -246,7 +246,21 @@ fn generate(path: &Path, shape: Shape) -> Result<i64, Box<dyn Error>> {
             pin = db.transact_to_graph(&rows, DATE, None, None, board)?;
         }
     }
-    db.with_serialized_db(|bytes| fs::write(path.join("fixture.db"), bytes))??;
+    // SQLite's single allocation limit is below the size of a large fixture.
+    // Use the file export so SQLite can copy the store in pages.
+    eprintln!("exporting fixture");
+    let options = quipu::pack::PackOptions {
+        destination: quipu::share_scrub::ShareDestination::Internal,
+        ..Default::default()
+    };
+    quipu::pack_full::pack_full(
+        &db,
+        path.join("fixture.db")
+            .to_str()
+            .ok_or("expected a UTF-8 path")?,
+        &options,
+        DATE,
+    )?;
     Ok(pin)
 }
 

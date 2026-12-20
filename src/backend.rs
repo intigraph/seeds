@@ -624,7 +624,7 @@ pub trait Backend {
     /// Occupied child candidates, including archived and related identities.
     /// This is a planning read only. Commit still requires atomic absence.
     fn occupied_child_ids(&self, ids: &[String]) -> Result<BTreeSet<String>> {
-        let live = self.snapshot_items(ids)?;
+        let live = self.snapshot_seeds(ids)?;
         let archived = self.snapshot_archived(ids)?;
         let mut taken = BTreeSet::new();
         for id in ids {

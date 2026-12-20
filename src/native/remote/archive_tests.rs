@@ -993,10 +993,41 @@ fn child_batch_replay() {
                 assert_eq!(receipts[i]["tx"], receipts[0]["tx"]);
             }
         }
+        // Two refused inputs must not acquire a receipt or send an update.
         let before = seeds_requests(&server.base, "/update");
         let mut invalid = attempts;
         invalid[12].req.priority = Some("invalid".into());
         assert!(engine::create_many(&mut r, &c, &invalid, false).is_err());
+        invalid[12].req.priority = None;
+        invalid[14].req.parent = Some("missing".into());
+        assert!(engine::create_many(&mut r, &c, &invalid, false).is_err());
         assert_eq!(seeds_requests(&server.base, "/update"), before);
     }
+}
+
+#[test]
+fn child_batch_skips_reserved_windows_and_fills_first_gap() {
+    let Some(server) = server_or_skip() else {
+        return;
+    };
+    let mut r = RemoteBackend::connect(&server.base, "urn:slots", None, None, &[]).unwrap();
+    let c = ctx();
+    let parent = create(&mut r, &c, "parent", None);
+    let log = vocab::operations_graph(&r.graph);
+    let facts: String = (1..=131)
+        .filter(|n| *n != 130)
+        .map(|n| {
+            let subject = vocab::item_iri(&format!("{parent}.{n}"));
+            format!("<{subject}> <urn:reserved> true . ")
+        })
+        .collect();
+    let update = format!("INSERT DATA {{ GRAPH <{log}> {{ {facts} }} }}");
+    let form = format!(
+        "update={}&actor=tester&source=fixture",
+        form_encode(&update)
+    );
+    r.send("/update", "application/x-www-form-urlencoded", &form, true)
+        .unwrap();
+    let child = create(&mut r, &c, "first gap", Some(&parent));
+    assert_eq!(child, format!("{parent}.130"));
 }

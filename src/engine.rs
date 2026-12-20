@@ -235,25 +235,31 @@ pub struct BulkItem {
 #[derive(Default)]
 struct ChildSlots {
     scanned: u64,
-    free: Vec<String>,
+    free: Vec<u64>,
 }
 
 impl ChildSlots {
     fn allocate(&mut self, b: &dyn Backend, parent: &str, snap: &Snapshot) -> Result<String> {
-        while self.free.is_empty() {
-            let end = self.scanned + 128;
+        const WINDOW: u64 = 128;
+        loop {
+            if let Some(n) = self.free.pop() {
+                return Ok(format!("{parent}.{n}"));
+            }
+            let end = self.scanned + WINDOW;
             let ids: Vec<_> = (self.scanned + 1..=end)
                 .map(|n| format!("{parent}.{n}"))
                 .collect();
             let taken = b.occupied_child_ids(&ids)?;
             self.free = ids
-                .into_iter()
+                .iter()
                 .rev()
-                .filter(|id| !taken.contains(id) && !snap.seeds.contains_key(id))
+                .zip((self.scanned + 1..=end).rev())
+                .filter_map(|(id, n)| {
+                    (!taken.contains(id) && !snap.seeds.contains_key(id)).then_some(n)
+                })
                 .collect();
             self.scanned = end;
         }
-        Ok(self.free.pop().unwrap())
     }
 }
 

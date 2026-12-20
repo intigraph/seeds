@@ -309,14 +309,40 @@ impl RemoteBackend {
     // and join bodies and incoming edges only after the ordered page cut.
     fn pinned_page_query(&self, limit: usize) -> String {
         let [main, eph] = self.both_graphs();
+        // Correlated NOT EXISTS probes repeat historical lookups for
+        // every candidate. MINUS builds exclusion sets keyed by subject
+        // (visibility) and identifier (shadowing) once per branch.
+        let identifier = term::identifier();
+        let action = term::work_item();
+        let effective = |drive: &str, fields: &str| {
+            // Above the store's subject-probe threshold a plain join
+            // compares every edge to every action. A keyed OPTIONAL
+            // plus the required identifier guard keeps the inner join
+            // semantics without that pairwise comparison.
+            let identity = format!("?s a <{action}> ; <{identifier}> ?id .");
+            let candidates = if drive.is_empty() {
+                identity
+            } else {
+                format!("{drive} OPTIONAL {{ {identity} }}")
+            };
+            let body = format!(
+                r#"{candidates}
+                FILTER(isLiteral(?id) && sameTerm(?id, STR(?id))) {fields}"#
+            );
+            format!(
+                "{{ GRAPH <{main}> {{ {body} }}
+                MINUS {{ GRAPH <{eph}> {{ ?shadow a <{action}> ; <{identifier}> ?id }} }}
+            }} UNION {{ GRAPH <{eph}> {{ {body} }} }}"
+            )
+        };
         let visible = format!(
-            r#"FILTER NOT EXISTS {{ ?s <{}> ?hidden FILTER(sameTerm(?hidden, "closed") || sameTerm(?hidden, "deferred") || sameTerm(?hidden, "tombstone")) }}
-               FILTER NOT EXISTS {{ ?s <{}> ?kind FILTER(sameTerm(?kind, "ops") || sameTerm(?kind, "ask")) }}"#,
+            r#"MINUS {{ ?s <{}> ?hidden FILTER(sameTerm(?hidden, "closed") || sameTerm(?hidden, "deferred") || sameTerm(?hidden, "tombstone")) }}
+               MINUS {{ ?s <{}> ?kind FILTER(sameTerm(?kind, "ops") || sameTerm(?kind, "ask")) }}"#,
             term::status(),
             term::issue_type()
         );
-        let members = self.effective_seeds_driven("", &visible);
-        let ordered = self.effective_seeds_driven(
+        let members = effective("", &visible);
+        let ordered = effective(
             "",
             &format!(
                 r#"{visible}
@@ -335,7 +361,7 @@ impl RemoteBackend {
             .map(|(index, edge)| format!("{{ ?s <{edge}> ?target . BIND({index} AS ?edge) }}"))
             .collect::<Vec<_>>()
             .join(" UNION ");
-        let sources = self.effective_seeds_driven(&format!("{{ {edges} }}"), "");
+        let sources = effective(&format!("{{ {edges} }}"), "");
         format!(
             r#"SELECT ?total ?s ?g ?p ?o ?n WHERE {{
                 {{ SELECT (COUNT(DISTINCT ?id) AS ?total) WHERE {{ {members} }} }}

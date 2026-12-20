@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.44.5] - 2026-12-20
+
+### Fixed
+
+- *(remote)* Avoid pairwise joins when listing pinned history (#537) ([c120297](https://github.com/scbrown/seeds/commit/c120297f9a95612b4aa3f7e2c0df3813ceddea58))
+
+### Perf
+
+- *(remote)* Validate incoming dependency sources after pinned page selection (#534) ([553edcb](https://github.com/scbrown/seeds/commit/553edcb9d7f83a88a6f0d7d68e7f6f3913e30c97))
+- *(remote)* Exclude hidden actions before grouping pinned pages (#536) ([dd2a2e7](https://github.com/scbrown/seeds/commit/dd2a2e7cf99d4f1485ee333ae908a4499a5aa0ac))
+
 ## [0.44.4] - 2026-12-20
 
 ### Fixed

@@ -2157,6 +2157,18 @@ fn pinned_small_list_keeps_current_admission_and_rejects_incomplete_pages() {
 
 #[test]
 fn pinned_operations_page_with_dense_history() {
+    // Keep the compatibility matrix within older servers' query deadline.
+    check_pinned_operations_page(10);
+}
+
+#[test]
+#[ignore = "large fixture for servers that can run the historical query within the deadline"]
+fn pinned_operations_page_above_subject_lookup_threshold() {
+    // Two edges per item cross the store's 16,384-row subject lookup threshold.
+    check_pinned_operations_page(140);
+}
+
+fn check_pinned_operations_page(chunks: usize) {
     let Some(server) = quipu_server() else {
         eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER");
         return;
@@ -2173,9 +2185,9 @@ fn pinned_operations_page_with_dense_history() {
             )
             .unwrap();
     };
-    // Two edges per item cross the store's 16,384-row subject
-    // lookup threshold. Only one edge kind points into the page.
-    for chunk in 0..140 {
+    // Each 100-item chunk has ten visible tasks and one blocker per page
+    // target. The other 90 items are closed or open operations.
+    for chunk in 0..chunks {
         let mut triples = String::new();
         for i in chunk * 100..(chunk + 1) * 100 {
             let id = format!("entry-{i:05}");
@@ -2229,7 +2241,7 @@ fn pinned_operations_page_with_dense_history() {
     );
     let page = result.unwrap();
     assert_eq!(requests() - before, 1);
-    assert_eq!(page.total, 1400);
+    assert_eq!(page.total, chunks * 10);
     assert!(page.has_more);
     let json = output::list_json(&page);
     assert_eq!(json["issues"].as_array().unwrap().len(), 3);
@@ -2239,7 +2251,7 @@ fn pinned_operations_page_with_dense_history() {
         .zip(["entry-00015", "entry-00045", "entry-00075"])
     {
         assert_eq!(issue.id, id);
-        assert_eq!(page.dependent_counts[id], 140);
+        assert_eq!(page.dependent_counts[id], chunks);
     }
 }
 

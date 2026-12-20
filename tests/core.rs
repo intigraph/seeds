@@ -5529,6 +5529,34 @@ fn rescope_owner_reactivation_marks_start_and_clears_deferral_atomically() {
 }
 
 #[test]
+fn child_batch_shares_one_probe_and_keeps_attempt_order() {
+    let (mut b, parent, _, _) = comment_reader();
+    let items: Vec<_> = (0..15)
+        .map(|i| engine::BulkItem {
+            req: CreateReq {
+                title: format!("attempt {i}"),
+                parent: Some(parent.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .collect();
+    let (created, tx) = engine::create_many(&mut b, &ctx(5), &items, false).unwrap();
+    assert_eq!(b.items.borrow().len(), 2, "parent and one candidate window");
+    assert_eq!(created.len(), items.len());
+    let after = b.inner.snapshot(None).unwrap();
+    assert_eq!(after.tx, tx);
+    for (i, seed) in created.iter().enumerate() {
+        assert_eq!(seed.id, format!("{parent}.{}", i + 1));
+        assert_eq!(after.get(&seed.id).unwrap().title, items[i].req.title);
+    }
+    let mut invalid = items;
+    invalid[12].req.priority = Some("invalid".into());
+    assert!(engine::create_many(&mut b, &ctx(6), &invalid, false).is_err());
+    assert_eq!(b.inner.snapshot(None).unwrap().tx, tx);
+}
+
+#[test]
 fn bulk_uses_scoped_reads_and_resolves_forward_file_references() {
     let mut b = CommentReads {
         inner: backend(),

@@ -621,6 +621,23 @@ pub trait Backend {
         Ok(Snapshot::default())
     }
 
+    /// Occupied child candidates, including archived and related identities.
+    /// This is a planning read only. Commit still requires atomic absence.
+    fn occupied_child_ids(&self, ids: &[String]) -> Result<BTreeSet<String>> {
+        let live = self.snapshot_seeds(ids)?;
+        let archived = self.snapshot_archived(ids)?;
+        let mut taken = BTreeSet::new();
+        for id in ids {
+            if live.seeds.contains_key(id)
+                || archived.seeds.contains_key(id)
+                || self.id_reserved_elsewhere(id)?
+            {
+                taken.insert(id.clone());
+            }
+        }
+        Ok(taken)
+    }
+
     /// Whether an ID belongs to a related off-board graph. This reserves an
     /// identity without importing machine records into work views. Backends
     /// without such a layout have no additional reservations.

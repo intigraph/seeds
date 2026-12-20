@@ -937,3 +937,97 @@ fn operations_log_moves_only_closed_ops_with_comments_and_roundtrips() {
     assert_eq!(r.family_facts_for_test(&r.graph.clone(), &ids), before);
     assert!(r.snapshot_items(&[ordinary]).unwrap().seeds.len() == 1);
 }
+
+#[test]
+fn child_batch_replay() {
+    use super::tests::{seeds_queries, seeds_requests};
+    let Some(server) = server_or_skip() else {
+        return;
+    };
+    let mut r = RemoteBackend::connect(&server.base, "urn:children", None, None, &[]).unwrap();
+    let c = ctx();
+    for batch in [false, true] {
+        let parent = create(&mut r, &c, if batch { "bulk" } else { "single" }, None);
+        let item = |i: usize| engine::BulkItem {
+            req: CreateReq {
+                title: format!("attempt {i}"),
+                parent: Some(parent.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Start with a dense prefix on both runs.
+        for chunk in 0..6 {
+            let prefix: Vec<_> = (0..10).map(|i| item(100 + chunk * 10 + i)).collect();
+            engine::create_many(&mut r, &c, &prefix, false).unwrap();
+        }
+        let queries = seeds_queries(&server.base);
+        let writes = seeds_requests(&server.base, "/update");
+        let graphs = seeds_requests(&server.base, "/graphs");
+        let attempts: Vec<_> = (0..15).map(item).collect();
+        let receipts = if batch {
+            let (seeds, tx) = engine::create_many(&mut r, &c, &attempts, false).unwrap();
+            output::with_tx(output::seeds_json(&seeds), Some(tx))
+        } else {
+            serde_json::Value::Array(
+                attempts
+                    .iter()
+                    .map(|a| {
+                        let (seed, tx) = engine::create(&mut r, &c, &a.req).unwrap();
+                        output::with_tx(seed.to_json(), Some(tx))
+                    })
+                    .collect(),
+            )
+        };
+        let updates = seeds_requests(&server.base, "/update") - writes;
+        let reads = seeds_queries(&server.base) - queries + seeds_requests(&server.base, "/graphs")
+            - graphs;
+        eprintln!("batch={batch} reads={reads} updates={updates}");
+        assert_eq!(updates, if batch { 1 } else { 15 });
+        assert!(reads + updates <= 20 * updates);
+        for (i, attempt) in attempts.iter().enumerate() {
+            assert_eq!(receipts[i]["id"], format!("{parent}.{}", 61 + i));
+            assert_eq!(receipts[i]["title"], attempt.req.title);
+            assert!(receipts[i]["tx"].is_u64());
+            if batch {
+                assert_eq!(receipts[i]["tx"], receipts[0]["tx"]);
+            }
+        }
+        // Two refused inputs must not acquire a receipt or send an update.
+        let before = seeds_requests(&server.base, "/update");
+        let mut invalid = attempts;
+        invalid[12].req.priority = Some("invalid".into());
+        assert!(engine::create_many(&mut r, &c, &invalid, false).is_err());
+        invalid[12].req.priority = None;
+        invalid[14].req.parent = Some("missing".into());
+        assert!(engine::create_many(&mut r, &c, &invalid, false).is_err());
+        assert_eq!(seeds_requests(&server.base, "/update"), before);
+    }
+}
+
+#[test]
+fn child_batch_skips_reserved_windows_and_fills_first_gap() {
+    let Some(server) = server_or_skip() else {
+        return;
+    };
+    let mut r = RemoteBackend::connect(&server.base, "urn:slots", None, None, &[]).unwrap();
+    let c = ctx();
+    let parent = create(&mut r, &c, "parent", None);
+    let log = vocab::operations_graph(&r.graph);
+    let facts: String = (1..=131)
+        .filter(|n| *n != 130)
+        .map(|n| {
+            let subject = vocab::item_iri(&format!("{parent}.{n}"));
+            format!("<{subject}> <urn:reserved> true . ")
+        })
+        .collect();
+    let update = format!("INSERT DATA {{ GRAPH <{log}> {{ {facts} }} }}");
+    let form = format!(
+        "update={}&actor=tester&source=fixture",
+        form_encode(&update)
+    );
+    r.send("/update", "application/x-www-form-urlencoded", &form, true)
+        .unwrap();
+    let child = create(&mut r, &c, "first gap", Some(&parent));
+    assert_eq!(child, format!("{parent}.130"));
+}

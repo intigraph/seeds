@@ -3467,6 +3467,35 @@ impl Backend for RemoteBackend {
         self.snapshot_of(&items)
     }
 
+    fn occupied_child_ids(&self, ids: &[String]) -> Result<BTreeSet<String>> {
+        let candidates: BTreeMap<_, _> = ids.iter().map(|id| (vocab::item_iri(id), id)).collect();
+        let subjects = candidates
+            .keys()
+            .map(|s| format!("<{s}>"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let graphs = identity_graphs(&self.graph)
+            .iter()
+            .map(|g| format!("<{g}>"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        // Match the commit guard, including subjects with only partial facts.
+        let query = format!("SELECT DISTINCT ?s WHERE {{ VALUES ?s {{ {subjects} }} VALUES ?g {{ {graphs} }} GRAPH ?g {{ ?s ?p ?o }} }}");
+        self.select(&query, None)?
+            .into_iter()
+            .map(|row| {
+                if let Some(Obj::Iri(s)) = row.get("s") {
+                    if let Some(id) = candidates.get(s) {
+                        return Ok((*id).clone());
+                    }
+                }
+                Err(SdError::failed(
+                    "child ID reservation is UNKNOWN; no create",
+                ))
+            })
+            .collect()
+    }
+
     fn id_reserved_elsewhere(&self, id: &str) -> Result<bool> {
         let mut graphs = identity_graphs(&self.graph);
         graphs.remove(&self.graph);
@@ -5294,6 +5323,7 @@ mod tests {
                 .unwrap_err(),
         );
         partial(remote.count("urn:g", None).unwrap_err());
+        partial(remote.occupied_child_ids(&["p.1".into()]).unwrap_err());
         partial(remote.subjects_of_id("x-1").unwrap_err());
         partial(remote.claims_of("x-1").unwrap_err());
         partial(remote.legacy_items().unwrap_err());

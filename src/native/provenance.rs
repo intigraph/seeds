@@ -223,6 +223,11 @@ pub fn read_declarations_from(
     env: impl Fn(&str) -> Option<String>,
     endpoint: &str,
 ) -> [(&'static str, String); 2] {
+    // Reserve create for mutation requests. Only a receipt proves success.
+    let mut declared = operation(&env, endpoint);
+    if declared == "create" {
+        declared = endpoint.to_owned();
+    }
     [
         (
             "X-Quipu-Source",
@@ -230,7 +235,7 @@ pub fn read_declarations_from(
                 .and_then(|v| task_header(&v))
                 .unwrap_or_else(|| super::command_context::source().to_string()),
         ),
-        ("X-Quipu-Operation", operation(env, endpoint)),
+        ("X-Quipu-Operation", declared),
     ]
 }
 

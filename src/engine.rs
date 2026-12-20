@@ -231,6 +231,38 @@ pub struct BulkItem {
     pub design: Option<String>,
 }
 
+/// One cursor per parent for the duration of a create transaction.
+#[derive(Default)]
+struct ChildSlots {
+    scanned: u64,
+    free: Vec<u64>,
+}
+
+impl ChildSlots {
+    fn allocate(&mut self, b: &dyn Backend, parent: &str, snap: &Snapshot) -> Result<String> {
+        const WINDOW: u64 = 128;
+        loop {
+            if let Some(n) = self.free.pop() {
+                return Ok(format!("{parent}.{n}"));
+            }
+            let end = self.scanned + WINDOW;
+            let ids: Vec<_> = (self.scanned + 1..=end)
+                .map(|n| format!("{parent}.{n}"))
+                .collect();
+            let taken = b.occupied_child_ids(&ids)?;
+            self.free = ids
+                .iter()
+                .rev()
+                .zip((self.scanned + 1..=end).rev())
+                .filter_map(|(id, n)| {
+                    (!taken.contains(id) && !snap.seeds.contains_key(id)).then_some(n)
+                })
+                .collect();
+            self.scanned = end;
+        }
+    }
+}
+
 /// `sd create --file`: every item becomes a seed in ONE transaction, or none
 /// does. Ids are minted against the store and the batch, so two items with
 /// the same title never collide.
@@ -275,6 +307,7 @@ pub fn create_many(
     }
     let mut snap = b.snapshot_items(&referenced)?;
     let mut ids: Vec<Option<String>> = vec![None; items.len()];
+    let mut children = BTreeMap::<String, ChildSlots>::new();
     let mut minted = BTreeSet::new();
     let mut reserved = BTreeSet::new();
     while ids.iter().any(Option::is_none) {
@@ -305,7 +338,12 @@ pub fn create_many(
                     snap.seeds.contains_key(c) || minted.contains(c) || reserved.contains(c)
                 };
                 let candidate = match &parent {
-                    Some(p) => ids::child(p, occupied),
+                    Some(p) => {
+                        break children
+                            .entry(p.clone())
+                            .or_default()
+                            .allocate(b, p, &snap)?
+                    }
                     None => ids::mint(&ctx.prefix, title, &ctx.now, occupied),
                 };
                 let mut existing = b.snapshot_items(std::slice::from_ref(&candidate))?;
@@ -568,7 +606,7 @@ pub fn create_outcome(b: &mut dyn Backend, ctx: &Ctx, req: &CreateReq) -> Result
             (Some(id), _) => id.clone(),
             (None, Some(p)) => {
                 snap.get(p)?;
-                ids::child(p, |c| snap.seeds.contains_key(c) || reserved.contains(c))
+                break ChildSlots::default().allocate(b, p, &snap)?;
             }
             (None, None) => match req.slug.as_deref().and_then(ids::slug) {
                 Some(slug) => ids::mint_slugged(&ctx.prefix, &slug, title, &ctx.now, |c| {

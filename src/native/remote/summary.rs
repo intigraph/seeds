@@ -335,14 +335,17 @@ impl RemoteBackend {
         let members = effective(&format!(
             "SELECT ?s (SAMPLE(?ident) AS ?id) WHERE {{ {visible} }} {group}"
         ));
+        // Some servers return zero for MIN over no bindings. Count the
+        // valid values so missing fields still use the listing defaults.
         let ordered = effective(&format!(
-            r#"{{ SELECT ?s (SAMPLE(?ident) AS ?id) (MIN(?raw) AS ?rank) (MIN(?time) AS ?stamp) WHERE {{
+            r#"{{ SELECT ?s (SAMPLE(?ident) AS ?id) (MIN(?raw) AS ?rank) (MIN(?time) AS ?stamp)
+                     (COUNT(?raw) AS ?ranks) (COUNT(?time) AS ?stamps) WHERE {{
                 {visible}
                 UNION {{ ?s <{}> ?raw FILTER({} && ?raw <= 255) }}
                 UNION {{ ?s <{}> ?time FILTER(isLiteral(?time)) }}
             }} {group} }}
-            BIND(COALESCE(?rank, 2) AS ?priority)
-            BIND(COALESCE(STR(?stamp), "") AS ?created)"#,
+            BIND(IF(?ranks > 0, ?rank, 2) AS ?priority)
+            BIND(IF(?stamps > 0, STR(?stamp), "") AS ?created)"#,
             term::priority(),
             nonnegative_integer_guard("?raw"),
             term::created_at()

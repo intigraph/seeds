@@ -1,4 +1,4 @@
-//! One item query for isolated current reads and exact pinned views.
+//! One item query for current reads and exact pinned views.
 use super::*;
 
 pub(super) fn dependency_edges() -> [String; 4] {
@@ -15,8 +15,7 @@ fn invalid_show(message: &str) -> SdError {
     SdError::failed(message).with_details(json!({"category":"MALFORMED_RESPONSE"}))
 }
 
-/// What one show query answered: the snapshot when the item is current and
-/// isolated, and whether the vocabulary probes found old-vocabulary data.
+/// The snapshot and the result of any current vocabulary probes.
 struct ShowRead {
     snapshot: Option<Snapshot>,
     legacy: bool,
@@ -24,11 +23,10 @@ struct ShowRead {
 
 /// Current reads can fall back to a full show. A pinned response must be
 /// complete, including when it establishes that the requested item is absent.
-fn decode_show(id: &str, text: &str, probes: bool) -> Result<ShowRead> {
+fn decode_show(text: &str, probes: bool) -> Result<ShowRead> {
     let mut value: Json =
         serde_json::from_str(text).map_err(|_| invalid_show("invalid show query response"))?;
     let mut facts = [Facts::new(), Facts::new()];
-    let mut linked = false;
     let truncated = value["truncated"] == true;
     if let Some(rows) = value["results"]["bindings"].as_array_mut() {
         if rows.len() >= ROW_CAP || truncated {
@@ -47,11 +45,6 @@ fn decode_show(id: &str, text: &str, probes: bool) -> Result<ShowRead> {
                     return Err(invalid_show("invalid show probe"));
                 }
                 found.push(row);
-            } else if row.get("dependent").is_some() {
-                if !probes {
-                    return Err(invalid_show("unexpected pinned show marker"));
-                }
-                linked = true;
             } else {
                 let (Some(Obj::Str(g)), Some(Obj::Iri(s)), Some(Obj::Iri(p)), Some(o)) = (
                     term(&row["g"]),
@@ -81,42 +74,19 @@ fn decode_show(id: &str, text: &str, probes: bool) -> Result<ShowRead> {
     }
     let (main, eph, _) = preflight_value(&value)?;
     let legacy = main || eph;
-    let snapshot = (!linked && !legacy)
-        .then(|| Snapshot::from_graphs(&facts[0], &facts[1]))
-        .filter(|snap| {
-            snap.seeds
-                .get(id)
-                .is_some_and(|seed| seed.dependencies().is_empty())
-        });
+    let snapshot = (!legacy).then(|| Snapshot::from_graphs(&facts[0], &facts[1]));
     Ok(ShowRead { snapshot, legacy })
 }
 
 impl RemoteBackend {
-    fn show_query(&self, id: &str) -> String {
-        let graphs = self.both_graphs();
-        let item = vocab::item_iri(id);
-        let family = item_family_query(&graphs, &[&item], true);
-        let probes = format!("{{ {} }} UNION ", self.vocabulary_query());
-        let mut incoming = Vec::new();
-        for graph in graphs {
-            for edge in dependency_edges() {
-                incoming.push(format!(
-                    "{{ GRAPH <{graph}> {{ ?dependent <{edge}> <{item}> }} }}"
-                ));
-            }
-        }
-        let incoming = incoming.join(" UNION ");
-        format!(
-            "SELECT ?probe ?g ?s ?p ?o ?dependent WHERE {{ \
-             {probes}{{ {family} }} UNION \
-             {{ SELECT ?dependent WHERE {{ {incoming} }} LIMIT 1 }} }} LIMIT {ROW_CAP}"
-        )
-    }
-
-    // A pinned view never consults the current archive. Fetch the exact
-    // family and its one-hop neighbours at the same transaction, including
-    // both versions of a neighbour so ephemeral shadowing still applies.
-    fn pinned_show_query(&self, id: &str) -> String {
+    // Fetch both versions of one-hop neighbours so ephemeral shadowing
+    // applies. Live reads include the vocabulary gate in the same query.
+    fn show_query(&self, id: &str, current: bool) -> String {
+        let probes = if current {
+            format!("{{ {} }} UNION ", self.vocabulary_query())
+        } else {
+            String::new()
+        };
         let graphs = self.both_graphs();
         let item = vocab::item_iri(id);
         let family = item_family_query(&graphs, &[&item], true);
@@ -133,16 +103,16 @@ impl RemoteBackend {
         }
         let links = links.join(" UNION ");
         let facts = facts.join(" UNION ");
-        format!("SELECT ?g ?s ?p ?o WHERE {{
-            {{ {family} }} UNION {{
+        format!("SELECT ?probe ?g ?s ?p ?o WHERE {{
+            {probes}{{ {family} }} UNION {{
                 {{ SELECT DISTINCT ?s WHERE {{ {{ {links} }} FILTER(isIRI(?s) && !sameTerm(?s, <{item}>)) }} }}
                 {{ {facts} }}
             }}
         }} LIMIT {ROW_CAP}")
     }
 
-    /// Current reads fall back to the full path for archives, linked seeds and large
-    /// families. Never infer a clean vocabulary from missing probe rows.
+    /// Current reads fall back for oversized families. Never infer a clean
+    /// vocabulary from missing probe rows.
     ///
     /// A pinned read ([`RemoteBackend::pin_reads`]) keeps the old-vocabulary
     /// gate on current state, as every other pinned read does, and reads the
@@ -150,17 +120,17 @@ impl RemoteBackend {
     pub(in crate::native) fn simple_show(&self, id: &str, label: &str) -> Result<Option<Snapshot>> {
         if self.read_pin.get().is_some() {
             super::super::refuse_old_vocabulary(label, self)?;
-            let body = json!({"query": self.pinned_show_query(id)}).to_string();
+            let body = json!({"query": self.show_query(id, false)}).to_string();
             let text = self.post("/query", "application/json", &body, false)?;
-            return Ok(decode_show(id, &text, false)?.snapshot);
+            return Ok(decode_show(&text, false)?.snapshot);
         }
-        let body = json!({"query": self.show_query(id)}).to_string();
+        let body = json!({"query": self.show_query(id, true)}).to_string();
         let mut snapshot = None;
         super::super::vocabulary_check(
             label,
             &mut || {
                 let text = self.post("/query", "application/json", &body, false)?;
-                let read = decode_show(id, &text, true)?;
+                let read = decode_show(&text, true)?;
                 snapshot = read.snapshot;
                 Ok(read.legacy)
             },
@@ -231,10 +201,7 @@ mod tests {
     fn simple_show_signed_reuses_audience_and_checks_each_query() {
         let (base, worker) = gateway_tests::server(vec![
             (200, r#"{"store_id":"urn:uuid:show-fixture"}"#),
-            (
-                200,
-                r#"{"results":{"bindings":[{"probe":{"type":"literal","value":"complete"}},{"dependent":{"type":"uri","value":"urn:other"}}]}}"#,
-            ),
+            (200, r#"{"results":{"bindings":[]},"truncated":true}"#),
             (
                 200,
                 r#"{"results":{"bindings":[{"probe":{"type":"literal","value":"complete"}},{"probe":{"type":"literal","value":"eph_legacy"}}]}}"#,

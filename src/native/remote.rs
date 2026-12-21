@@ -3468,32 +3468,39 @@ impl Backend for RemoteBackend {
     }
 
     fn occupied_child_ids(&self, ids: &[String]) -> Result<BTreeSet<String>> {
-        let candidates: BTreeMap<_, _> = ids.iter().map(|id| (vocab::item_iri(id), id)).collect();
-        let subjects = candidates
-            .keys()
-            .map(|s| format!("<{s}>"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let graphs = identity_graphs(&self.graph)
-            .iter()
-            .map(|g| format!("<{g}>"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        // Match the commit guard, including subjects with only partial facts.
-        let query = format!("SELECT DISTINCT ?s WHERE {{ VALUES ?s {{ {subjects} }} VALUES ?g {{ {graphs} }} GRAPH ?g {{ ?s ?p ?o }} }}");
-        self.select(&query, None)?
-            .into_iter()
-            .map(|row| {
-                if let Some(Obj::Iri(s)) = row.get("s") {
-                    if let Some(id) = candidates.get(s) {
-                        return Ok((*id).clone());
-                    }
+        // Keep each request to 96 indexed lookups (16 IDs x six graphs).
+        // VALUES does not constrain Quipu's scan of an unbound triple.
+        // DISTINCT yields at most 16 rows, well below the unmarked row cap.
+        let graphs = identity_graphs(&self.graph);
+        let mut occupied = BTreeSet::new();
+        for batch in ids.chunks(SUBJECTS_PER_READ / graphs.len()) {
+            let candidates: BTreeMap<_, _> =
+                batch.iter().map(|id| (vocab::item_iri(id), id)).collect();
+            // Group by subject to keep the UNION evaluation stack shallow.
+            // As in the commit guard, even a single partial fact counts.
+            let mut branches = Vec::new();
+            for subject in candidates.keys() {
+                let family = graphs
+                    .iter()
+                    .map(|g| format!("{{ GRAPH <{g}> {{ <{subject}> ?p ?o }} }}"))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ");
+                branches.push(format!("{{ BIND(<{subject}> AS ?s) {{ {family} }} }}"));
+            }
+            let query = format!(
+                "SELECT DISTINCT ?s WHERE {{ {} }}",
+                branches.join(" UNION ")
+            );
+            for row in self.select(&query, None)? {
+                let id = match row.get("s") {
+                    Some(Obj::Iri(s)) => candidates.get(s),
+                    _ => None,
                 }
-                Err(SdError::failed(
-                    "child ID reservation is UNKNOWN; no create",
-                ))
-            })
-            .collect()
+                .ok_or_else(|| SdError::failed("child ID reservation is UNKNOWN; no create"))?;
+                occupied.insert((*id).clone());
+            }
+        }
+        Ok(occupied)
     }
 
     fn id_reserved_elsewhere(&self, id: &str) -> Result<bool> {
@@ -4414,6 +4421,7 @@ fn spec_change_ids_query(graphs: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod child_slots;
     mod closed_children;
     use super::*;
 

@@ -559,8 +559,8 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "${APT_TOKEN:-}" ]]; then
-            echo "::error::APT_DISPATCH_TOKEN is required to notify scbrown/apt"
-            exit 1
+            echo "::warning::APT_DISPATCH_TOKEN is unset. Skipping dispatch to scbrown/apt. The next scheduled apt run will pick up the release."
+            exit 0
           fi
           status="$(printf 'Authorization: Bearer %s\n' "$APT_TOKEN" |
             curl --silent --show-error --max-time 30 --header @- \

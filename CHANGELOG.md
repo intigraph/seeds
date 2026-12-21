@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.44.10] - 2026-12-21
+
+### Fixed
+
+- *(release)* Warn and skip apt dispatch when the token is missing (#547) ([47b5b02](https://github.com/scbrown/seeds/commit/47b5b0212b3945a1039feaa02fa0ab8bfa084707))
+
 ## [0.44.9] - 2026-12-21
 
 ### Fixed

@@ -307,7 +307,7 @@ impl RemoteBackend {
 
     // Exact totals need a membership scan. Keep that scan inside the store,
     // and join bodies and incoming edges only after the ordered page cut.
-    fn pinned_page_query(&self, limit: usize) -> String {
+    fn bounded_page_query(&self, limit: usize) -> String {
         let [main, eph] = self.both_graphs();
         let identifier = term::identifier();
         let action = term::work_item();
@@ -394,9 +394,15 @@ impl RemoteBackend {
         )
     }
 
-    fn pinned_page(&self, req: &engine::ListReq, limit: usize) -> Result<engine::Page> {
-        let rows = self.select(&self.pinned_page_query(limit), None)?;
-        let invalid = || SdError::failed("incomplete or malformed pinned list page");
+    fn bounded_page(&self, req: &engine::ListReq, limit: usize) -> Result<engine::Page> {
+        let rows = self.select(&self.bounded_page_query(limit), None)?;
+        let invalid = || {
+            SdError::failed(if self.read_pin.get().is_some() {
+                "incomplete or malformed pinned list page"
+            } else {
+                "incomplete or malformed list page"
+            })
+        };
         if rows.len() >= ROW_CAP {
             return Err(invalid());
         }
@@ -460,8 +466,12 @@ impl RemoteBackend {
     pub(super) fn list_summary(&self, req: &engine::ListReq) -> Result<engine::Page> {
         let q = engine::listing_seed_query(req)?;
         let limit = req.limit.unwrap_or_default();
+        #[cfg(unix)]
+        let direct = self.graph_sets.is_none();
+        #[cfg(not(unix))]
+        let direct = true;
         if (1..=50).contains(&limit)
-            && self.read_pin.get().is_some()
+            && direct
             && req.filter == Filter::default()
             && !req.all
             && !req.deferred
@@ -471,7 +481,7 @@ impl RemoteBackend {
             && req.sort.is_none()
             && !req.skip_dependent_counts
         {
-            return self.pinned_page(req, limit);
+            return self.bounded_page(req, limit);
         }
         // Start from the selective field index alone. Status/default UNION
         // joins can materialize the whole Action class before this restriction.

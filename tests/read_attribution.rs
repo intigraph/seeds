@@ -50,7 +50,7 @@ fn capture(
     temp: &PrivateHome,
     extra: &[(&str, &str)],
     args: &[&str],
-    pinned_reply: Option<String>,
+    data_reply: Option<String>,
 ) -> (std::process::Output, Vec<Request>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -115,9 +115,15 @@ fn capture(
             let reply = if first.starts_with("GET /stats ") {
                 r#"{"store_id":"urn:uuid:fixture"}"#
             } else if first.contains("/query ") {
-                if query.contains("SELECT ?probe WHERE") {
+                if query.starts_with("SELECT ?probe WHERE")
+                    || (data_reply.is_none() && query.contains("SELECT ?probe WHERE"))
+                {
                     r#"{"head":{"vars":["probe"]},"results":{"bindings":[{"probe":{"type":"literal","value":"complete"}}]},"truncated":false}"#
-                } else if let Some(reply) = &pinned_reply {
+                } else if query.contains(&seeds::vocab::archive_graph(
+                    "https://example.test/project/control",
+                )) {
+                    r#"{"results":{"bindings":[]}}"#
+                } else if let Some(reply) = &data_reply {
                     reply.as_str()
                 } else if query.contains("ASK") {
                     r#"{"head":{},"boolean":false,"result":false}"#
@@ -169,10 +175,8 @@ fn probe(extra: &[(&str, &str)]) -> Vec<Headers> {
     let result: Vec<_> = requests.into_iter().map(|r| r.headers).collect();
     assert_eq!(
         result.len(),
-        6,
-        "health and four queries: one combined item-and-comments read replaces the comment \
-         discovery, the facts reads and the ephemeral existence check (aegis-83l); plus ONE \
-         combined board-archive read for an id the live graph lacks (aegis-n0wc.1)"
+        2,
+        "one live family query with vocabulary probes and one archive lookup"
     );
     for headers in &result {
         assert_eq!(headers["x-quipu-client"], "seeds/show");
@@ -245,7 +249,7 @@ fn outer_st_command_crosses_all_actual_cli_requests() {
 }
 
 #[test]
-fn signed_pinned_cli_bounds_all_requests_including_metadata() {
+fn signed_cli_bounds_current_and_pinned_requests_including_metadata() {
     use seeds::vocab::{self, term};
     let home = PrivateHome::new();
     let dir = home.0.join("seeds");
@@ -269,25 +273,42 @@ signing_introducer="urn:fixture:issuer"
 
     let read = |args: &[&str], rows: Vec<Value>, code| {
         let reply = json!({"results":{"bindings": rows}}).to_string();
-        let (out, requests) = capture(&home, &[], args, Some(reply));
-        assert_eq!(
-            out.status.code(),
-            Some(code),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(requests.len(), 3);
-        assert!(requests[0].first.starts_with("GET /stats "));
-        for r in &requests[1..] {
-            assert!(r.first.starts_with("POST /query ") && r.signed);
-        }
-        assert!(requests[1].body["query"]
-            .as_str()
-            .unwrap()
-            .starts_with("SELECT ?probe"));
-        assert!(requests[1].body.get("tx").is_none());
+        let pinned_args = [&["--at", "42"][..], args].concat();
+        let (pinned, requests) = capture(&home, &[], &pinned_args, Some(reply.clone()));
+        let check = |out: &std::process::Output, requests: &[Request], count| {
+            assert_eq!(
+                out.status.code(),
+                Some(code),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(requests.len(), count);
+            assert!(requests[0].first.starts_with("GET /stats "));
+            for r in &requests[1..] {
+                assert!(r.first.starts_with("POST /query ") && r.signed);
+            }
+            assert!(requests[1].body["query"]
+                .as_str()
+                .unwrap()
+                .contains("SELECT ?probe WHERE"));
+            assert!(requests[1].body.get("tx").is_none());
+        };
+        check(&pinned, &requests, 3);
         assert_eq!(requests[2].body["tx"], 42);
-        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+
+        let show = args[0] == "show";
+        let current_reply = if show {
+            let mut live = rows;
+            live.push(json!({"probe":{"type":"literal","value":"complete"}}));
+            json!({"results":{"bindings":live}}).to_string()
+        } else {
+            reply
+        };
+        let (current, requests) = capture(&home, &[], args, Some(current_reply));
+        check(&current, &requests, if show && code == 0 { 2 } else { 3 });
+        assert!(requests.iter().all(|r| r.body.get("tx").is_none()));
+        assert_eq!(current.stdout, pinned.stdout);
+        serde_json::from_slice::<Value>(&current.stdout).unwrap()
     };
     let literal = |value: &str| json!({"type":"literal","value":value});
     let iri = |value: &str| json!({"type":"uri","value":value});
@@ -305,7 +326,7 @@ signing_introducer="urn:fixture:issuer"
             rows.push(row);
         }
     }
-    let page = read(&["--at", "42", "list", "--limit", "3"], rows, 0);
+    let page = read(&["list", "--limit", "3"], rows, 0);
     assert_eq!(page["total"], 4000);
     assert_eq!(page["has_more"], true);
     let issues = page["issues"].as_array().unwrap();
@@ -314,12 +335,8 @@ signing_introducer="urn:fixture:issuer"
         assert_eq!(issue["id"], format!("fixture-{}", i + 1));
         assert_eq!(issue["dependent_count"], 2);
     }
-    let show = read(
-        &["--at", "42", "show", "fixture-1"],
-        facts("fixture-1").to_vec(),
-        0,
-    );
+    let show = read(&["show", "fixture-1"], facts("fixture-1").to_vec(), 0);
     assert_eq!(show[0]["id"], "fixture-1");
-    let missing = read(&["--at", "42", "show", "fixture-9"], vec![], 3);
+    let missing = read(&["show", "fixture-9"], vec![], 3);
     assert_eq!(missing["error"]["code"], "NOT_FOUND");
 }

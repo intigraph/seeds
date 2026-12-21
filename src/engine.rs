@@ -746,11 +746,21 @@ pub struct SeedView {
 /// consumer, and an archived blocker would look open). A pinned read (`--at`)
 /// reads the live graph's history only.
 pub fn show(b: &dyn Backend, ids: &[String], at: Option<u64>) -> Result<Vec<SeedView>> {
-    let mut snap = if scoped(b, at) {
+    let snap = if scoped(b, at) {
         show_scope(b, ids)?
     } else {
         b.snapshot(at)?
     };
+    show_from_snapshot(b, ids, at, snap)
+}
+
+/// Finish a scoped show, including the current archive only for live reads.
+pub(crate) fn show_from_snapshot(
+    b: &dyn Backend,
+    ids: &[String],
+    at: Option<u64>,
+    mut snap: Snapshot,
+) -> Result<Vec<SeedView>> {
     let archived = if at.is_none() {
         with_archived(b, &mut snap, ids)?
     } else {

@@ -829,6 +829,14 @@ enum Fault {
 }
 
 fn faulty_proxy(upstream: &str, fault: Fault) -> String {
+    read_proxy(upstream, fault, None)
+}
+
+fn read_proxy(
+    upstream: &str,
+    fault: Fault,
+    sizes: Option<std::sync::mpsc::Sender<usize>>,
+) -> String {
     use std::io::{Read, Write};
     let upstream = upstream.trim_start_matches("http://").to_string();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -837,6 +845,7 @@ fn faulty_proxy(upstream: &str, fault: Fault) -> String {
         for stream in listener.incoming() {
             let Ok(mut client) = stream else { continue };
             let upstream = upstream.clone();
+            let sizes = sizes.clone();
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 8192];
@@ -907,11 +916,117 @@ fn faulty_proxy(upstream: &str, fault: Fault) -> String {
                 if is_update && fault == Fault::LoseResponse {
                     return; // the write landed; the answer never arrives
                 }
+                if let Some(sizes) = sizes {
+                    sizes.send(resp.len()).unwrap();
+                }
                 let _ = client.write_all(&resp);
             });
         }
     });
     format!("http://{addr}")
+}
+
+#[test]
+fn ordinary_remote_reads_bound_requests_and_bytes_as_the_board_grows() {
+    use seeds::vocab::{item_iri, term};
+    let mut env = Env::new("bounded-reads");
+    let Some(url) = env.start_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER");
+        return;
+    };
+    let work = env.dir("work");
+    let graph = "urn:fixture:board";
+    let (send, sizes) = std::sync::mpsc::channel();
+    let proxy = read_proxy(&url, Fault::BadGateway, Some(send));
+    let mut baseline = [0; 3];
+    for (start, end) in [(0, 5), (5, 505)] {
+        let mut triples = String::new();
+        for i in start..end {
+            let id = format!("issue-{i:04}");
+            triples += &format!(
+                r#"<{}> a <{}> ; <{}> "{id}" ; <{}> "{}" ."#,
+                item_iri(&id),
+                term::work_item(),
+                term::identifier(),
+                term::name(),
+                "x".repeat(128)
+            );
+        }
+        if start == 0 {
+            triples += &format!(
+                "<{}> <{}> <{}> .",
+                item_iri("issue-0001"),
+                term::blocked_on(),
+                item_iri("issue-0000")
+            );
+        }
+        ureq::post(&format!("{url}/update"))
+            .set("Content-Type", "application/sparql-update")
+            .send_string(&format!(
+                "INSERT DATA {{ GRAPH <{graph}> {{ {triples} }} }}"
+            ))
+            .unwrap();
+        let log: Value = serde_json::from_str(
+            &ureq::get(&format!("{url}/transactions"))
+                .call()
+                .unwrap()
+                .into_string()
+                .unwrap(),
+        )
+        .unwrap();
+        let pin = log["transactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_u64())
+            .max()
+            .unwrap()
+            .to_string();
+        for (index, args) in [
+            &["list", "--limit", "3"][..],
+            &["show", "issue-0000"],
+            &["show", "missing"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let run = |base: &str, extra: &[&str]| {
+                env.sd(
+                    &work,
+                    &[&["--json"][..], extra, args].concat(),
+                    &[("SEEDS_QUIPU_URL", base), ("SEEDS_GRAPH", graph)],
+                )
+            };
+            let expected = run(&url, &["--at", &pin]);
+            let actual = run(&proxy, &[]);
+            assert_eq!(
+                actual.status.code(),
+                Some(if index == 2 { 3 } else { 0 }),
+                "{}",
+                String::from_utf8_lossy(&actual.stderr)
+            );
+            assert_eq!(actual.status.code(), expected.status.code());
+            assert_eq!(actual.stdout, expected.stdout);
+            if index == 0 {
+                let page: Value = serde_json::from_slice(&actual.stdout).unwrap();
+                assert_eq!(page["total"], end);
+                assert_eq!(page["issues"][0]["dependent_count"], 1);
+            }
+            // Count all HTTP responses, leaving one slot for signed store discovery.
+            let responses: Vec<_> = sizes.try_iter().collect();
+            assert!(
+                (1..=2).contains(&responses.len()),
+                "{args:?}: {responses:?}"
+            );
+            let bytes: usize = responses.iter().sum();
+            assert!(bytes < 32_768);
+            if start == 0 {
+                baseline[index] = bytes;
+            } else {
+                assert!(bytes <= baseline[index] + 256, "{args:?}: {bytes}");
+            }
+        }
+    }
 }
 
 #[test]

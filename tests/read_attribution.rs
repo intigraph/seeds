@@ -8,12 +8,13 @@
 #[path = "../src/native/test_tcp.rs"]
 mod test_tcp;
 
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::Command;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc,
 };
 use std::time::Duration;
 
@@ -38,15 +39,26 @@ impl Drop for PrivateHome {
     }
 }
 
-fn probe(extra: &[(&str, &str)]) -> Vec<Headers> {
+struct Request {
+    first: String,
+    headers: Headers,
+    signed: bool,
+    body: Value,
+}
+
+fn capture(
+    temp: &PrivateHome,
+    extra: &[(&str, &str)],
+    args: &[&str],
+    pinned_reply: Option<String>,
+) -> (std::process::Output, Vec<Request>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let log = seen.clone();
     let done = Arc::new(AtomicBool::new(false));
     let stop = done.clone();
     let server = std::thread::spawn(move || {
+        let mut log = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             let Some((stream, _)) = test_tcp::accept_until(
                 &listener,
@@ -63,6 +75,7 @@ fn probe(extra: &[(&str, &str)]) -> Vec<Headers> {
             let mut first = String::new();
             reader.read_line(&mut first).unwrap();
             let mut headers = BTreeMap::new();
+            let mut signed = false;
             let mut length = 0;
             loop {
                 let mut line = String::new();
@@ -74,6 +87,7 @@ fn probe(extra: &[(&str, &str)]) -> Vec<Headers> {
                     if key == "content-length" {
                         length = value.trim().parse::<usize>().unwrap();
                     }
+                    signed |= key == "x-quipu-attestation" && !value.trim().is_empty();
                     // Never collect credentials or arbitrary headers.
                     if [
                         "x-quipu-client",
@@ -92,11 +106,20 @@ fn probe(extra: &[(&str, &str)]) -> Vec<Headers> {
             assert!(length <= 1024 * 1024);
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
-            log.lock().unwrap().push(headers);
-            let reply = if first.contains("/query ") {
-                if String::from_utf8_lossy(&body).contains("SELECT ?probe WHERE") {
+            let body: Value = if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&body).unwrap()
+            };
+            let query = body["query"].as_str().unwrap_or_default();
+            let reply = if first.starts_with("GET /stats ") {
+                r#"{"store_id":"urn:uuid:fixture"}"#
+            } else if first.contains("/query ") {
+                if query.contains("SELECT ?probe WHERE") {
                     r#"{"head":{"vars":["probe"]},"results":{"bindings":[{"probe":{"type":"literal","value":"complete"}}]},"truncated":false}"#
-                } else if String::from_utf8_lossy(&body).contains("ASK") {
+                } else if let Some(reply) = &pinned_reply {
+                    reply.as_str()
+                } else if query.contains("ASK") {
                     r#"{"head":{},"boolean":false,"result":false}"#
                 } else {
                     r#"{"head":{"vars":[]},"results":{"bindings":[]},"rows":[],"count":0,"truncated":false}"#
@@ -104,34 +127,46 @@ fn probe(extra: &[(&str, &str)]) -> Vec<Headers> {
             } else {
                 r#"{"status":"ok","graphs":[]}"#
             };
+            log.push(Request {
+                first,
+                headers,
+                signed,
+                body,
+            });
             write!(reader.into_inner(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
         }
+        log
     });
-    let temp = PrivateHome::new();
     let mut command = Command::new(env!("CARGO_BIN_EXE_sd"));
     command
         .env_clear()
+        .current_dir(&temp.0)
         .env("HOME", &temp.0)
         .env("XDG_CONFIG_HOME", &temp.0);
-    command.envs(extra.iter().copied()).args([
-        "--quipu",
-        &url,
-        "--graph",
-        "https://example.test/project/control",
-        "show",
-        "fixture-1",
-        "--json",
-    ]);
+    command
+        .envs(extra.iter().copied())
+        .args([
+            "--quipu",
+            &url,
+            "--graph",
+            "https://example.test/project/control",
+            "--json",
+        ])
+        .args(args);
     let result = command.output().unwrap();
     done.store(true, Ordering::Relaxed);
-    server.join().unwrap();
+    (result, server.join().unwrap())
+}
+
+fn probe(extra: &[(&str, &str)]) -> Vec<Headers> {
+    let (result, requests) = capture(&PrivateHome::new(), extra, &["show", "fixture-1"], None);
     assert_eq!(
         result.status.code(),
         Some(3),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    let result = seen.lock().unwrap().clone();
+    let result: Vec<_> = requests.into_iter().map(|r| r.headers).collect();
     assert_eq!(
         result.len(),
         6,
@@ -207,4 +242,84 @@ fn outer_st_command_crosses_all_actual_cli_requests() {
         assert_eq!(headers["x-quipu-operation"], "ready");
         assert!(!headers.contains_key("x-quipu-agent"));
     }
+}
+
+#[test]
+fn signed_pinned_cli_bounds_all_requests_including_metadata() {
+    use seeds::vocab::{self, term};
+    let home = PrivateHome::new();
+    let dir = home.0.join("seeds");
+    std::fs::create_dir(&dir).unwrap();
+    let key = dir.join("fixture.key");
+    std::fs::write(&key, "5b".repeat(32)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::write(
+        dir.join("config.toml"),
+        r#"[quipu]
+signing_key_file="fixture.key"
+signing_session="fixture-session"
+signing_introducer="urn:fixture:issuer"
+"#,
+    )
+    .unwrap();
+
+    let read = |args: &[&str], rows: Vec<Value>, code| {
+        let reply = json!({"results":{"bindings": rows}}).to_string();
+        let (out, requests) = capture(&home, &[], args, Some(reply));
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].first.starts_with("GET /stats "));
+        for r in &requests[1..] {
+            assert!(r.first.starts_with("POST /query ") && r.signed);
+        }
+        assert!(requests[1].body["query"]
+            .as_str()
+            .unwrap()
+            .starts_with("SELECT ?probe"));
+        assert!(requests[1].body.get("tx").is_none());
+        assert_eq!(requests[2].body["tx"], 42);
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let literal = |value: &str| json!({"type":"literal","value":value});
+    let iri = |value: &str| json!({"type":"uri","value":value});
+    let facts = |id: &str| {
+        [
+            (vocab::RDF_TYPE.to_string(), iri(&term::work_item())),
+            (term::identifier(), literal(id)),
+        ]
+        .map(|(p, o)| json!({"s":iri(&vocab::item_iri(id)), "g":literal("0"), "p":iri(&p), "o":o}))
+    };
+    let mut rows = vec![json!({"total":literal("4000")})];
+    for id in ["fixture-3", "fixture-1", "fixture-2"] {
+        for mut row in facts(id) {
+            row["n"] = literal("2");
+            rows.push(row);
+        }
+    }
+    let page = read(&["--at", "42", "list", "--limit", "3"], rows, 0);
+    assert_eq!(page["total"], 4000);
+    assert_eq!(page["has_more"], true);
+    let issues = page["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 3);
+    for (i, issue) in issues.iter().enumerate() {
+        assert_eq!(issue["id"], format!("fixture-{}", i + 1));
+        assert_eq!(issue["dependent_count"], 2);
+    }
+    let show = read(
+        &["--at", "42", "show", "fixture-1"],
+        facts("fixture-1").to_vec(),
+        0,
+    );
+    assert_eq!(show[0]["id"], "fixture-1");
+    let missing = read(&["--at", "42", "show", "fixture-9"], vec![], 3);
+    assert_eq!(missing["error"]["code"], "NOT_FOUND");
 }

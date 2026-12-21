@@ -38,15 +38,21 @@ class AptDispatch(unittest.TestCase):
         )
         self.assertEqual(result.stderr.count("called"), int(bool(token)))
         self.assertNotIn("test-only", result.stdout + result.stderr)
-        return result.returncode
+        return result
+
+    def test_missing_token_warns_and_skips_dispatch(self):
+        result = self.dispatch(token="")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("::warning::APT_DISPATCH_TOKEN", result.stdout)
+        self.assertIn("scheduled", result.stdout)
+        self.assertNotIn("::error::", result.stdout + result.stderr)
 
     def test_requires_acknowledgement(self):
-        self.assertEqual(self.dispatch(), 0)
-        self.assertNotEqual(self.dispatch(token=""), 0)
-        self.assertNotEqual(self.dispatch(rc=28), 0)
+        self.assertEqual(self.dispatch().returncode, 0)
+        self.assertNotEqual(self.dispatch(rc=28).returncode, 0)
         for status in ("200", "302", "403", "500"):
             with self.subTest(status=status):
-                self.assertNotEqual(self.dispatch(status), 0)
+                self.assertNotEqual(self.dispatch(status).returncode, 0)
 
 
 if __name__ == "__main__":

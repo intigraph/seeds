@@ -10,7 +10,8 @@ sd dep add example-2 --blocker 'Approval decision' --blocker-graph urn:example:d
 sd dep add example-3 --blocker urn:example:service --blocker-graph urn:example:operations --ask 'ASK { <urn:example:service> <urn:example:healthy> true }'
 ```
 
-Exact labels and graph discovery must be unambiguous. If a node occurs in
+Automatic discovery checks ROOT and up to 16 named graphs. If there are more,
+if the target is absent, or if a node occurs in
 several graphs, declare `--blocker-graph`. The stored graph is pinned; later
 reconciliation does not silently switch datasets. Without `--done-when` or
 `--ask`, supported exact types select closed (Action/WorkItem), merged (PR),

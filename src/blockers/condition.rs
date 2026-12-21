@@ -38,39 +38,80 @@ pub fn observe(backend: &dyn Backend, blocker: &Blocker, at: Option<u64>) -> Sta
     }
 }
 
+// An empty graph pattern enumerates names without matching any graph's
+// triples. The extra row detects overflow before issuing any data probes.
+const MAX_NAMED_GRAPHS: usize = 16;
+
+fn bindings(response: &serde_json::Value) -> Result<&[serde_json::Value]> {
+    if response.get("error").is_some() || cut_short(response) {
+        return Err(SdError::refused("blocker lookup is incomplete"));
+    }
+    response["results"]["bindings"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| SdError::refused("blocker lookup is unreadable"))
+}
+
+fn iri_binding(node: &serde_json::Value) -> Result<String> {
+    let iri = node["value"]
+        .as_str()
+        .filter(|_| node["type"] == "uri")
+        .ok_or_else(|| SdError::refused("expected a blocker IRI binding"))?;
+    validate_iri(iri)?;
+    Ok(iri.into())
+}
+
+fn scopes(backend: &dyn Backend, graph: Option<&str>) -> Result<Vec<Option<String>>> {
+    if let Some(graph) = graph {
+        validate_iri(graph)?;
+        return Ok(vec![Some(graph.into())]);
+    }
+    let query = format!(
+        "SELECT ?graph WHERE {{ GRAPH ?graph {{}} }} LIMIT {}",
+        MAX_NAMED_GRAPHS + 1
+    );
+    let response = backend.blocker_query(&query, None, None)?;
+    let rows = bindings(&response)?;
+    if rows.len() > MAX_NAMED_GRAPHS {
+        return Err(SdError::refused(
+            "too many graphs for blocker discovery; declare --blocker-graph",
+        ));
+    }
+    let mut scopes = vec![None]; // ROOT
+    for row in rows {
+        let graph = Some(iri_binding(&row["graph"])?);
+        if scopes.contains(&graph) {
+            return Err(SdError::refused("duplicate graph in blocker discovery"));
+        }
+        scopes.push(graph);
+    }
+    Ok(scopes)
+}
+
 /// An exact-name lookup; ambiguous or incomplete results refuse resolution.
 pub fn resolve_name(backend: &dyn Backend, name: &str, graph: Option<&str>) -> Result<String> {
     if validate_iri(name).is_ok() {
         return Ok(name.into());
     }
     let text = crate::validate::escape_literal(name);
-    let pattern = format!("?node <http://www.w3.org/2000/01/rdf-schema#label> \"{text}\"");
-    let query = if graph.is_some() {
-        format!("SELECT DISTINCT ?node WHERE {{ {pattern} }} LIMIT 2")
-    } else {
-        format!("SELECT DISTINCT ?node WHERE {{ {{ {pattern} }} UNION {{ GRAPH ?g {{ {pattern} }} }} }} LIMIT 2")
+    let query = format!(
+        "SELECT ?node WHERE {{ ?node <{}> \"{text}\" }} LIMIT 2",
+        vocab::RDFS_LABEL
+    );
+    let mut found = None;
+    let ambiguous = || {
+        SdError::usage("blocker name is absent or ambiguous; use its exact IRI and --blocker-graph")
     };
-    let response = backend.blocker_query(&query, graph, None)?;
-    if cut_short(&response) {
-        return Err(SdError::refused("blocker name lookup is incomplete"));
+    for scope in scopes(backend, graph)? {
+        let response = backend.blocker_query(&query, scope.as_deref(), None)?;
+        for row in bindings(&response)? {
+            if found.is_some() {
+                return Err(ambiguous());
+            }
+            found = Some(iri_binding(&row["node"])?);
+        }
     }
-    let rows = response["results"]["bindings"]
-        .as_array()
-        .ok_or_else(|| SdError::refused("blocker name lookup is unreadable"))?;
-    if rows.len() != 1 {
-        return Err(SdError::usage(
-            "blocker name is absent or ambiguous; use its exact IRI and --blocker-graph",
-        ));
-    }
-    let node = &rows[0]["node"];
-    if node["type"] != "uri" {
-        return Err(SdError::refused("blocker name did not resolve to an IRI"));
-    }
-    let iri = node["value"]
-        .as_str()
-        .ok_or_else(|| SdError::refused("blocker name binding is missing"))?;
-    validate_iri(iri)?;
-    Ok(iri.into())
+    found.ok_or_else(ambiguous)
 }
 
 /// Resolve a default from an exact governed type. Unknown types require an
@@ -79,10 +120,8 @@ pub fn default_kind(backend: &dyn Backend, iri: &str, graph: Option<&str>) -> Re
     validate_iri(iri)?;
     let query = format!("SELECT ?type WHERE {{ <{iri}> a ?type }} LIMIT 64");
     let response = backend.blocker_query(&query, graph, None)?;
-    let rows = response["results"]["bindings"]
-        .as_array()
-        .ok_or_else(|| SdError::refused("blocker typing is unreadable"))?;
-    if rows.len() >= 64 || cut_short(&response) {
+    let rows = bindings(&response)?;
+    if rows.len() >= 64 {
         return Err(SdError::refused("blocker typing is incomplete"));
     }
     let mut kinds = std::collections::BTreeSet::new();
@@ -125,38 +164,25 @@ pub fn default_kind(backend: &dyn Backend, iri: &str, graph: Option<&str>) -> Re
 /// the author to declare the dataset instead of combining unrelated states.
 pub fn discover_graph(backend: &dyn Backend, iri: &str) -> Result<Option<String>> {
     validate_iri(iri)?;
-    let root = backend.blocker_query(&format!("ASK {{ <{iri}> ?p ?o }}"), None, None)?;
-    let root_exists = root
-        .get("boolean")
-        .or_else(|| root.get("result"))
-        .and_then(serde_json::Value::as_bool)
-        .ok_or_else(|| SdError::refused("ROOT blocker discovery is unreadable"))?;
-    let result = backend.blocker_query(
-        &format!("SELECT DISTINCT ?graph WHERE {{ GRAPH ?graph {{ <{iri}> ?p ?o }} }} LIMIT 2"),
-        None,
-        None,
-    )?;
-    let rows = result["results"]["bindings"]
-        .as_array()
-        .ok_or_else(|| SdError::refused("named blocker discovery is unreadable"))?;
-    if rows.len() > 1 || (root_exists && !rows.is_empty()) || cut_short(&result) {
-        return Err(SdError::refused(
-            "blocker occurs in multiple graphs; declare --blocker-graph",
-        ));
-    }
-    match rows.first() {
-        None => Ok(None),
-        Some(row) => {
-            if row["graph"]["type"] != "uri" {
-                return Err(SdError::refused("blocker graph is not an IRI"));
-            }
-            let graph = row["graph"]["value"]
-                .as_str()
-                .ok_or_else(|| SdError::refused("blocker graph missing"))?;
-            validate_iri(graph)?;
-            Ok(Some(graph.into()))
+    let query = format!("ASK {{ <{iri}> ?p ?o }}");
+    let mut found = None;
+    for scope in scopes(backend, None)? {
+        let response = backend.blocker_query(&query, scope.as_deref(), None)?;
+        if cut_short(&response) || response.get("error").is_some() {
+            return Err(SdError::refused("blocker discovery is incomplete"));
+        }
+        let exists = response
+            .get("boolean")
+            .or_else(|| response.get("result"))
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| SdError::refused("blocker discovery is unreadable"))?;
+        if exists && found.replace(scope).is_some() {
+            return Err(SdError::refused(
+                "blocker occurs in multiple graphs; declare --blocker-graph",
+            ));
         }
     }
+    found.ok_or_else(|| SdError::refused("blocker graph unknown; declare --blocker-graph"))
 }
 
 /// Generate the declared read condition; a closed unmerged PR is not merged.

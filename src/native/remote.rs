@@ -4421,6 +4421,7 @@ fn spec_change_ids_query(graphs: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod blocker_lookup;
     mod child_slots;
     mod closed_children;
     use super::*;

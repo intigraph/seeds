@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.44.8] - 2026-12-21
+
+### Testing
+
+- *(remote)* Count all signed pinned CLI requests for list and show (#542) ([4d0464f](https://github.com/scbrown/seeds/commit/4d0464f303e3053eae77b37e0ac87ebb94493182))
+
+### Perf
+
+- *(remote)* Bound current list pages and exact show reads (#544) ([e0f52df](https://github.com/scbrown/seeds/commit/e0f52df7f9c8f5370b2056b5a77beabc53a30f10))
+
 ## [0.44.7] - 2026-12-20
 
 ### Testing

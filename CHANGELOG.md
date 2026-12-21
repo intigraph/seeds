@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.44.9] - 2026-12-21
+
+### Fixed
+
+- *(remote)* Bound child ID lookups across identity graphs (#545) ([42645ef](https://github.com/scbrown/seeds/commit/42645ef9b8c449d6f66f5a1adaadcd19e5102a55))
+
 ## [0.44.8] - 2026-12-21
 
 ### Testing

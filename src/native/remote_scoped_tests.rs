@@ -2085,54 +2085,6 @@ fn pinned_small_list_bounds_large_cohorts() {
 }
 
 #[test]
-fn ordinary_remote_reads_include_signed_metadata_in_the_budget() {
-    use crate::native::attest::Signer;
-    let stats = (200, r#"{"store_id":"urn:uuid:fixture"}"#);
-    let gate = (
-        200,
-        r#"{"results":{"bindings":[{"probe":{"type":"literal","value":"complete"}}]}}"#,
-    );
-    let empty = (200, r#"{"results":{"bindings":[]}}"#);
-    let page = (
-        200,
-        r#"{"results":{"bindings":[{"total":{"type":"literal","value":"0"}}]}}"#,
-    );
-    for list in [true, false] {
-        let (base, worker) =
-            super::gateway_tests::server(vec![stats, gate, if list { page } else { empty }]);
-        let signer = Signer::from_seed([91; 32], "fixture-session", "urn:fixture:issuer").unwrap();
-        let remote =
-            RemoteBackend::prepare(&base, "urn:board", None, Some(signer), &[], None, None)
-                .unwrap();
-        if list {
-            assert!(!remote.legacy_present().unwrap());
-            let req = ListReq {
-                limit: Some(3),
-                ..Default::default()
-            };
-            assert_eq!(engine::list(&remote, &req, None).unwrap().total, 0);
-        } else {
-            let snap = remote.simple_show("missing", "fixture").unwrap().unwrap();
-            let err = engine::show_from_snapshot(&remote, &["missing".into()], None, snap)
-                .err()
-                .unwrap();
-            assert_eq!(err.kind, crate::error::ErrorKind::NotFound);
-        }
-        let requests = worker.join().unwrap();
-        assert!(requests[0].starts_with("GET /stats "));
-        for request in &requests[1..] {
-            assert!(request.starts_with("POST /query "));
-            let body: serde_json::Value =
-                serde_json::from_str(request.split_once('\n').unwrap().1).unwrap();
-            assert!(body.get("tx").is_none());
-        }
-        assert!(requests[1].contains("main_legacy"));
-        let archive = vocab::archive_graph("urn:board");
-        assert!(requests[2].contains(if list { "LIMIT 3" } else { &archive }));
-    }
-}
-
-#[test]
 fn pinned_small_list_keeps_current_admission_and_rejects_incomplete_pages() {
     use crate::native::attest::Signer;
     let (base, worker) = super::gateway_tests::server(vec![

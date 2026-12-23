@@ -881,9 +881,32 @@ fn result_envelope_before_write_transport_failure_is_not_a_commit() {
     assert!(!sb.work().join(".seeds/seeds.db").exists());
 }
 
+// A larger show query can span several reads. Closing with unread bytes
+// can reset the connection and mask the response the test is exercising.
+fn drain_http_request(stream: &std::net::TcpStream) {
+    use std::io::{BufRead, BufReader, Read};
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let mut length = 0;
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = n.trim().parse::<usize>().unwrap();
+        }
+    }
+    reader.read_exact(&mut vec![0; length]).unwrap();
+}
+
 #[test]
 fn result_envelope_http_status_has_no_private_response_body() {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
     for (status, category) in [(401, "AUTH"), (403, "POLICY"), (408, "TIMEOUT")] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -896,8 +919,7 @@ fn result_envelope_http_status_has_no_private_response_body() {
             )
             .unwrap()
             .unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf).unwrap();
+            drain_http_request(&stream);
             let body = "Bearer private-response-body";
             write!(stream,"HTTP/1.1 {status} Failure\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         });
@@ -942,40 +964,22 @@ fn result_envelope_http_status_has_no_private_response_body() {
 // value that is not an xsd:date or xsd:dateTime is refused, never coerced.
 #[test]
 fn result_envelope_malformed_remote_read_stays_failed() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::Write;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let thread = std::thread::spawn(move || {
         // A simple `show` is one POST /query: no health or stats preflight.
         for reply in ["private malformed response"] {
-            let (stream, _) = test_tcp::accept_until(
+            let (mut stream, _) = test_tcp::accept_until(
                 &listener,
                 std::time::Instant::now() + std::time::Duration::from_secs(30),
                 || false,
             )
             .unwrap()
             .unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                .unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let mut length = 0;
-            loop {
-                line.clear();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = n.trim().parse::<usize>().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
+            drain_http_request(&stream);
             write!(
-                reader.get_mut(),
+                stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
             )

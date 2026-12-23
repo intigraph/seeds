@@ -200,7 +200,7 @@ fn ready_selection_excludes_reservations_after_a_signed_update() {
     static QUERIES: AtomicUsize = AtomicUsize::new(0);
     let mut f = Fixture::new();
     f.prove(1, 3);
-    let select = |f: &mut Fixture, now| {
+    let select = |f: &mut Fixture, now, queries| {
         let (ids, _, _) = f
             .board
             .read(now, MAX_FRESH_MS, |backend, _| {
@@ -212,10 +212,10 @@ fn ready_selection_excludes_reservations_after_a_signed_update() {
                 backend.ready_ids(None)
             })
             .unwrap();
-        assert!(QUERIES.swap(0, Ordering::Relaxed) > 0);
+        assert_eq!(QUERIES.swap(0, Ordering::Relaxed), queries);
         assert_eq!(ids, [f.id.clone()]);
     };
-    select(&mut f, 4);
+    select(&mut f, 4, 1);
     let reserved = engine::create(
         &mut f.source,
         &context(),
@@ -241,8 +241,8 @@ fn ready_selection_excludes_reservations_after_a_signed_update() {
     .id;
     engine::dep_add(&mut f.source, &context(), &waiting, &reserved, "blocks").unwrap();
     f.prove(2, 1503);
-    select(&mut f, 1504);
-    select(&mut f, 1505);
+    select(&mut f, 1504, 1);
+    select(&mut f, 1505, 0);
 }
 
 #[test]
@@ -477,7 +477,12 @@ fn large_signed_replica_read_latency() {
                     Ok(ids)
                 })
                 .unwrap();
+            let started = Instant::now();
             assert_eq!(ids, f.source.ready_ids(None).unwrap());
+            eprintln!(
+                "direct ready ids only: {} ms",
+                started.elapsed().as_millis()
+            );
         }
         let args = ["sd", "--format", format, command, "--limit", "5"];
         let mut request = f.request(&args);

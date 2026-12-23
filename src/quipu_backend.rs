@@ -1205,6 +1205,17 @@ impl Backend for QuipuBackend {
         self.snapshot_of(&subjects)
     }
 
+    fn haul_member_edges(&self, hauls: &[String]) -> Result<BTreeSet<(String, String)>> {
+        let mut edges = BTreeSet::new();
+        for id in hauls {
+            let pattern = format!("?s <{}> <{}>", term::in_haul(), vocab::item_iri(id));
+            for subject in self.subjects_matching(&self.graph_iri, &pattern)? {
+                edges.insert((subject, id.clone()));
+            }
+        }
+        Ok(edges)
+    }
+
     fn claims_of(&self, id: &str) -> Result<Vec<(u64, crate::backend::Claims)>> {
         let result = query_temporal(
             &self.store,

@@ -755,6 +755,19 @@ pub trait Backend {
         self.snapshot(None)
     }
 
+    /// Every (member subject IRI, haul id) edge in the project graph on one of
+    /// `hauls`, read without hydrating the members, so a caller can prove a
+    /// hydrated membership complete. A partial answer is an error. The default
+    /// refuses: a backend must never pass off an unproven set.
+    fn haul_member_edges(
+        &self,
+        _hauls: &[String],
+    ) -> Result<std::collections::BTreeSet<(String, String)>> {
+        Err(crate::error::SdError::refused(
+            "this store cannot prove haul membership complete",
+        ))
+    }
+
     /// Counts of incoming typed edges without hydrating their source bodies.
     fn dependent_counts(
         &self,

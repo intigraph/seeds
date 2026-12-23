@@ -139,6 +139,10 @@ fn valid_text(text: &str, limit: usize) -> bool {
     !text.trim().is_empty() && text.len() <= limit && !text.chars().any(char::is_control)
 }
 
+pub(super) fn can_start(group: &Haul) -> bool {
+    group.state == State::Ready && group.job.is_none()
+}
+
 pub fn start(b: &mut dyn Backend, ctx: &Ctx, id: &str, job: &str) -> Result<Haul> {
     if !valid_text(job, 256) {
         return Err(SdError::usage("expected a job name of 1 to 256 bytes"));
@@ -151,7 +155,7 @@ pub fn start(b: &mut dyn Backend, ctx: &Ctx, id: &str, job: &str) -> Result<Haul
     if group.state == State::Running && group.job.as_deref() == Some(job) {
         return Ok(group);
     }
-    if group.state != State::Ready || group.job.is_some() {
+    if !can_start(&group) {
         return Err(SdError::refused("haul is not ready"));
     }
     validate(b, &group, &entries)?;

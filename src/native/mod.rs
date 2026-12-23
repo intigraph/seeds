@@ -2136,6 +2136,9 @@ fn run_connected_inner(
     if let Command::Unarchive(a) = &cli.command {
         return archive_cli::unarchive(cli.wants_json(), ctx, remote, a);
     }
+    if matches!(&cli.command, Command::Ready(a) if a.hauls) {
+        remote.pin_haul_reads(cli.legacy_tx())?;
+    }
     // A pinned show or list reads only what it prints, as of its pin, instead
     // of every fact of both graphs (about 40 queries on a large board).
     if let (Some(at), Command::Show(_) | Command::List(_)) = (cli.legacy_tx(), &cli.command) {
@@ -3406,7 +3409,11 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                 include_deferred: a.include_deferred,
                 recursive: a.recursive || a.epic.is_some(),
             };
-            let p = engine::ready(b, ctx, &req, at)?;
+            let (p, bound) = if a.hauls {
+                engine::ready_hauls(b, ctx, &req, at)?
+            } else {
+                (engine::ready(b, ctx, &req, at)?, Default::default())
+            };
             let mut warnings = vec![];
             if p.has_more {
                 warnings.push(format!(
@@ -3416,7 +3423,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                 ));
             }
             let mut text = output::page_text(&p, "ready");
-            if !json && req.filter.issue_type.is_none() {
+            if !json && !a.hauls && req.filter.issue_type.is_none() {
                 // The footer is advisory: a failed count warns and never fails the listing.
                 match engine::hidden_kind_count(b, &engine::HiddenKindReq::Ready(req.clone(), ctx.now.clone()), at) {
                     Ok(n) if n > 0 => text.push_str(&format!("\n{n} asks/ops hidden (-t ask to show)")),
@@ -3425,6 +3432,11 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                 }
             }
             let mut rows = output::seeds_json(&p.issues);
+            for (row, seed) in rows.as_array_mut().into_iter().flatten().zip(&p.issues) {
+                if let Some(members) = bound.get(&seed.id) {
+                    row["bound_members"] = output::seeds_json(members);
+                }
+            }
             if p.directive_partial {
                 warnings.push(
                     "ready: directive ordering is PARTIAL: typed operator Directive links are \

@@ -4926,3 +4926,86 @@ fn haul_commands_share_plan_and_preserve_order() {
         assert!(text.contains(part), "{text}");
     }
 }
+
+#[test]
+fn ready_hauls_bind_before_filtering_and_paging() {
+    let sb = Sandbox::new("ready-hauls");
+    let make = |title: &str, p: &str| {
+        sb.json(&["create", title, "-l", "repo:example/project", "-p", p])["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let loose = make("loose", "1");
+    let a = make("head", "1");
+    let b = make("tail", "2");
+    sb.ok(&["update", &a, "--rank", "-2"]);
+    sb.ok(&["update", &b, "--add-label", "tail"]);
+    let group = sb.json(&["haul", "create", "Group", &a, &b]);
+    let id = group["id"].as_str().unwrap();
+    let ordinary = sb.json(&["ready"]);
+    assert_eq!(ordinary.as_array().unwrap().len(), 3);
+    assert_eq!(sb.json(&["ready", "-t", "haul"]), serde_json::json!([]));
+    let rows = sb.json(&["ready", "--hauls"]);
+    assert_eq!(rows, sb.json(&["ready", "--hauls"]));
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[1]["id"], loose);
+    assert_eq!(rows[1], ordinary[1]);
+    let row = &rows[0];
+    assert_eq!(row["id"], id);
+    assert_eq!(row["revision"], 1);
+    assert_eq!(row["issue_type"], "haul");
+    assert_eq!(row["priority"], 1);
+    assert_eq!(row["rank"], "-2");
+    assert_eq!(row["labels"], serde_json::json!(["repo:example/project"]));
+    assert_eq!(
+        row["bound_members"],
+        serde_json::json!([ordinary[0], ordinary[2]])
+    );
+    for args in [["--limit", "1"], ["-t", "haul"]] {
+        assert_eq!(
+            sb.json(&["ready", "--hauls", args[0], args[1]]),
+            serde_json::json!([row])
+        );
+    }
+    assert_eq!(
+        sb.json(&["ready", "--hauls", "-l", "tail"]),
+        serde_json::json!([])
+    );
+    assert_eq!(
+        sb.json(&["ready", "--hauls", "-t", "task", "--limit", "1"]),
+        serde_json::json!([ordinary[1]])
+    );
+    sb.ok(&["update", &b, "--title", "updated"]);
+    let replay = sb.json(&["ready", "--hauls"]);
+    assert_eq!(replay[0]["revision"], row["revision"]);
+    assert_ne!(
+        replay[0]["bound_members"][1]["revision"],
+        row["bound_members"][1]["revision"]
+    );
+}
+
+#[test]
+fn ready_hauls_reserve_members_without_a_repository_until_closed() {
+    let sb = Sandbox::new("ready-hauls-close");
+    let loose = sb.json(&["create", "Loose"]);
+    let a = sb.json(&["create", "Head", "-l", "repo:example/project"]);
+    let b = sb.json(&["create", "Tail", "-l", "repo:example/project"]);
+    let group = sb.json(&[
+        "haul",
+        "create",
+        "Group",
+        a["id"].as_str().unwrap(),
+        b["id"].as_str().unwrap(),
+    ]);
+    let id = group["id"].as_str().unwrap();
+    sb.ok(&["label", "remove", id, "repo:example/project"]);
+    let rows = sb.json(&["ready", "--hauls"]);
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["id"], loose["id"]);
+
+    sb.ok(&["close", id]);
+    let ordinary = sb.json(&["ready"]);
+    assert_eq!(ordinary.as_array().unwrap().len(), 3);
+    assert_eq!(sb.json(&["ready", "--hauls"]), ordinary);
+}

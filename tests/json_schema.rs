@@ -428,6 +428,22 @@ fn real_output_conforms_to_the_published_schemas() {
     for row in st.json(&["ready"]).as_array().unwrap() {
         check(row, "ready-issue");
     }
+    let head = st.json(&["create", "Head", "-l", "repo:example/project"]);
+    let tail = st.json(&["create", "Tail", "-l", "repo:example/project"]);
+    let haul = st.json(&[
+        "haul",
+        "create",
+        "Group",
+        head["id"].as_str().unwrap(),
+        tail["id"].as_str().unwrap(),
+    ]);
+    let rows = st.json(&["ready", "--hauls", "-t", "haul"]);
+    assert_eq!(rows[0]["id"], haul["id"]);
+    assert_eq!(keys(&rows[0]), with(SEED_KEYS, &["bound_members"]));
+    check(&rows[0], "ready-issue");
+    let mut bad = rows[0].clone();
+    bad["bound_members"][0]["revision"] = Value::Null;
+    assert!(conforms(&bad, &schema("ready-issue"), "bad-member").is_err());
     let stats = st.json(&["stats", "--by-type", "--by-label"]);
     check(&stats, "statistics");
     assert_eq!(stats["summary"]["ops_issues"], 0);

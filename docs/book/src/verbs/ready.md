@@ -80,3 +80,33 @@ user cache directory (`$XDG_CACHE_HOME/seeds`). It hands the target IDs (at
 most 1024) to the reader with the ready request, and a note gives their age.
 A reader older than this hand-off refuses it; the client then resends without
 it, and that page is marked partial.
+
+## Bound hauls
+
+`sd ready --hauls --json` returns a list. Without `--hauls`, members still
+appear individually and hauls stay hidden, even with `--type haul`.
+
+With `--hauls`, active hauls reserve their members. An ineligible haul,
+such as one missing its repository label, hides only itself and its members.
+Closing a haul releases its members to ordinary ready checks, including
+when you use `sd close` directly.
+
+A ready, open haul with no job replaces its first member at that member's
+position in the sort order. The row has the haul's ID, revision and
+`issue_type` of `haul`, a single repository label, and the first member's
+priority and rank. Its `bound_members` array contains complete ordinary
+ready rows in plan order, including each member's ID, revision, parent
+and labels. Loose rows keep their usual shape.
+
+Every member must independently qualify for ready work. A blocked member,
+even one waiting on an earlier member, prevents dispatch. The view checks
+the plan, repository and membership before applying filters and `--limit`.
+Type and priority select the resulting row. Every member must match the
+requested assignee, label and parent scope. A haul counts as one row and
+a page never splits its members.
+
+The view needs consistent, indexed reads. Missing references, conflicting
+positions or truncated backend results fail the read, including when a
+blocked member is the one missing. Remote reads require a transaction pin.
+Consumers should recheck the haul and ordered member revisions before
+acting. Listing work never creates or starts a haul.

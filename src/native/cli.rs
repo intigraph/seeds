@@ -1002,6 +1002,10 @@ pub struct SearchArgs {
 #[derive(Debug, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadyArgs {
+    /// Replace active members with eligible bound hauls at the head member’s rank
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hauls: bool,
     /// Cut the list at N. Without it, ready is NOT truncated; with it, a
     /// truncated list says so on stderr.
     #[arg(long)]

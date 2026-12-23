@@ -181,6 +181,8 @@ pub fn target(name: &str) -> Option<Json> {
             let mut row = seed_with(&[]);
             // Present only when typed Directive evidence was UNKNOWN.
             row["properties"]["directive_ordering"] = json!({"enum": ["partial"]});
+            // A haul binds ordinary ready rows, which cannot contain nested hauls.
+            row["properties"]["bound_members"] = json!({"type": "array", "items": row});
             row
         }
         "issue" | "stale-issue" => seed_with(&[]),

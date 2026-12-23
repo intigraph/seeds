@@ -200,6 +200,49 @@ fn unmark_partial(cli: &Cli, stdout: &str) -> String {
 }
 
 #[test]
+fn ready_hauls_is_opt_in_on_the_reader_wire() {
+    let mut f = Fixture::new();
+    let plain = f.request(&["sd", "ready"]);
+    assert!(plain.args.get("hauls").is_none());
+    let request = f.request(&["sd", "ready", "--hauls"]);
+    assert_eq!(request.args["hauls"], true);
+
+    let ids: Vec<_> = ["Head", "Tail"]
+        .into_iter()
+        .map(|title| {
+            engine::create(
+                &mut f.source,
+                &context(),
+                &CreateReq {
+                    title: title.into(),
+                    labels: vec!["repo:example/project".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .0
+            .id
+        })
+        .collect();
+    let group = crate::haul::create(
+        &mut f.source,
+        &context(),
+        "Group",
+        &ids,
+        &[],
+        crate::haul::Config::default().plan(),
+    )
+    .unwrap();
+    f.prove(1, 3);
+    let got = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+    let rows: Vec<Value> = serde_json::from_str(&got.result.stdout).unwrap();
+    assert_eq!(rows.len(), 2);
+    let row = rows.iter().find(|r| r["id"] == group.id).unwrap();
+    assert_eq!(row["bound_members"][0]["id"], ids[0]);
+    assert_eq!(row["bound_members"][1]["id"], ids[1]);
+}
+
+#[test]
 fn ready_selection_excludes_reservations_after_a_signed_update() {
     use crate::quipu_backend::ReadPhase;
     use std::sync::atomic::{AtomicUsize, Ordering};

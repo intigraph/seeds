@@ -1251,6 +1251,21 @@ impl RemoteBackend {
         self
     }
 
+    pub(super) fn pin_haul_reads(&mut self, at: Option<u64>) -> Result<()> {
+        if self.read_pin.get().is_none() {
+            if let Some(tx) = match at {
+                Some(tx) => Some(tx),
+                None => self.watermark()?,
+            } {
+                self.pin_reads(tx);
+            }
+        }
+        self.read_pin
+            .get()
+            .ok_or_else(|| SdError::refused("ready --hauls requires a pinned snapshot"))?;
+        Ok(())
+    }
+
     /// Answer every read query as of transaction `at`, so a pinned read
     /// (`--at`) can use the scoped reads ([`Backend::read_pin`]) instead of a
     /// whole-graph snapshot. A pinned backend is for reads only: a write
@@ -3880,6 +3895,43 @@ impl Backend for RemoteBackend {
             subjects.extend(self.subjects_pointing_at(&graph, &edges, &items)?);
         }
         self.snapshot_of(&subjects)
+    }
+
+    fn haul_member_edges(&self, hauls: &[String]) -> Result<BTreeSet<(String, String)>> {
+        let mut edges = BTreeSet::new();
+        for chunk in hauls.chunks(SUBJECTS_PER_READ) {
+            let branches: Vec<String> = chunk
+                .iter()
+                .map(|id| {
+                    format!(
+                        "{{ GRAPH <{}> {{ ?s <{}> <{}> }} BIND(\"{}\" AS ?haul) }}",
+                        self.graph,
+                        term::in_haul(),
+                        vocab::item_iri(id),
+                        escape_literal(id)
+                    )
+                })
+                .collect();
+            let (rows, truncated) = self.select_marked(
+                &format!(
+                    "SELECT ?s ?haul WHERE {{ {} }} LIMIT {ROW_CAP}",
+                    branches.join(" UNION ")
+                ),
+                None,
+            )?;
+            if truncated || rows.len() >= ROW_CAP {
+                return Err(SdError::failed(
+                    "quipu truncated haul membership; refusing a partial view",
+                ));
+            }
+            for mut row in rows {
+                match (row.remove("s"), row.remove("haul")) {
+                    (Some(Obj::Iri(s)), Some(Obj::Str(id))) => edges.insert((s, id)),
+                    _ => return Err(SdError::failed("quipu returned a malformed haul member")),
+                };
+            }
+        }
+        Ok(edges)
     }
 
     fn subjects_of_id(&self, id: &str) -> Result<Vec<String>> {
@@ -6776,6 +6828,20 @@ mod tests {
         );
         assert_eq!(watermark("404 Not Found", "").unwrap(), None);
         assert!(WATERMARK_FALLBACK_LOGGED.load(Ordering::Relaxed));
+        let mut missing =
+            RemoteBackend::connect(&answering("404 Not Found", ""), "urn:g", None, None, &[])
+                .unwrap();
+        assert!(missing.pin_haul_reads(None).is_err());
+        let mut pinned = RemoteBackend::connect(
+            &answering("200 OK", r#"{"watermark_tx":9}"#),
+            "urn:g",
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        pinned.pin_haul_reads(None).unwrap();
+        assert_eq!(pinned.read_pin.get(), Some(9));
         for refused in ["401 Unauthorized", "403 Forbidden"] {
             let err = watermark(refused, r#"{"error":"no"}"#).unwrap_err();
             assert!(err.to_string().contains("/watermark"), "{err}");

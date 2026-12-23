@@ -566,3 +566,184 @@ fn actuals_are_bounded_and_part_of_finish_identity() {
     .is_err());
     haul::create(&mut b, &c, "next", &ids, &[], plan()).unwrap();
 }
+
+#[test]
+fn ready_hauls_active_and_historical_membership() {
+    let (mut b, c, ids) = members(&["a", "a", "a"]);
+    let group = haul::create(&mut b, &c, "Group", &ids[..2], &[], plan()).unwrap();
+    let read = |b: &QuipuBackend| engine::ready_hauls(b, &c, &Default::default(), None).unwrap();
+    assert_eq!(read(&b).0.total, 2);
+    haul::start(&mut b, &c, &group.id, "worker").unwrap();
+    let (page, bound) = read(&b);
+    assert!(bound.is_empty());
+    assert_eq!(page.total, 1);
+    assert_eq!(page.issues[0].id, ids[2]);
+    haul::finish(
+        &mut b,
+        &c,
+        &group.id,
+        Finish {
+            job: Some("worker"),
+            ..done()
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(read(&b).0.total, 3);
+    let next = haul::create(&mut b, &c, "Next", &ids[..2], &[], plan()).unwrap();
+    assert!(read(&b).1.contains_key(&next.id));
+    engine::dep_add(&mut b, &c, &ids[0], &ids[2], "blocks").unwrap();
+    let (page, bound) = read(&b);
+    assert_eq!(page.total, 1);
+    assert!(bound.is_empty());
+    assert_eq!(page.issues[0].id, ids[2]);
+}
+
+#[test]
+fn ready_hauls_refuse_incomplete_or_inconsistent_reads() {
+    use seeds::backend::{Claims, SeedQuery};
+    use seeds::error::SdError;
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        None,
+        Missing,
+        Truncated,
+        Unavailable,
+        Stale,
+        Slot,
+        Unproven,
+    }
+    struct Scoped<'a> {
+        board: &'a QuipuBackend,
+        group: &'a str,
+        tail: &'a str,
+        fault: Fault,
+    }
+    impl Backend for Scoped<'_> {
+        fn scoped_reads(&self) -> bool {
+            true
+        }
+        fn snapshot(&self, _: Option<u64>) -> Result<Snapshot> {
+            panic!("whole board read")
+        }
+        fn snapshot_seeds(&self, ids: &[String]) -> Result<Snapshot> {
+            let mut snap = self.board.snapshot_seeds(ids)?;
+            if matches!(self.fault, Fault::Missing) {
+                snap.seeds.remove(self.group);
+            }
+            if matches!(self.fault, Fault::Slot) {
+                if let Some(s) = snap.seeds.get_mut(self.tail) {
+                    s.extra
+                        .retain(|(p, _)| p != &seeds::vocab::seeds("haulSlot"));
+                }
+            }
+            Ok(snap)
+        }
+        fn snapshot_where(&self, q: &SeedQuery) -> Result<Snapshot> {
+            assert!(q.statuses.is_some());
+            self.board.snapshot_where(q)
+        }
+        fn snapshot_dependents(&self, ids: &[String]) -> Result<Snapshot> {
+            let mut snap = self.board.snapshot_dependents(ids)?;
+            if ids.iter().any(|id| id == self.group) {
+                match self.fault {
+                    Fault::Truncated => {
+                        snap.seeds.remove(self.tail);
+                    }
+                    Fault::Unavailable => return Err(SdError::failed("membership unavailable")),
+                    Fault::Stale => snap.seeds.get_mut(self.tail).unwrap().revision += 1,
+                    Fault::Slot => snap
+                        .seeds
+                        .get_mut(self.tail)
+                        .unwrap()
+                        .extra
+                        .retain(|(p, _)| p != &seeds::vocab::seeds("haulSlot")),
+                    _ => (),
+                }
+            }
+            Ok(snap)
+        }
+        fn haul_member_edges(
+            &self,
+            ids: &[String],
+        ) -> Result<std::collections::BTreeSet<(String, String)>> {
+            if matches!(self.fault, Fault::Unproven) {
+                return Err(SdError::failed("membership proof unavailable"));
+            }
+            self.board.haul_member_edges(ids)
+        }
+        fn ready_ids(&self, at: Option<u64>) -> Result<Vec<String>> {
+            self.board.ready_ids(at)
+        }
+        fn claims_of(&self, _: &str) -> Result<Vec<(u64, Claims)>> {
+            unreachable!()
+        }
+        fn commit(&mut self, _: &WriteBatch, _: &Ctx) -> Result<u64> {
+            unreachable!()
+        }
+    }
+    let (mut b, c, ids) = members(&["a", "a", "a"]);
+    let group = haul::create(&mut b, &c, "Group", &ids[..2], &[], plan()).unwrap();
+    let req = engine::ReadyReq {
+        filter: engine::Filter {
+            issue_type: Some("task".into()),
+            ..Default::default()
+        },
+        limit: Some(1),
+        ..Default::default()
+    };
+    let read = |fault| {
+        engine::ready_hauls(
+            &Scoped {
+                board: &b,
+                group: &group.id,
+                tail: &ids[1],
+                fault,
+            },
+            &c,
+            &req,
+            None,
+        )
+    };
+    let (page, bound) = read(Fault::None).unwrap();
+    assert_eq!(page.issues[0].id, ids[2]);
+    assert!(bound.is_empty());
+    for fault in [
+        Fault::Missing,
+        Fault::Truncated,
+        Fault::Unavailable,
+        Fault::Stale,
+        Fault::Slot,
+        Fault::Unproven,
+    ] {
+        assert!(read(fault).is_err());
+    }
+
+    // A blocked tail is no ready candidate, so only the stored edges can show
+    // that a truncated read left a valid-looking prefix behind.
+    for size in [2, 3] {
+        let (mut b, c, ids) = members(&["a", "a", "a", "a"]);
+        let (outside, tail) = (&ids[size], &ids[size - 1]);
+        let group = haul::create(&mut b, &c, "Group", &ids[..size], &[], plan()).unwrap();
+        engine::dep_add(&mut b, &c, tail, outside, "blocks").unwrap();
+        let read = |fault| {
+            let board = Scoped {
+                board: &b,
+                group: &group.id,
+                tail,
+                fault,
+            };
+            engine::ready_hauls(&board, &c, &Default::default(), None)
+        };
+        let (page, bound) = read(Fault::None).unwrap();
+        assert!(bound.is_empty());
+        let rows: Vec<_> = page.issues.iter().map(|s| &s.id).collect();
+        assert_eq!(rows, ids[size..].iter().collect::<Vec<_>>());
+        let err = read(Fault::Truncated).unwrap_err();
+        assert!(
+            err.to_string().contains("membership is incomplete"),
+            "{size}: {err}"
+        );
+    }
+}

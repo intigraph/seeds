@@ -464,6 +464,7 @@ fn read_diagnostic(
     loop {
         let started = Instant::now();
         let mut span = spans::Client::new(cli.command.name(), started);
+        diagnostic.connecting();
         let mut stream = UnixStream::connect(&c.socket).map_err(|e| {
             if starting::absent(&e) {
                 starting::not_ready(&c.socket, SystemTime::now())

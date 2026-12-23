@@ -124,6 +124,8 @@ impl Drop for Capture {
 pub(super) struct Client(Option<ClientState>);
 struct ClientState {
     started: Instant,
+    connecting: Option<Instant>,
+    accept: Option<f64>,
     reach: Option<f64>,
     transport: Option<f64>,
     phases: Option<Phases>,
@@ -133,14 +135,25 @@ impl Client {
     pub fn new(enabled: bool) -> Self {
         Self(enabled.then(|| ClientState {
             started: Instant::now(),
+            connecting: None,
+            accept: None,
             reach: None,
             transport: None,
             phases: None,
             succeeded: false,
         }))
     }
+    /// Call just before each connection attempt. A resend drops the earlier
+    /// attempt's wait, so a wait is never reported for the wrong connection.
+    pub fn connecting(&mut self) {
+        if let Some(s) = &mut self.0 {
+            s.connecting = Some(Instant::now());
+            s.accept = None;
+        }
+    }
     pub fn reached(&mut self) {
         if let Some(s) = &mut self.0 {
+            s.accept = s.connecting.map(|start| ms(start.elapsed()));
             s.reach = Some(ms(s.started.elapsed()));
         }
     }
@@ -164,7 +177,8 @@ impl Client {
         let s = self.0.as_ref()?;
         let mut value = serde_json::json!({
             "type": "sd_push_read_phases", "version": 1,
-            "reach_reader_ms": s.reach, "reply_transport_ms": s.transport,
+            "reach_reader_ms": s.reach, "connect_to_accept_ms": s.accept,
+            "reply_transport_ms": s.transport,
             "total_ms": ms(s.started.elapsed()), "failed": !s.succeeded,
             "queue_wait_ms": null, "catch_up_apply_ms": null,
             "snapshot_build_ms": null, "selection_ms": null,
@@ -217,15 +231,17 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&client.line().unwrap()).unwrap();
         assert!(value["selection_ms"].is_null());
         assert!(value["failed"].as_bool().unwrap());
+        client.connecting();
         client.reached();
         client.reply(Phases::default(), Duration::from_millis(3));
         client.succeeded();
         let line = client.line().unwrap();
         assert!(!line.contains('\n'));
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(value.as_object().unwrap().len(), 13);
+        assert_eq!(value.as_object().unwrap().len(), 14);
         for key in [
             "reach_reader_ms",
+            "connect_to_accept_ms",
             "queue_wait_ms",
             "catch_up_apply_ms",
             "snapshot_build_ms",
@@ -239,5 +255,19 @@ mod tests {
             assert!(value[key].is_number(), "{key}");
         }
         assert_eq!(value["failed"], false);
+    }
+    #[test]
+    fn a_resend_never_reports_the_earlier_attempts_accept_wait() {
+        let mut client = Client::new(true);
+        let wait = |client: &Client| -> serde_json::Value {
+            let line = client.line().unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["connect_to_accept_ms"]
+                .clone()
+        };
+        client.connecting();
+        client.reached();
+        assert!(wait(&client).is_number());
+        client.connecting();
+        assert!(wait(&client).is_null());
     }
 }

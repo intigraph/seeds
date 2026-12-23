@@ -2109,6 +2109,81 @@ fn debug_phases_preserves_outputs_and_reports_refusals_over_private_ipc() {
     }
 }
 
+/// The wait before the reader accepts and the wait after it land in different
+/// fields. Each case holds only one side, well above scheduling noise.
+#[test]
+fn accept_wait_is_separate_from_the_wait_after_acceptance() {
+    let hold = Duration::from_secs(1);
+    for (before_accept, after_accept) in [(hold, Duration::ZERO), (Duration::ZERO, hold)] {
+        let mut f = Fixture::new();
+        f.prove(1, 0);
+        let (cfg, path) = (f.cfg.clone(), f.config_path.clone());
+        let listener = UnixListener::bind(&f.config.socket).unwrap();
+        fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let server = thread::spawn(move || {
+            // The client connects now; its connection sits in the backlog.
+            thread::sleep(before_accept);
+            let (mut stream, _) = listener.accept().unwrap();
+            timeout(&stream).unwrap();
+            let mut request: Request = receive(&mut stream, MAX_REQUEST).unwrap();
+            request.diagnostic = Some(debug_phases::Pending::new());
+            send(&mut stream, &(), MAX_REPLY).unwrap();
+            thread::sleep(after_accept);
+            let mut clock = Clock::new();
+            let accepted = clock.sample().0;
+            answer(
+                &mut stream,
+                request,
+                &mut f.board,
+                &f.config,
+                &f.cfg,
+                &mut clock,
+                accepted,
+                0,
+                &mut refusals::Refusals::default(),
+            );
+        });
+        let cli = Cli::try_parse_from(["sd", "--json", "list"]).unwrap();
+        read_diagnostic(&cli, &cfg, &context(), &path, true).unwrap();
+        server.join().unwrap();
+        let line = debug_phases::last_line().unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        let ms = |key: &str| value[key].as_f64().unwrap();
+        let (waited, short) = if after_accept.is_zero() {
+            ("connect_to_accept_ms", "queue_wait_ms")
+        } else {
+            ("queue_wait_ms", "connect_to_accept_ms")
+        };
+        assert!(ms(waited) >= 500.0, "{line}");
+        assert!(ms(short) < 500.0, "{line}");
+        assert!(
+            ms("connect_to_accept_ms") <= ms("reach_reader_ms"),
+            "{line}"
+        );
+    }
+}
+
+/// A reader that takes the request and dies never confirms acceptance. That
+/// wait is unavailable, not zero and not the time until the failure.
+#[test]
+fn accept_wait_without_a_marker_is_null() {
+    let f = Fixture::new();
+    let listener = UnixListener::bind(&f.config.socket).unwrap();
+    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        timeout(&stream).unwrap();
+        let _: Request = receive(&mut stream, MAX_REQUEST).unwrap();
+    });
+    let cli = Cli::try_parse_from(["sd", "--json", "list"]).unwrap();
+    assert!(read_diagnostic(&cli, &f.cfg, &context(), &f.config_path, true).is_err());
+    server.join().unwrap();
+    let line = debug_phases::last_line().unwrap();
+    let value: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(value["failed"], true);
+    assert!(value["connect_to_accept_ms"].is_null(), "{line}");
+}
+
 #[test]
 fn debug_phases_off_omits_wire_fields_and_does_not_emit_json() {
     // Test harness threads may have hosted another diagnostic test first.

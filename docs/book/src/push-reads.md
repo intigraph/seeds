@@ -556,6 +556,7 @@ and the following fields are fractional milliseconds measured by monotonic clock
 | Field | Interval |
 | --- | --- |
 | `reach_reader_ms` | Entry to the push-read function through receipt of the reader's acceptance marker: config loading, argument encoding, connect, socket backlog and request decoding. |
+| `connect_to_accept_ms` | Just before the last connection attempt through receipt of the reader's acceptance marker. A subset of `reach_reader_ms`; see below. |
 | `queue_wait_ms` | Accepted request to rendering, excluding the measured apply batches below. Includes parked proof wait, scheduling and other requests ahead of it. |
 | `catch_up_apply_ms` | Stream drain/apply batches while this request is parked; includes shared-applier verification. Replay before acceptance is included in `reach_reader_ms`. |
 | `snapshot_build_ms` | Building snapshots from decoded facts at the embedded backend's instrumented seams. |
@@ -565,6 +566,17 @@ and the following fields are fractional milliseconds measured by monotonic clock
 | `proof_check_ms` | Initial reader progress/proof check, final reader budget check and client binding/freshness validation. |
 | `reply_transport_ms` | Reader's ready-to-send marker to the decoded reply: encoding, writes, transport, client decoding and scheduling. |
 | `total_ms` | Whole push-read function, including errors and local notices. |
+
+The reader serves one connection at a time, so a read can wait in the socket
+backlog before the reader sees it. That wait is absent from the reader's own
+`accept_to_render_ms` and `queue_wait_ms`, which start at acceptance.
+`connect_to_accept_ms` shows it. The client measures the whole interval on its
+own clock; nothing is subtracted across processes. It is a direct measurement of
+that interval but an **upper estimate** of the backlog wait, because it also
+includes connecting, sending the request, the reader decoding it, and the marker
+coming back. It is `null` when no marker arrived, and never carries over from an
+earlier attempt when the client resends. Without `SEEDS_DEBUG_PHASES=1` no marker
+is sent, so this wait is not measured.
 
 Unavailable phases are `null` (for example, a failed connection); measured seams
 that did no work are zero. Raw `read-stream-query` evaluation currently falls

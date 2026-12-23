@@ -240,8 +240,28 @@ impl WriteBatch {
 /// ([`Backend::spawn_directive_hints`]).
 pub type DirectiveHintsJob = std::thread::JoinHandle<Result<Option<Vec<(String, f64)>>>>;
 
+/// A duplicate lookup and its elapsed time, measured by the native worker.
+pub type DuplicateJob<T> = std::thread::JoinHandle<(Result<T>, std::time::Duration)>;
+
+/// Independent reads started alongside the caller's active snapshot.
+pub struct DuplicateJobs {
+    pub closed: Option<DuplicateJob<Option<Snapshot>>>,
+    pub resolve: DuplicateJob<Option<Vec<quipu::resolution::EntityCandidate>>>,
+}
+
 /// Storage for one project.
 pub trait Backend {
+    /// Like `spawn_directive_hints`, return None for inline reads. Only
+    /// start the closed lookup when a cutoff and cap are supplied.
+    fn spawn_duplicate_reads(
+        &self,
+        _closed: Option<(&str, usize)>,
+        _title: &str,
+        _description: Option<&str>,
+    ) -> Option<DuplicateJobs> {
+        None
+    }
+
     /// Remote creation resolution, including configured embeddings. Local
     /// backends return None and intake builds an active-only name corpus.
     fn creation_resolution(

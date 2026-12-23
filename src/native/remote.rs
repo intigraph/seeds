@@ -384,7 +384,7 @@ pub struct RemoteBackend {
     read_token: Option<String>,
     /// Signs writes on the paths quipu accepts signed (aegis-bys8d1); those
     /// then carry no bearer.
-    signer: Option<super::attest::Signer>,
+    signer: Option<std::sync::Arc<super::attest::Signer>>,
     /// The store id every signed request names (`quipu-write-v2`), read from
     /// the server's `/stats` (or bounded process-local metadata), pinned for
     /// this connection.
@@ -984,7 +984,7 @@ impl RemoteBackend {
             graph: graph.to_string(),
             token,
             read_token: None,
-            signer,
+            signer: signer.map(std::sync::Arc::new),
             audience: None,
             #[cfg(unix)]
             graph_sets: None,
@@ -1010,6 +1010,39 @@ impl RemoteBackend {
         b.audience = b.resolve_audience()?;
         super::result::request_phase(false);
         Ok(b)
+    }
+
+    // Share the connection pool and signing identity, but never hand a
+    // worker pending commit state or open another connection to probe it.
+    fn duplicate_reader(&self) -> Self {
+        Self {
+            #[cfg(unix)]
+            graph_sets: None,
+            #[cfg(unix)]
+            owner_pin: self.owner_pin.clone(),
+            base: self.base.clone(),
+            graph: self.graph.clone(),
+            token: None,
+            read_token: self.read_token.clone(),
+            signer: self.signer.clone(),
+            audience: self.audience.clone(),
+            cache_audience: self.cache_audience,
+            agent: self.agent.clone(),
+            graph_registered: self.graph_registered,
+            lane_caps: self.lane_caps.clone(),
+            project_provenance: self.project_provenance,
+            ephemeral_registered: self.ephemeral_registered,
+            ephemeral_seen: self.ephemeral_seen.clone(),
+            last_items: Default::default(),
+            sent_receipt: None,
+            require_substring: self.require_substring.clone(),
+            search_deadline: self.search_deadline.clone(),
+            max_write_bytes: self.max_write_bytes,
+            max_write_clauses: self.max_write_clauses,
+            subject_page: self.subject_page,
+            replica: self.replica.clone(),
+            read_pin: self.read_pin.clone(),
+        }
     }
 
     pub(super) fn check_health(self) -> Result<Self> {
@@ -3605,6 +3638,32 @@ impl Backend for RemoteBackend {
         let mut facts = Facts::new();
         self.read_all(&archive, &subjects, None, &mut facts)?;
         Ok(Snapshot::from_graphs(&facts, &Facts::new()))
+    }
+
+    fn spawn_duplicate_reads(
+        &self,
+        closed: Option<(&str, usize)>,
+        title: &str,
+        description: Option<&str>,
+    ) -> Option<crate::backend::DuplicateJobs> {
+        #[cfg(unix)]
+        if self.graph_sets.is_some() {
+            return None;
+        }
+        let closed = closed.map(|(since, cap)| {
+            let reader = self.duplicate_reader();
+            let since = since.to_owned();
+            super::intake::spawn_read(move || {
+                reader.snapshot_closed_since_capped(Some(&since), cap)
+            })
+        });
+        let reader = self.duplicate_reader();
+        let title = title.to_owned();
+        let description = description.map(str::to_owned);
+        let resolve = super::intake::spawn_read(move || {
+            reader.creation_resolution(&title, description.as_deref())
+        });
+        Some(crate::backend::DuplicateJobs { closed, resolve })
     }
 
     /// Shared Quipu episode resolver; caller filters the complete bounded

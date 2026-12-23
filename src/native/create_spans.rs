@@ -1,5 +1,5 @@
 //! Create-only diagnostics: where a slow `sd create` spends its wall time.
-//! Each phase is a non-overlapping monotonic span measured here, in the native
+//! Duplicate reads overlap within one wall span. Timing stays in the native
 //! layer; the core is never handed a clock. No titles, descriptions, item ids
 //! or query text enter the observation, only fixed phase names and millis.
 //!
@@ -14,10 +14,12 @@ use std::{
 /// A create at least this slow reports its phases.
 pub(super) const SLOW: Duration = Duration::from_secs(1);
 
-/// The fixed phases, in the order a single create runs them.
-pub(super) const PHASES: [&str; 6] = [
+/// The fixed phases, in display order.
+pub(super) const PHASES: [&str; 7] = [
     // The dry-run create that validates the request (parent, deps, keys).
     "validate",
+    // Wall time from starting the reads through joining them.
+    "dupes_group",
     // Duplicate gate: the active-seed snapshot.
     "dupes_active",
     // Duplicate hints: the recently closed snapshot (capped).
@@ -58,14 +60,23 @@ pub(super) fn phase<T>(name: &'static str, call: impl FnOnce() -> T) -> T {
     };
     let start = Instant::now();
     let out = call();
-    let took = start.elapsed();
+    record_slot(slot, start.elapsed());
+    out
+}
+
+pub(super) fn record(name: &str, took: Duration) {
+    if let Some(slot) = PHASES.iter().position(|p| *p == name) {
+        record_slot(slot, took);
+    }
+}
+
+fn record_slot(slot: usize, took: Duration) {
     ACTIVE.with(|a| {
         if let Some(active) = a.borrow_mut().as_mut() {
             active.spent[slot] = active.spent[slot].saturating_add(took);
             active.calls[slot] = active.calls[slot].saturating_add(1);
         }
     });
-    out
 }
 
 /// How the directive lookup ran: `skip`, `thread` or `inline`.
@@ -114,7 +125,10 @@ fn line(active: &Active, dry_run: bool, failed: bool) -> (String, Duration) {
     let mut fields = String::new();
     let mut measured = Duration::ZERO;
     for (i, name) in PHASES.iter().enumerate() {
-        measured = measured.saturating_add(active.spent[i]);
+        // The group already includes each of its child reads.
+        if !matches!(*name, "dupes_active" | "dupes_closed" | "dupes_resolve") {
+            measured = measured.saturating_add(active.spent[i]);
+        }
         fields.push_str(&format!(
             " {name}_ms={} {name}_calls={}",
             active.spent[i].as_millis(),

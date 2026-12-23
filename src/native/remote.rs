@@ -382,6 +382,7 @@ pub struct RemoteBackend {
     graph: String,
     token: Option<String>,
     read_token: Option<String>,
+    owner_snapshots: bool,
     /// Signs writes on the paths quipu accepts signed (aegis-bys8d1); those
     /// then carry no bearer.
     signer: Option<std::sync::Arc<super::attest::Signer>>,
@@ -851,6 +852,14 @@ impl RemoteBackend {
         self.lane_caps = caps;
     }
 
+    pub(super) fn with_owner_snapshots(mut self, enabled: bool) -> Result<Self> {
+        if enabled && !cfg!(unix) {
+            return Err(SdError::refused("owner snapshots require a Unix client"));
+        }
+        self.owner_snapshots = enabled;
+        Ok(self)
+    }
+
     /// Read credentials are independent of write authentication and obey the same transport policy.
     pub fn with_read_token(
         mut self,
@@ -986,6 +995,7 @@ impl RemoteBackend {
             graph: graph.to_string(),
             token,
             read_token: None,
+            owner_snapshots: false,
             signer: signer.map(std::sync::Arc::new),
             audience: None,
             #[cfg(unix)]
@@ -1027,6 +1037,7 @@ impl RemoteBackend {
             graph: self.graph.clone(),
             token: None,
             read_token: self.read_token.clone(),
+            owner_snapshots: self.owner_snapshots,
             signer: self.signer.clone(),
             audience: self.audience.clone(),
             cache_audience: self.cache_audience,
@@ -2206,6 +2217,10 @@ impl RemoteBackend {
     /// transactions are the owner's, not this store's).
     fn watermark(&self) -> Result<Option<u64>> {
         #[cfg(unix)]
+        if let Some(pin) = &self.owner_pin {
+            return Ok(Some(pin.local_tx));
+        }
+        #[cfg(unix)]
         if self.graph_sets.is_some() {
             return Ok(None);
         }
@@ -2774,7 +2789,7 @@ impl Backend for RemoteBackend {
             Ok(body) => match update_report(&body) {
                 // asserted > 0 exactly when the absence guard matched.
                 Some((changed, tx)) => {
-                    match self.delivery_receipt(&message.id) {
+                    match self.delivery_receipt(&message.id, window) {
                         Ok(Some((window, original))) if original.same_delivery(message) => {
                             self.sent_receipt = Some((window, original));
                             Ok((changed > 0, tx.unwrap_or(0)))
@@ -2796,7 +2811,7 @@ impl Backend for RemoteBackend {
             Err((false, e)) => Err(e),
             Err((true, e)) => {
                 // The request may have landed: look before saying anything.
-                match self.delivery_receipt(&message.id) {
+                match self.delivery_receipt(&message.id, window) {
                     Ok(Some((window, original))) if original.same_delivery(message) => {
                         self.sent_receipt = Some((window, original));
                         eprintln!(
@@ -3313,6 +3328,11 @@ impl Backend for RemoteBackend {
             super::result::admit_routed_history();
             return Ok(Some(owner));
         }
+        if self.owner_snapshots {
+            return Err(SdError::refused(
+                "split history requires SEEDS_GRAPH_SET_PROFILE for the project owner",
+            ));
+        }
         Ok(None)
     }
 
@@ -3382,6 +3402,23 @@ impl Backend for RemoteBackend {
     }
 
     fn snapshot(&self, at: Option<u64>) -> Result<Snapshot> {
+        // A central watermark can advance on unrelated message writes. Pin a
+        // separate reader so subsequent writes on this connection stay current.
+        #[cfg(unix)]
+        if self.owner_snapshots && self.graph_sets.is_none() && self.owner_pin.is_none() {
+            if at.is_some() {
+                return Err(SdError::refused(
+                    "a split snapshot requires a qualified pin",
+                ));
+            }
+            let mut reader = self.duplicate_reader();
+            let pin = reader.pin_owner(&super::cli::At::OwnerHead)?;
+            let at = Some(pin.local_tx);
+            return Ok(Snapshot::from_graphs(
+                &reader.facts(at)?,
+                &reader.ephemeral_facts(at)?,
+            ));
+        }
         // One watermark for both graphs, so the project graph and its
         // ephemeral graph are read as of the same transaction.
         let pin = match at {

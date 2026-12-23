@@ -1896,6 +1896,11 @@ pub(super) fn directive_typed_side_read(
 }
 
 fn run_remote(cli: &Cli, cfg: &Resolved, ctx: &Ctx, url: &str) -> Result<Outcome> {
+    if cfg.owner_snapshots && cli.legacy_tx().is_some() {
+        return Err(SdError::refused(
+            "split snapshots require --at owner-head or its at JSON",
+        ));
+    }
     if let Command::Show(a) = &cli.command {
         if a.operations_log {
             if cli.at.is_some() || a.ids.len() != 1 {
@@ -1987,6 +1992,7 @@ fn run_remote(cli: &Cli, cfg: &Resolved, ctx: &Ctx, url: &str) -> Result<Outcome
         remote.check_health()?
     }
     .with_read_token(read_bearer, &cfg.allow_plain_http_hosts)?
+    .with_owner_snapshots(cfg.owner_snapshots)?
     .with_max_write_bytes(cfg.max_write_bytes)
     .with_max_write_clauses(cfg.max_write_clauses);
     remote.set_lane_cap_config(cfg.lane_caps.clone());

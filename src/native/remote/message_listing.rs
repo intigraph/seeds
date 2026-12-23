@@ -54,7 +54,12 @@ fn populated_windows(
             .map(|w| format!("<{w}>"))
             .collect::<Vec<_>>()
             .join(" ");
-        let query = format!("SELECT DISTINCT ?window WHERE {{ VALUES ?window {{ {values} }} GRAPH ?window {{ {} . }} }} LIMIT {}", subject_pattern(recipient, sent_filter), chunk.len() + 1);
+        let dataset = chunk
+            .iter()
+            .map(|w| format!("FROM NAMED <{w}>"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let query = format!("SELECT DISTINCT ?window {dataset} WHERE {{ VALUES ?window {{ {values} }} GRAPH ?window {{ {} . }} }} LIMIT {}", subject_pattern(recipient, sent_filter), chunk.len() + 1);
         let (rows, truncated) = select(&query)?;
         if truncated || rows.len() > chunk.len() {
             return Err(SdError::failed(
@@ -294,7 +299,7 @@ mod tests {
                 calls += 1;
                 assert!(q.starts_with("SELECT DISTINCT ?window"), "{q}");
                 for w in &windows {
-                    assert!(q.contains(&format!("<{w}>")));
+                    assert!(q.contains(&format!("FROM NAMED <{w}>")));
                 }
                 assert!(q.contains(&vocab::principal_iri("reader")));
                 assert!(q.contains("FILTER(?sent >="));

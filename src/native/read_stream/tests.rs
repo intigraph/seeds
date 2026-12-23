@@ -200,6 +200,69 @@ fn unmark_partial(cli: &Cli, stdout: &str) -> String {
 }
 
 #[test]
+fn ready_selection_excludes_reservations_after_a_signed_update() {
+    use crate::quipu_backend::ReadPhase;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static QUERIES: AtomicUsize = AtomicUsize::new(0);
+    let mut f = Fixture::new();
+    f.prove(1, 3);
+    let select = |f: &mut Fixture, now, queries| {
+        let (ids, _, _) = f
+            .board
+            .read(now, MAX_FRESH_MS, |backend, _| {
+                backend.set_read_observer(Some(|phase, begin| {
+                    if begin && matches!(phase, ReadPhase::SelectionQuery) {
+                        QUERIES.fetch_add(1, Ordering::Relaxed);
+                    }
+                }));
+                backend.ready_ids(None)
+            })
+            .unwrap();
+        assert_eq!(QUERIES.swap(0, Ordering::Relaxed), queries);
+        assert_eq!(ids, f.source.ready_ids(None).unwrap());
+        ids
+    };
+    assert_eq!(select(&mut f, 4, 1), std::slice::from_ref(&f.id));
+    engine::create(
+        &mut f.source,
+        &context(),
+        &CreateReq {
+            title: "reservation".into(),
+            labels: vec!["other".into(), vocab::DEPLOY_OPERATION.into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let waiting = engine::create(
+        &mut f.source,
+        &context(),
+        &CreateReq {
+            title: "waiting".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .0
+    .id;
+    engine::dep_add(&mut f.source, &context(), &waiting, &f.id, "blocks").unwrap();
+    f.prove(2, 1503);
+    assert_eq!(select(&mut f, 1504, 1), std::slice::from_ref(&f.id));
+    assert_eq!(select(&mut f, 1505, 0), std::slice::from_ref(&f.id));
+
+    engine::close(
+        &mut f.source,
+        &context(),
+        std::slice::from_ref(&f.id),
+        Some("done"),
+        false,
+    )
+    .unwrap();
+    f.prove(3, 3003);
+    assert_eq!(select(&mut f, 3004, 1), [waiting]);
+}
+
+#[test]
 fn ready_reuses_facts_across_heartbeat_and_renewed_proof() {
     use crate::quipu_backend::ReadPhase;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -419,7 +482,7 @@ fn large_signed_replica_read_latency() {
             now += super::CHALLENGE_INTERVAL_MS;
             f.prove(u8::try_from(f.challenge_calls + 1).unwrap(), now - 1);
         }
-        // The open and blocker queries are outside the selection spans.
+        // The selection spans include deferred and blocked candidates too.
         // Isolate them after a second write without warming entity facts.
         if state == "preselected" {
             let (ids, _, _) = f
@@ -431,7 +494,12 @@ fn large_signed_replica_read_latency() {
                     Ok(ids)
                 })
                 .unwrap();
+            let started = Instant::now();
             assert_eq!(ids, f.source.ready_ids(None).unwrap());
+            eprintln!(
+                "direct ready ids only: {} ms",
+                started.elapsed().as_millis()
+            );
         }
         let args = ["sd", "--format", format, command, "--limit", "5"];
         let mut request = f.request(&args);

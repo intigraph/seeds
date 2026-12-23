@@ -22,6 +22,7 @@ use crate::vocab::{self, term};
 
 mod read_memo;
 mod read_phases;
+mod ready_index;
 mod status_defaults;
 pub use read_phases::{ReadObserver, ReadPhase};
 
@@ -1347,6 +1348,9 @@ impl Backend for QuipuBackend {
 
     fn ready_ids(&self, at: Option<u64>) -> Result<Vec<String>> {
         if at.is_none() {
+            if self.board_scope_only && self.memo.is_some() && self.store.attachments().is_empty() {
+                return self.replica_ready_ids();
+            }
             return self.ready_ids_current();
         }
         let result = query_temporal(

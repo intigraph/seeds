@@ -366,12 +366,16 @@ fn large_signed_replica_read_latency() {
         "qualification fixture: {items} items, {comments} comments, {} facts",
         facts.len()
     );
-    f.source
-        .store_mut()
-        .transact_to_graph(&facts, &context().now, None, None, graph)
-        .unwrap();
-    f.prove(1, 3);
+    // Keep each signed update small enough for a single proof round.
     let mut now = 4;
+    for batch in facts.chunks(5000) {
+        f.source
+            .store_mut()
+            .transact_to_graph(batch, &context().now, None, None, graph)
+            .unwrap();
+        f.prove(u8::try_from(f.challenge_calls + 1).unwrap(), now - 1);
+        now += 2;
+    }
     let mut previous = None;
     for (command, format, state) in [
         ("ready", "json", "cold"),

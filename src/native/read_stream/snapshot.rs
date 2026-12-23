@@ -16,6 +16,7 @@
 //! cut, and a stream that ends the lineage (rebootstrap, revoke, epoch end)
 //! deletes the image, so a restart never resumes a lineage the source ended.
 use super::*;
+use std::sync::{Arc, Mutex};
 
 /// A snapshot is refreshed at most this often, and only after frames were
 /// applied. The first copy after bootstrap is scheduled immediately.
@@ -252,8 +253,6 @@ pub(super) fn ends_lineage(outcome: &quipu::applier::Outcome) -> bool {
     )
 }
 
-use std::sync::{Arc, Mutex};
-
 /// Cancellation and rename share a gate. Neither copying nor syncing holds it,
 /// so dropping the loop never joins a worker or waits for the image to flush.
 #[derive(Default)]
@@ -273,10 +272,16 @@ impl Gate {
     }
 }
 
-struct Temporary(PathBuf);
+struct Temporary {
+    path: PathBuf,
+    published: bool,
+}
+
 impl Drop for Temporary {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if !self.published {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -347,8 +352,11 @@ impl Refresh {
                 let mut steps = 0;
                 let result = (|| {
                     let (temp, file) = create_temp(&path, None)?;
-                    let temp = Temporary(temp);
-                    source.write_steps(&temp.0, || {
+                    let mut temp = Temporary {
+                        path: temp,
+                        published: false,
+                    };
+                    source.write_steps(&temp.path, || {
                         #[cfg(test)]
                         if let Some(hook) = &hook {
                             hook(steps);
@@ -361,7 +369,9 @@ impl Refresh {
                     io(file.sync_all())?;
                     drop(file);
                     let _publish = cancel.check()?;
-                    io(fs::rename(&temp.0, &path))
+                    io(fs::rename(&temp.path, &path))?;
+                    temp.published = true;
+                    Ok(())
                 })();
                 (steps, result)
             }))?;

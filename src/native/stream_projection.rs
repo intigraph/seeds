@@ -542,7 +542,9 @@ impl ImageSource {
                         return Err(SdError::refused("snapshot restart limit reached"));
                     }
                     busy = 0;
-                    std::thread::yield_now();
+                    // Let a queued reader acquire the shared pager before
+                    // the next batch, even when the writer stays runnable.
+                    std::thread::sleep(std::time::Duration::from_micros(50));
                 }
                 StepResult::Busy | StepResult::Locked if busy < 100 => {
                     busy += 1;
@@ -550,6 +552,19 @@ impl ImageSource {
                 }
                 _ => return Err(SdError::refused("snapshot source busy")),
             }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl ImageSource {
+    pub(super) fn pad_for_measurement(&self) {
+        let conn = self.connection().unwrap();
+        conn.execute_batch("CREATE TABLE padding(data BLOB);")
+            .unwrap();
+        for _ in 0..3365 {
+            conn.execute("INSERT INTO padding VALUES(zeroblob(1048576))", [])
+                .unwrap();
         }
     }
 }

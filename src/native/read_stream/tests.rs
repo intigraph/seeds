@@ -2606,10 +2606,7 @@ fn a_failed_snapshot_write_is_not_fatal_to_the_serving_loop_or_startup() {
         "nothing applied"
     );
     refresh.applied();
-    assert_eq!(
-        Some(finish_refresh(&fx.board, &path, &mut refresh, every)),
-        Some(false)
-    );
+    assert!(!finish_refresh(&fx.board, &path, &mut refresh, every));
     // The loop goes on: the board still holds its cursor, nothing at the path
     // changed, no temporary is left, and the retry waits a full interval.
     assert_eq!(
@@ -2625,10 +2622,7 @@ fn a_failed_snapshot_write_is_not_fatal_to_the_serving_loop_or_startup() {
     );
     // Once the path is writable again, the next due write lands and resumes.
     fs::remove_dir_all(&path).unwrap();
-    assert_eq!(
-        Some(finish_refresh(&fx.board, &path, &mut refresh, every * 2)),
-        Some(true)
-    );
+    assert!(finish_refresh(&fx.board, &path, &mut refresh, every * 2));
     let tx = fx.board.applied_source_tx().unwrap();
     assert_eq!(fx.config.verify_image(&path, tx).unwrap(), tx);
     // A starting reader whose image cannot be written still serves its cut.
@@ -3325,15 +3319,13 @@ fn slow_snapshot_does_not_pause_reads() {
         started.elapsed()
     );
     waiting.recv_timeout(Duration::from_secs(5)).unwrap();
-    let slow = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(600));
-        resume.send(()).unwrap();
-    });
+    let blocked = Instant::now();
     update_during_copy(&mut f, 2);
     let tx = f.board.applied_source_tx().unwrap();
     refresh.applied();
     let mut longest = Duration::ZERO;
-    for _ in 0..5 {
+    let mut reads = 0;
+    while blocked.elapsed() < Duration::from_millis(600) || reads < 5 {
         let pass = Instant::now();
         assert!(!refresh.due(snapshot::REFRESH_EVERY_MS));
         snapshot::refresh_if_due(&f.board, &path, &mut refresh, 1);
@@ -3344,11 +3336,14 @@ fn slow_snapshot_does_not_pause_reads() {
             })
             .unwrap();
         assert_eq!(title, "update 2");
+        reads += 1;
         longest = longest.max(pass.elapsed());
+        thread::sleep(Duration::from_millis(5));
     }
+    assert!(reads > 1);
     assert!(longest < Duration::from_millis(250), "pause {longest:?}");
     assert!(!path.exists());
-    slow.join().unwrap();
+    resume.send(()).unwrap();
     assert!(finish_refresh(&f.board, &path, &mut refresh, 2));
     assert!(refresh.due(2 + snapshot::REFRESH_EVERY_MS));
     f.board = f.config.resume(&path).unwrap();
@@ -3424,4 +3419,47 @@ fn snapshot_shutdown_and_lineage_end_cancel_without_waiting() {
         }
         no_temps(&dir, "cancelled");
     }
+}
+
+/// Run alone with --ignored --nocapture so VmHWM belongs to this fixture.
+/// Pad a small signed replica with SQLite pages to isolate image copy costs.
+#[test]
+#[ignore = "requires about 4 GiB of RAM and 4 GiB of disk"]
+fn snapshot_peak_memory() {
+    let mut f = Fixture::new();
+    let path = f._dir.path().join("scale.snapshot");
+    f.board.image_source().unwrap().pad_for_measurement();
+    f.prove(2, 20);
+    let memory = || {
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        eprintln!(
+            "{} {}",
+            memory_line(&status),
+            status
+                .lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .unwrap_or("")
+        );
+    };
+    memory();
+    let mut refresh = snapshot::Refresh::new(snapshot::Origin::Bootstrap);
+    let mut reads = 0;
+    let mut longest = Duration::ZERO;
+    loop {
+        if let Some(ok) = snapshot::refresh_if_due(&f.board, &path, &mut refresh, 0) {
+            assert!(ok);
+            break;
+        }
+        let started = Instant::now();
+        f.board.drop_read_memo();
+        f.board.read(22, 5000, |b, _| b.snapshot(None)).unwrap();
+        longest = longest.max(started.elapsed());
+        reads += 1;
+        thread::sleep(Duration::from_millis(5));
+    }
+    memory();
+    eprintln!(
+        "bytes={} reads={reads} longest_read={longest:?}",
+        fs::metadata(path).unwrap().len()
+    );
 }

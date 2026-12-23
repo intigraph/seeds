@@ -2716,6 +2716,30 @@ fn sparql_obj(o: &Obj) -> String {
 mod closed_children;
 use closed_children::closed_children_guard;
 
+// Routed reads need FROM even for a single owner. Bind the default graph
+// structurally so literals and prefixes in custom ASK text stay intact.
+fn split_blocker_query(query: &str, graph: &str) -> Result<String> {
+    use spargebra::{algebra::QueryDataset, term::NamedNode, Query, SparqlParser};
+    let mut parsed = SparqlParser::new()
+        .parse_query(query)
+        .map_err(|_| SdError::refused("cannot parse split blocker query"))?;
+    let dataset = match &mut parsed {
+        Query::Select { dataset, .. } | Query::Ask { dataset, .. } if dataset.is_none() => dataset,
+        _ => {
+            return Err(SdError::refused(
+                "expected a blocker SELECT or ASK without its own dataset",
+            ))
+        }
+    };
+    *dataset = Some(QueryDataset {
+        default: vec![
+            NamedNode::new(graph).map_err(|_| SdError::usage("invalid blocker graph IRI"))?
+        ],
+        named: Some(vec![]),
+    });
+    Ok(parsed.to_string())
+}
+
 impl Backend for RemoteBackend {
     fn message_send(
         &mut self,
@@ -3170,6 +3194,14 @@ impl Backend for RemoteBackend {
     fn project_graph(&self) -> Option<&str> {
         Some(&self.graph)
     }
+    fn blocker_requires_graph(&self) -> bool {
+        #[cfg(unix)]
+        if self.graph_sets.is_some() {
+            return true;
+        }
+        self.owner_snapshots
+    }
+
     fn blocker_query(
         &self,
         query: &str,
@@ -3179,7 +3211,11 @@ impl Backend for RemoteBackend {
         let mut body = json!({"query": query});
         if let Some(graph) = graph {
             crate::blockers::condition::validate_iri(graph)?;
-            body["graph"] = graph.into();
+            if self.blocker_requires_graph() {
+                body["query"] = split_blocker_query(query, graph)?.into();
+            } else {
+                body["graph"] = graph.into();
+            }
         }
         if let Some(at) = at {
             body["tx"] = at.into();

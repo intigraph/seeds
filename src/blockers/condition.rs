@@ -66,6 +66,11 @@ fn scopes(backend: &dyn Backend, graph: Option<&str>) -> Result<Vec<Option<Strin
         validate_iri(graph)?;
         return Ok(vec![Some(graph.into())]);
     }
+    if backend.blocker_requires_graph() {
+        return Err(SdError::refused(
+            "split projects cannot enumerate all blocker graphs; declare --blocker-graph",
+        ));
+    }
     let query = format!(
         "SELECT ?graph WHERE {{ GRAPH ?graph {{}} }} LIMIT {}",
         MAX_NAMED_GRAPHS + 1

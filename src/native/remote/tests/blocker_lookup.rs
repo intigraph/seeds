@@ -132,3 +132,104 @@ fn blocker_lookup_peak() {
     );
     check_peaks(&server, start, 3);
 }
+
+fn queries(seen: &Recorded) -> Vec<Json> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|(line, _)| line.starts_with("POST /query "))
+        .flat_map(|(_, headers)| headers)
+        .filter(|(name, _)| name == "test-body")
+        .map(|(_, body)| serde_json::from_str(body).unwrap())
+        .collect()
+}
+
+#[test]
+fn single_store_keeps_catalog_root_and_named_probes() {
+    let (base, seen) = recording_server_with_replies(
+        None,
+        vec![
+            (
+                "200 OK",
+                r#"{"results":{"bindings":[{"graph":{"type":"uri","value":"urn:target"}}]}}"#,
+            ),
+            ("200 OK", r#"{"results":{"bindings":[]}}"#),
+            (
+                "200 OK",
+                r#"{"results":{"bindings":[{"node":{"type":"uri","value":"urn:item"}}]}}"#,
+            ),
+        ],
+    );
+    let remote = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
+    assert_eq!(resolve_name(&remote, "Target", None).unwrap(), "urn:item");
+    let lookup = r#"SELECT ?node WHERE { ?node <http://www.w3.org/2000/01/rdf-schema#label> "Target" } LIMIT 2"#;
+    assert_eq!(
+        queries(&seen),
+        vec![
+            json!({"query":"SELECT ?graph WHERE { GRAPH ?graph {} } LIMIT 17"}),
+            json!({"query":lookup}),
+            json!({"query":lookup,"graph":"urn:target"}),
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn split_lookup_requires_a_graph_and_never_falls_back() {
+    let (base, seen) = recording_server_with_replies(
+        None,
+        vec![
+            (
+                "200 OK",
+                r#"{"results":{"bindings":[{"node":{"type":"uri","value":"urn:a"}}]}}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"results":{"bindings":[{"node":{"type":"uri","value":"urn:b"}}]}}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"results":{"bindings":[{"node":{"type":"uri","value":"urn:a"}},{"node":{"type":"uri","value":"urn:b"}}]}}"#,
+            ),
+            ("403 Forbidden", r#"{"error":"denied"}"#),
+            ("200 OK", r#"{"boolean":true}"#),
+        ],
+    );
+    let remote = RemoteBackend::connect(&base, "urn:owner", None, None, &[])
+        .unwrap()
+        .with_owner_snapshots(true)
+        .unwrap();
+    for err in [
+        resolve_name(&remote, "Target", None).unwrap_err(),
+        discover_graph(&remote, "urn:a").unwrap_err(),
+    ] {
+        assert!(err.message.contains("--blocker-graph"));
+    }
+    assert!(queries(&seen).is_empty());
+    let lookup = |graph| resolve_name(&remote, "Target", Some(graph));
+    assert_eq!(lookup("urn:owner").unwrap(), "urn:a");
+    assert_eq!(lookup("urn:central").unwrap(), "urn:b");
+    assert!(lookup("urn:both")
+        .unwrap_err()
+        .message
+        .contains("ambiguous"));
+    assert!(lookup("urn:private").unwrap_err().message.contains("403"));
+    assert!(remote
+        .blocker_query("ASK FROM <urn:other> { ?s ?p ?o }", Some("urn:owner"), None)
+        .is_err());
+    remote
+        .blocker_query("ASK { <urn:a> ?p ?o }", Some("urn:owner"), None)
+        .unwrap();
+    let bodies = queries(&seen);
+    assert_eq!(bodies.len(), 5);
+    for (body, graph) in bodies
+        .iter()
+        .zip(["owner", "central", "both", "private", "owner"])
+    {
+        assert!(body.get("graph").is_none());
+        assert!(body["query"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("FROM <urn:{graph}>")));
+    }
+}

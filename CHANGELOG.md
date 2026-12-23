@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.45.1] - 2026-12-23
+
+### Fixed
+
+- *(remote)* Report indeterminate status for busy reads after writes (#558) ([dfd6727](https://github.com/scbrown/seeds/commit/dfd6727d4611b7a116f20a32cb3fff83c7723d4d))
+
 ## [0.45.0] - 2026-12-23
 
 ### Added

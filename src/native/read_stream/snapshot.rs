@@ -17,7 +17,10 @@
 //! deletes the image, so a restart never resumes a lineage the source ended.
 use super::super::stream_projection::SNAPSHOT_RESTART_LIMIT;
 use super::*;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 /// Normal refresh interval after bootstrap or a completed write.
 pub(super) const REFRESH_EVERY_MS: u64 = 15 * 60 * 1000;
@@ -308,6 +311,25 @@ impl Gate {
     }
 }
 
+/// Lets a queued frame or read take the shared pager between two steps, even
+/// when the writer stays runnable.
+const IDLE_PAUSE: Duration = Duration::from_micros(50);
+/// While a read is being answered the writer leaves the pager free this many
+/// times as long as its last step held it, so the read loses at most about a
+/// fifth of its time to the copy and the copy still advances.
+const ANSWERING_PAUSE: u32 = 4;
+/// A step's time includes its own wait for the pager. Cap the pause so one
+/// long query does not stall the copy for several times its length.
+const MAX_PAUSE: Duration = Duration::from_millis(20);
+
+fn pause(step: Duration, answering: bool) -> Duration {
+    if answering {
+        (step * ANSWERING_PAUSE).clamp(IDLE_PAUSE, MAX_PAUSE)
+    } else {
+        IDLE_PAUSE
+    }
+}
+
 struct Temporary {
     path: PathBuf,
     published: bool,
@@ -369,6 +391,8 @@ pub(super) struct Refresh {
     initial: bool,
     ended: bool,
     running: Option<Running>,
+    /// The loop is answering a read: the writer gives way to it.
+    answering: Arc<AtomicBool>,
     #[cfg(test)]
     pub(super) step_hook: Option<Box<dyn Fn(usize) + Send>>,
 }
@@ -386,6 +410,7 @@ impl Refresh {
             dirty: false,
             ended: false,
             running: None,
+            answering: Arc::default(),
             #[cfg(test)]
             step_hook: None,
         }
@@ -443,6 +468,15 @@ impl Refresh {
         }
     }
 
+    /// Answer one read with the image writer giving way, and say how long the
+    /// answer took.
+    pub(super) fn answering(&self, answer: impl FnOnce()) -> Duration {
+        let started = Instant::now();
+        self.answering.store(true, Ordering::Relaxed);
+        answer();
+        self.answering.store(false, Ordering::Relaxed);
+        started.elapsed()
+    }
     /// An image write is running, or finished and not yet reaped.
     pub(super) fn writing(&self) -> bool {
         self.running.is_some()
@@ -469,6 +503,7 @@ impl Refresh {
         let path = path.to_owned();
         let gate = Arc::new(Gate::default());
         let cancel = gate.clone();
+        let answering = self.answering.clone();
         #[cfg(test)]
         let hook = self.step_hook.take();
         let worker = io(thread::Builder::new()
@@ -481,15 +516,19 @@ impl Refresh {
                         path: temp,
                         published: false,
                     };
-                    source.write_steps(&temp.path, || {
-                        #[cfg(test)]
-                        if let Some(hook) = &hook {
-                            hook(steps);
-                        }
-                        drop(cancel.check()?);
-                        steps += 1;
-                        Ok(())
-                    })?;
+                    source.write_steps(
+                        &temp.path,
+                        || {
+                            #[cfg(test)]
+                            if let Some(hook) = &hook {
+                                hook(steps);
+                            }
+                            drop(cancel.check()?);
+                            steps += 1;
+                            Ok(())
+                        },
+                        |step| pause(step, answering.load(Ordering::Relaxed)),
+                    )?;
                     drop(cancel.check()?);
                     io(file.sync_all())?;
                     let image = Image {
@@ -566,6 +605,23 @@ pub(super) fn refresh_if_due(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_writer_gives_way_only_while_a_read_is_answered() {
+        let ms = Duration::from_millis;
+        assert_eq!(pause(ms(1), false), IDLE_PAUSE);
+        assert_eq!(pause(ms(1), true), ms(4));
+        assert_eq!(pause(Duration::ZERO, true), IDLE_PAUSE);
+        assert_eq!(pause(ms(900), true), MAX_PAUSE);
+        let refresh = Refresh::new(Origin::Snapshot);
+        let flag = refresh.answering.clone();
+        let took = refresh.answering(|| {
+            assert!(flag.load(Ordering::Relaxed));
+            thread::sleep(ms(2));
+        });
+        assert!(took >= ms(2));
+        assert!(!flag.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn snapshot_retry_and_age() {

@@ -69,7 +69,9 @@ the first image on a worker. After a successful write, the reader waits 15 minut
 and requires newly applied frames before refreshing. Only one write runs at a time.
 The worker copies the shared in-memory database with SQLite online backup,
 starting with one page and taking up to 64 pages per step. Reads and updates
-can contend with one step for SQLite's lock. The worker also flushes the
+can contend with one step for SQLite's lock. While the reader answers a read,
+the worker waits four times as long as its last step took, up to 20 ms, before
+the next one. The worker also flushes the
 private temporary file and renames it over the previous image.
 
 A commit during the copy can restart SQLite's backup. Each completed image

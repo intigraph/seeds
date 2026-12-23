@@ -1462,19 +1462,20 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                 }
                 released += 1;
                 let waited = now.saturating_sub(since);
-                let answering = Instant::now();
-                answer(
-                    &mut stream,
-                    request,
-                    &mut board,
-                    &c,
-                    cfg,
-                    &mut clock,
-                    since,
-                    waited,
-                    &mut refusals,
-                );
-                pauses.answered(answering.elapsed());
+                let took = refresh.answering(|| {
+                    answer(
+                        &mut stream,
+                        request,
+                        &mut board,
+                        &c,
+                        cfg,
+                        &mut clock,
+                        since,
+                        waited,
+                        &mut refusals,
+                    )
+                });
+                pauses.answered(took);
             }
             // A long park outlives one proof: keep asking, inside the
             // Liveness rate limit, so a proof delayed behind a write burst is
@@ -1572,19 +1573,20 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                             let park = park_ms(&request, cfg);
                             parked.park((stream, request), accepted, accepted.saturating_add(park));
                         } else {
-                            let answering = Instant::now();
-                            answer(
-                                &mut stream,
-                                request,
-                                &mut board,
-                                &c,
-                                cfg,
-                                &mut clock,
-                                accepted,
-                                0,
-                                &mut refusals,
-                            );
-                            pauses.answered(answering.elapsed());
+                            let took = refresh.answering(|| {
+                                answer(
+                                    &mut stream,
+                                    request,
+                                    &mut board,
+                                    &c,
+                                    cfg,
+                                    &mut clock,
+                                    accepted,
+                                    0,
+                                    &mut refusals,
+                                )
+                            });
+                            pauses.answered(took);
                         }
                     }
                 }

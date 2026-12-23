@@ -193,6 +193,59 @@ fn unmark_partial(cli: &Cli, stdout: &str) -> String {
 }
 
 #[test]
+fn ready_selection_excludes_reservations_after_a_signed_update() {
+    use crate::quipu_backend::ReadPhase;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static QUERIES: AtomicUsize = AtomicUsize::new(0);
+    let mut f = Fixture::new();
+    f.prove(1, 3);
+    let select = |f: &mut Fixture, now| {
+        let (ids, _, _) = f
+            .board
+            .read(now, MAX_FRESH_MS, |backend, _| {
+                backend.set_read_observer(Some(|phase, begin| {
+                    if begin && matches!(phase, ReadPhase::SelectionQuery) {
+                        QUERIES.fetch_add(1, Ordering::Relaxed);
+                    }
+                }));
+                backend.ready_ids(None)
+            })
+            .unwrap();
+        assert!(QUERIES.swap(0, Ordering::Relaxed) > 0);
+        assert_eq!(ids, [f.id.clone()]);
+    };
+    select(&mut f, 4);
+    let reserved = engine::create(
+        &mut f.source,
+        &context(),
+        &CreateReq {
+            title: "reservation".into(),
+            labels: vec!["other".into(), vocab::DEPLOY_OPERATION.into()],
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .0
+    .id;
+    let waiting = engine::create(
+        &mut f.source,
+        &context(),
+        &CreateReq {
+            title: "waiting".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .0
+    .id;
+    engine::dep_add(&mut f.source, &context(), &waiting, &reserved, "blocks").unwrap();
+    f.prove(2, 1503);
+    select(&mut f, 1504);
+    select(&mut f, 1505);
+}
+
+#[test]
 fn ready_reuses_facts_across_heartbeat_and_renewed_proof() {
     use crate::quipu_backend::ReadPhase;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -412,7 +465,7 @@ fn large_signed_replica_read_latency() {
             now += super::CHALLENGE_INTERVAL_MS;
             f.prove(u8::try_from(f.challenge_calls + 1).unwrap(), now - 1);
         }
-        // The open and blocker queries are outside the selection spans.
+        // The selection spans include deferred and blocked candidates too.
         // Isolate them after a second write without warming entity facts.
         if state == "preselected" {
             let (ids, _, _) = f

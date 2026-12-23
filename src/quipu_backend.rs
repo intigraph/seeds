@@ -534,9 +534,9 @@ impl QuipuBackend {
     }
 
     /// [`vocab::ready_query`]'s answer for the current state, as two flat
-    /// reads joined here: open Actions with their ids, and the blocked-on
+    /// reads joined here: open Actions with their ids plus reservations, and the blocked-on
     /// edges of open Actions with each blocker's status, both in the project
-    /// graph. Same set: an open Action is ready unless one of its blockers
+    /// graph. An unreserved open Action is ready unless one of its blockers
     /// holds a status other than closed or tombstone. The correlated FILTER
     /// NOT EXISTS took 17 s on a ~733k-record replica (aegis-xdvg.4); these
     /// take well under one, and the edge read is bounded by open items, not
@@ -548,11 +548,18 @@ impl QuipuBackend {
     /// edge), so no blocker status is missed. The parity tests pin both.
     fn ready_ids_current(&self) -> Result<Vec<String>> {
         let g = &self.graph_iri;
+        // Keep reservations in the same query cut as the candidates, but
+        // look up the label once instead of probing absence per open Action.
         let open = format!(
-            "SELECT ?item ?id WHERE {{ GRAPH <{g}> {{ ?item <{}> \"open\" . ?item a <{}> ; <{}> ?id . FILTER NOT EXISTS {{ ?item <{}> \"{}\" }} }} }}",
+            "SELECT ?item ?id ?reserved WHERE {{ GRAPH <{g}> {{
+                {{ ?item <{}> \"open\" . ?item a <{}> ; <{}> ?id }}
+                UNION {{ ?reserved <{}> \"{}\" }}
+            }} }}",
             term::status(),
             term::work_item(),
-            term::identifier(), term::label(), vocab::DEPLOY_OPERATION
+            term::identifier(),
+            term::label(),
+            vocab::DEPLOY_OPERATION
         );
         let edges = format!(
             "SELECT ?item ?bs WHERE {{ GRAPH <{g}> {{ ?item <{}> \"open\" . ?item <{}> ?blocker . ?blocker <{}> ?bs . ?item a <{}> }} }}",
@@ -561,8 +568,13 @@ impl QuipuBackend {
             term::status(),
             term::work_item()
         );
+        let (edges, open) = {
+            let _phase = self.phase(ReadPhase::SelectionQuery);
+            (self.current_rows(&edges)?, self.current_rows(&open)?)
+        };
+        let _phase = self.phase(ReadPhase::SelectionDecode);
         let mut blocked = BTreeSet::new();
-        for row in self.current_rows(&edges)?.rows() {
+        for row in edges.rows() {
             let (Some(Value::Ref(item)), Some(bs)) = (row.get("item"), row.get("bs")) else {
                 continue;
             };
@@ -571,8 +583,12 @@ impl QuipuBackend {
                 blocked.insert(*item);
             }
         }
-        let mut ids: Vec<String> = self
-            .current_rows(&open)?
+        for row in open.rows() {
+            if let Some(Value::Ref(item)) = row.get("reserved") {
+                blocked.insert(*item);
+            }
+        }
+        let mut ids: Vec<String> = open
             .rows()
             .iter()
             .filter_map(|r| match (r.get("item"), r.get("id")) {

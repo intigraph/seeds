@@ -126,7 +126,7 @@ impl RemoteBackend {
             return Ok(None);
         };
         if cli.at.is_some() {
-            return Err(invalid("pilot has no historical read path"));
+            return Err(invalid("a bare --at number belongs to the legacy store; use --at owner-head or pass its at JSON"));
         }
         if !matches!(
             cli.command.name(),

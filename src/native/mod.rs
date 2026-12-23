@@ -70,6 +70,39 @@ mod mini;
 mod mini_live;
 
 pub fn run(cli: &Cli) -> Outcome {
+    if cli.owner_read()
+        && (!cfg!(unix)
+            || cli.mini.is_some()
+            || cli.command.writes()
+            || !matches!(
+                cli.command.name(),
+                "list"
+                    | "show"
+                    | "ready"
+                    | "blocked"
+                    | "count"
+                    | "search"
+                    | "stats"
+                    | "graph"
+                    | "changelog"
+                    | "lint"
+                    | "orphans"
+                    | "stale"
+                    | "epic status"
+                    | "epic close-eligible"
+                    | "dep list"
+                    | "comments list"
+                    | "label list"
+                    | "label list-all"
+                    | "spec-state"
+            ))
+    {
+        return error_outcome(
+            cli.wants_json(),
+            &SdError::usage("owner-qualified --at requires a historical remote board read"),
+            vec![],
+        );
+    }
     if cli.mini.is_some() {
         return mini::run(cli);
     }
@@ -1283,6 +1316,11 @@ fn actor(cli: &Cli) -> String {
 /// - **sync** (`[sync] remote`): a local store (with or without a pendant)
 ///   that `sd sync` merges with a remote.
 pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
+    if cli.owner_read() && !matches!(cfg.location, Location::Url(_)) {
+        return Err(SdError::usage(
+            "owner-qualified --at requires a remote project",
+        ));
+    }
     #[cfg(unix)]
     if let Command::AskSettle(args) = &cli.command {
         return ask_native::run(cli, cfg, args);
@@ -1913,6 +1951,7 @@ fn run_remote(cli: &Cli, cfg: &Resolved, ctx: &Ctx, url: &str) -> Result<Outcome
     let simple = match &cli.command {
         Command::Show(a)
             if a.ids.len() == 1
+                && !cli.owner_read()
                 && !a.operations_log
                 && std::env::var_os("SEEDS_GRAPH_SET_PROFILE").is_none() =>
         {
@@ -1955,15 +1994,15 @@ fn run_remote(cli: &Cli, cfg: &Resolved, ctx: &Ctx, url: &str) -> Result<Outcome
     // included, says when the server is a read replica.
     let connected = (|| {
         if let Some(a) = simple {
-            if let Some(at) = cli.at {
+            if let Some(at) = cli.legacy_tx() {
                 remote.pin_reads(at);
             }
             if let Some(snapshot) = remote.simple_show(&a.ids[0], &ledger_label(cfg))? {
-                let views = engine::show_from_snapshot(&remote, &a.ids, cli.at, snapshot)?;
+                let views = engine::show_from_snapshot(&remote, &a.ids, cli.legacy_tx(), snapshot)?;
                 return show::render(
                     a,
                     views,
-                    Some((&remote, cli.at)),
+                    Some((&remote, cli.legacy_tx())),
                     cli.wants_json(),
                     &ctx.now,
                 );
@@ -2013,6 +2052,18 @@ fn run_connected(
     ctx: &Ctx,
     remote: &mut remote::RemoteBackend,
 ) -> Result<Outcome> {
+    if cli.owner_read() {
+        let pin = remote.pin_owner(cli.at.as_ref().unwrap())?;
+        let mut outcome = run_connected_inner(cli, cfg, ctx, remote)?;
+        if cli.wants_json() {
+            let data: Json = serde_json::from_str(&outcome.stdout)
+                .map_err(|_| SdError::failed("invalid pinned read output"))?;
+            outcome.stdout = format!("{}\n", json!({"at": pin, "data": data}));
+        } else {
+            outcome.stderr.push_str(&format!("\n--at {}\n", json!(pin)));
+        }
+        return Ok(outcome);
+    }
     if let Some(outcome) = remote.graph_set_prepare(cli, ctx)? {
         return Ok(outcome);
     }
@@ -2081,7 +2132,7 @@ fn run_connected_inner(
     }
     // A pinned show or list reads only what it prints, as of its pin, instead
     // of every fact of both graphs (about 40 queries on a large board).
-    if let (Some(at), Command::Show(_) | Command::List(_)) = (cli.at, &cli.command) {
+    if let (Some(at), Command::Show(_) | Command::List(_)) = (cli.legacy_tx(), &cli.command) {
         remote.pin_reads(at);
     }
     match &cli.command {
@@ -2997,7 +3048,14 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
     if !matches!(&cli.command, Command::Doctor(_)) {
         refuse_old_vocabulary(&ledger_label(cfg), b)?;
     }
-    let at = cli.at;
+    let at = if cli.owner_read() {
+        Some(
+            b.read_pin()
+                .ok_or_else(|| SdError::refused("missing owner pin"))?,
+        )
+    } else {
+        cli.legacy_tx()
+    };
     if at.is_some()
         && matches!(
             &cli.command,

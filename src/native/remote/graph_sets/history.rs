@@ -114,28 +114,11 @@ impl Mode {
     ///
     /// Returns the owner coordinate (without `local_tx`) history is pinned to.
     pub(in crate::native::remote) fn history_admit(&self, remote: &RemoteBackend) -> Result<Value> {
-        let url = format!("{}/transactions?qualified=true&limit=1", self.profile.base);
-        let response = quipu_read_request(remote.agent.get(&url), "transactions")
-            .timeout(Duration::from_secs(10))
-            .set("Accept", "application/json")
-            .set(
-                "Authorization",
-                &format!("Bearer {}", remote.token.as_ref().unwrap()),
-            )
-            .call()
-            .map_err(http_error)?;
-        let log: Value =
-            serde_json::from_str(&body(response)?).map_err(|_| invalid("qualified log JSON"))?;
-        let cursor = log["next_cursor"]
-            .as_array()
-            .ok_or_else(|| invalid("server does not serve owner-qualified history"))?;
-        if !cursor.iter().any(|c| {
-            c["store_id"] == self.profile.store_id && c["log_epoch"] == self.profile.log_epoch
-        }) {
-            return Err(invalid(
-                "profile owner or epoch is absent from the qualified log",
-            ));
-        }
+        remote.check_owner_log(
+            remote.token.as_ref().unwrap(),
+            &self.profile.store_id,
+            &self.profile.log_epoch,
+        )?;
         self.history_head.set(Some(self.owner_head(remote)?));
         Ok(json!({
             "store_id": self.profile.store_id,
@@ -181,36 +164,195 @@ impl Mode {
         }
         let text = owner_dataset_query(query, &self.profile.read_graphs)?;
         let input = json!({"query": text, "tx": self.coordinate(local_tx)});
-        let response = match self
-            .request(remote, "/query", true)
-            .send_string(&input.to_string())
-        {
-            Ok(response) => response,
-            Err(ureq::Error::Status(400, response)) => {
-                return Err(SdError::usage(format!(
-                    "quipu refused the owner-qualified history read at local_tx {local_tx}; \
+        pinned_answer(self.request(remote, "/query", true), input, local_tx)
+    }
+}
+
+fn pinned_answer(request: ureq::Request, input: Value, local_tx: u64) -> Result<String> {
+    let response = match request.send_string(&input.to_string()) {
+        Ok(response) => response,
+        Err(ureq::Error::Status(400, response)) => {
+            return Err(SdError::usage(format!(
+                "quipu refused the owner-qualified history read at local_tx {local_tx}; \
                      no partial history"
-                ))
-                .with_details(json!({
-                    "code": "history_owner_refused",
-                    "http_status": 400,
-                    "pin": self.coordinate(local_tx),
-                    "refusal": refusal_text(response),
-                })));
-            }
-            Err(error) => return Err(http_error(error)),
-        };
-        let text = body(response)?;
-        let value: Value =
-            serde_json::from_str(&text).map_err(|_| invalid("historical answer JSON"))?;
-        if value.get("error").is_some()
-            || value.get("truncated").is_some_and(|v| v != false)
-            || (value.get("boolean").and_then(Value::as_bool).is_none()
-                && !value["results"]["bindings"].is_array())
-        {
-            return Err(invalid("historical answer incomplete or malformed"));
+            ))
+            .with_details(json!({
+                "code": "history_owner_refused",
+                "http_status": 400,
+                "pin": input["tx"],
+                "refusal": refusal_text(response),
+            })));
         }
-        Ok(text)
+        Err(error) => return Err(http_error(error)),
+    };
+    let text = body(response)?;
+    let value: Value =
+        serde_json::from_str(&text).map_err(|_| invalid("historical answer JSON"))?;
+    if value.get("error").is_some()
+        || value.get("truncated").is_some_and(|v| v != false)
+        || (value.get("boolean").and_then(Value::as_bool).is_none()
+            && !value["results"]["bindings"].is_array())
+    {
+        return Err(invalid("historical answer incomplete or malformed"));
+    }
+    Ok(text)
+}
+
+use crate::native::cli::{At, OwnerPin};
+
+impl RemoteBackend {
+    fn check_owner_log(&self, bearer: &str, store_id: &str, log_epoch: &str) -> Result<()> {
+        let url = format!("{}/transactions?qualified=true&limit=1", self.base);
+        let response = quipu_read_request(self.agent.get(&url), "transactions")
+            .timeout(Duration::from_secs(10))
+            .set("Accept", "application/json")
+            .set("Authorization", &format!("Bearer {}", bearer))
+            .call()
+            .map_err(http_error)?;
+        let log: Value =
+            serde_json::from_str(&body(response)?).map_err(|_| invalid("qualified log JSON"))?;
+        if log.get("error").is_some() || log.get("truncated").is_some_and(|v| v != false) {
+            return Err(invalid("incomplete qualified log"));
+        }
+        let cursor = log["next_cursor"]
+            .as_array()
+            .ok_or_else(|| invalid("server does not serve owner-qualified history"))?;
+        if !cursor
+            .iter()
+            .any(|c| c["store_id"] == store_id && c["log_epoch"] == log_epoch)
+        {
+            return Err(invalid(
+                "profile owner or epoch is absent from the qualified log",
+            ));
+        }
+        Ok(())
+    }
+
+    fn owner_request(&self, path: &str) -> Result<ureq::Request> {
+        if let Some(mode) = &self.graph_sets {
+            return Ok(mode.request(self, path, true));
+        }
+        let bearer = self
+            .read_token
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid("owner reads require a configured read bearer"))?;
+        crate::native::result::request_phase(false);
+        Ok(quipu_read_request(
+            self.agent.post(&format!("{}{path}", self.base)),
+            "graph-set",
+        )
+        .timeout(Duration::from_secs(10))
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/sparql-results+json")
+        .set("Authorization", &format!("Bearer {bearer}")))
+    }
+
+    fn owner_graphs(&self) -> Vec<String> {
+        let mut graphs = super::super::identity_graphs(&self.graph);
+        graphs.insert(super::super::provenance_graph(&self.graph));
+        graphs.into_iter().collect()
+    }
+
+    fn read_owner_head(&self) -> Result<OwnerPin> {
+        let graphs = self.owner_graphs();
+        let response = self
+            .owner_request("/graph-sets/query")?
+            .send_string(&json!({"query":"ASK {}", "graphs":graphs}).to_string())
+            .map_err(http_error)?;
+        let token = response
+            .header("quipu-composition-cut")
+            .ok_or_else(|| invalid("missing owner cut"))?;
+        let cut = super::transport::checked_cut(token, &graphs, None)?;
+        let answer: Value =
+            serde_json::from_str(&body(response)?).map_err(|_| invalid("owner control JSON"))?;
+        if answer["boolean"] != true
+            || answer.get("error").is_some()
+            || answer.get("truncated").is_some_and(|v| v != false)
+        {
+            return Err(invalid("incomplete owner control"));
+        }
+        let member = &cut["members"][&self.graph];
+        let head = OwnerPin {
+            store_id: member["store_id"].as_str().unwrap().into(),
+            log_epoch: member["log_epoch"].as_str().unwrap().into(),
+            local_tx: member["local_tx"].as_u64().unwrap(),
+        };
+        if graphs
+            .iter()
+            .any(|g| cut["members"][g]["local_tx"] != head.local_tx)
+        {
+            return Err(invalid("inconsistent owner head"));
+        }
+        Ok(head)
+    }
+
+    pub(crate) fn pin_owner(&mut self, at: &At) -> Result<OwnerPin> {
+        let pin = match at {
+            At::OwnerHead => self.read_owner_head()?,
+            At::Owner(pin) => pin.clone(),
+            At::Legacy(_) => return Err(invalid("a bare legacy pin cannot identify an owner")),
+        };
+        if let Some(mode) = &self.graph_sets {
+            if pin.store_id != mode.profile.store_id || pin.log_epoch != mode.profile.log_epoch {
+                return Err(invalid("owner differs from selected profile"));
+            }
+        }
+        // Central reads can replay a known pin without access to the separate
+        // graph-set registry. Verify capability before sending an object tx.
+        let bearer = if self.graph_sets.is_some() {
+            &self.token
+        } else {
+            &self.read_token
+        };
+        self.check_owner_log(
+            bearer
+                .as_deref()
+                .ok_or_else(|| invalid("owner reads require a read bearer"))?,
+            &pin.store_id,
+            &pin.log_epoch,
+        )?;
+        if pin.local_tx == 0 {
+            return Err(invalid("no committed owner transaction at this pin"));
+        }
+        self.read_pin.set(Some(pin.local_tx));
+        self.owner_pin = Some(pin.clone());
+        // A historical query before the project arrived can succeed with no rows.
+        let [main, eph] = self.both_graphs();
+        let query = format!("ASK {{ {{ GRAPH <{main}> {{ ?s ?p ?o }} }} UNION {{ GRAPH <{eph}> {{ ?s ?p ?o }} }} }}");
+        let answer = self.post(
+            "/query",
+            "application/json",
+            &json!({"query":query}).to_string(),
+            false,
+        )?;
+        if serde_json::from_str::<Value>(&answer).map_err(|_| invalid("owner presence answer"))?
+            ["boolean"]
+            != true
+        {
+            return Err(invalid(
+                "no project facts at this owner pin; pre-cutover or empty project",
+            ));
+        }
+        Ok(pin)
+    }
+
+    pub(in crate::native::remote) fn owner_query(
+        &self,
+        pin: &OwnerPin,
+        body: &str,
+    ) -> Result<String> {
+        let (query, tx) =
+            historical_input(body)?.ok_or_else(|| invalid("missing owner transaction"))?;
+        if tx != pin.local_tx {
+            return Err(invalid("different owner transaction"));
+        }
+        let query = owner_dataset_query(&query, &self.owner_graphs())?;
+        pinned_answer(
+            self.owner_request("/query")?,
+            json!({"query":query, "tx":pin}),
+            tx,
+        )
     }
 }
 

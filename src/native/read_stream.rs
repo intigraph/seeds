@@ -682,7 +682,7 @@ fn render(
             .transaction_head()
             .ok()
             .and_then(|h| u64::try_from(h).ok());
-        cli.at = (head != Some(local_tx)).then_some(local_tx);
+        cli.at = (head != Some(local_tx)).then_some(super::cli::At::Legacy(local_tx));
         let dispatched = super::dispatch(&cli, cfg, &ctx, backend);
         // The backend outlives this request: never let one client's typed
         // links answer another's read.

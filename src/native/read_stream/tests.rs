@@ -217,7 +217,7 @@ fn ready_selection_excludes_reservations_after_a_signed_update() {
         ids
     };
     assert_eq!(select(&mut f, 4, 1), std::slice::from_ref(&f.id));
-    let reserved = engine::create(
+    engine::create(
         &mut f.source,
         &context(),
         &CreateReq {
@@ -226,9 +226,7 @@ fn ready_selection_excludes_reservations_after_a_signed_update() {
             ..Default::default()
         },
     )
-    .unwrap()
-    .0
-    .id;
+    .unwrap();
     let waiting = engine::create(
         &mut f.source,
         &context(),
@@ -240,14 +238,21 @@ fn ready_selection_excludes_reservations_after_a_signed_update() {
     .unwrap()
     .0
     .id;
-    engine::dep_add(&mut f.source, &context(), &waiting, &reserved, "blocks").unwrap();
+    engine::dep_add(&mut f.source, &context(), &waiting, &f.id, "blocks").unwrap();
     f.prove(2, 1503);
     assert_eq!(select(&mut f, 1504, 1), std::slice::from_ref(&f.id));
     assert_eq!(select(&mut f, 1505, 0), std::slice::from_ref(&f.id));
 
-    engine::close(&mut f.source, &context(), &[reserved], Some("done"), false).unwrap();
+    engine::close(
+        &mut f.source,
+        &context(),
+        std::slice::from_ref(&f.id),
+        Some("done"),
+        false,
+    )
+    .unwrap();
     f.prove(3, 3003);
-    assert!(select(&mut f, 3004, 1).contains(&waiting));
+    assert_eq!(select(&mut f, 3004, 1), [waiting]);
 }
 
 #[test]

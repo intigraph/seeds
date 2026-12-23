@@ -969,22 +969,21 @@ fn result_envelope_malformed_remote_read_stays_failed() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let thread = std::thread::spawn(move || {
         // A simple `show` is one POST /query: no health or stats preflight.
-        for reply in ["private malformed response"] {
-            let (mut stream, _) = test_tcp::accept_until(
-                &listener,
-                std::time::Instant::now() + std::time::Duration::from_secs(30),
-                || false,
-            )
-            .unwrap()
-            .unwrap();
-            drain_http_request(&stream);
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                reply.len()
-            )
-            .unwrap();
-        }
+        let reply = "private malformed response";
+        let (mut stream, _) = test_tcp::accept_until(
+            &listener,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            || false,
+        )
+        .unwrap()
+        .unwrap();
+        drain_http_request(&stream);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        )
+        .unwrap();
     });
     let sb = Sandbox::new("envelope-malformed-read");
     let o = sb

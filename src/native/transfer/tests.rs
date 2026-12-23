@@ -465,7 +465,7 @@ fn repository_dot_segments_refuse_before_credential_read_or_http() {
             ..Default::default()
         };
         let client = http::Client::new("http://127.0.0.1:1", &args).unwrap();
-        let result = github::Github::new(
+        let result = Provider::Github.adapter(
             Config {
                 endpoint: "http://127.0.0.1:1".into(),
                 repository: Some(repository.into()),
@@ -473,5 +473,26 @@ fn repository_dot_segments_refuse_before_credential_read_or_http() {
             client,
         );
         assert!(result.is_err());
+    }
+}
+
+#[test]
+fn transfer_routing_preserves_preview_and_pendant_destinations() {
+    use clap::Parser;
+    for (verb, flag) in [("export", "--to"), ("import", "--from")] {
+        let preview = Cli::try_parse_from(["sd", verb, flag, "github"]).unwrap();
+        assert!(selected(&preview.command));
+        assert!(!preview.command.writes());
+        let execute = Cli::try_parse_from(["sd", verb, flag, "github", "--execute"]).unwrap();
+        assert!(execute.command.writes());
+    }
+    assert_eq!(json!(Provider::target(Some("github"))), json!("github"));
+    for name in ["forgejo", "gitlab", "GitHub", "github/"] {
+        assert!(Cli::try_parse_from(["sd", "import", "--from", name]).is_err());
+        let pendant = Cli::try_parse_from(["sd", "export", "--to", name]).unwrap();
+        assert!(!selected(&pendant.command));
+        validate_selection(&pendant.command).unwrap();
+        let invalid = Cli::try_parse_from(["sd", "export", "--to", name, "--execute"]).unwrap();
+        assert!(validate_selection(&invalid.command).is_err());
     }
 }

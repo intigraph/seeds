@@ -1,6 +1,7 @@
 //! One-shot task-manager transfers. All I/O stays in the native boundary.
-mod github;
 mod http;
+mod providers;
+pub use providers::Provider;
 mod records;
 
 use super::{
@@ -95,7 +96,7 @@ pub(super) trait Adapter {
 }
 
 pub fn is_target(to: Option<&str>) -> bool {
-    matches!(to, Some("github"))
+    Provider::target(to).is_some()
 }
 pub fn validate_selection(command: &Command) -> Result<()> {
     let args = match command {
@@ -128,17 +129,18 @@ pub(super) fn conflict(message: &str) -> SdError {
 
 pub fn run(cli: &Cli, cfg: &Resolved, ctx: &Ctx, backend: &mut dyn Backend) -> Result<Outcome> {
     let (provider, args, exporting) = match &cli.command {
-        Command::Export(a) => (a.to.as_deref().unwrap_or_default(), &a.transfer, true),
+        Command::Export(a) => (Provider::target(a.to.as_deref()), &a.transfer, true),
         Command::Import(a) => {
             if a.dir.is_some() || a.prefer.is_some() || a.replace {
                 return Err(SdError::usage(
                     "external import cannot use pendant directory, --prefer or --replace",
                 ));
             }
-            (a.from.as_deref().unwrap_or_default(), &a.transfer, false)
+            (a.from, &a.transfer, false)
         }
         _ => return Err(SdError::usage("not a task-manager transfer")),
     };
+    let provider = provider.ok_or_else(|| SdError::usage("unknown task-manager adapter"))?;
     if cli.at.is_some() {
         return Err(SdError::usage(
             "task-manager transfers require current state, not --at",
@@ -167,10 +169,7 @@ pub fn run(cli: &Cli, cfg: &Resolved, ctx: &Ctx, backend: &mut dyn Backend) -> R
     let config: Config =
         toml::from_str(&data).map_err(|_| SdError::usage("invalid adapter configuration"))?;
     let client = http::Client::new(&config.endpoint, args)?;
-    let adapter: Box<dyn Adapter> = match provider {
-        "github" => Box::new(github::Github::new(config, client)?),
-        _ => return Err(SdError::usage("unknown task-manager adapter")),
-    };
+    let adapter = provider.adapter(config, client)?;
     let operations = if exporting {
         records::export(
             backend,

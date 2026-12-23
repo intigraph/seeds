@@ -42,6 +42,8 @@ wasm-test:
 
 # Everything the native CI job runs
 check:
+    python3 -B scripts/test_forge_lint.py
+    python3 scripts/forge_lint.py --provider-dir src/native/transfer/providers
     cargo fmt --check
     python3 scripts/test-repository-knowledge.py
     cargo clippy --all-targets -- -D warnings

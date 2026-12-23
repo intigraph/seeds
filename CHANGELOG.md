@@ -4,6 +4,36 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-12-23
+
+### Added
+
+- *(haul)* Model nonblocking membership and exclude hauls from board counts ([cc1fb4e](https://github.com/scbrown/seeds/commit/cc1fb4e7c2427eb5ad69fcf8cb5871880ecf2240))
+- *(haul)* Create, inspect and edit ordered context plans atomically ([dc3165c](https://github.com/scbrown/seeds/commit/dc3165c05c74d504ebf2b62167ef20b697e3f558))
+- *(metrics)* Send an optional agent class with Quipu requests (#552) ([d2481ec](https://github.com/scbrown/seeds/commit/d2481eccd39e84f6d29a2561f91c464b525d8222))
+- *(haul)* Record job starts, finishes and actuals (#555) ([fe64e80](https://github.com/scbrown/seeds/commit/fe64e807dafb5a9a82c9ab6c26bf6a10f73f993d))
+
+### Changed
+
+- *(transfer)* Centralize forge selection and lint caller dispatch (#553) ([abb2266](https://github.com/scbrown/seeds/commit/abb2266c96f64ac3c7fc7bb04734c8f7774c1b94))
+
+### Fixed
+
+- *(haul)* Require a plan and ordered members when creating a haul ([1ae32e3](https://github.com/scbrown/seeds/commit/1ae32e3ff376b18bc1d435d5e92b2e131dac9d42))
+- *(cli)* Keep successful quiet creates silent above the timing threshold ([438cb13](https://github.com/scbrown/seeds/commit/438cb13ee8f78faf2038ca62adeadba52df0ad81))
+- *(cli)* Pin routed board reads to an owner transaction (#556) ([6f59ee3](https://github.com/scbrown/seeds/commit/6f59ee35efd699ce0359f62eca5935a656872423))
+
+### Testing
+
+- *(cli)* Drain complete show requests before returning fixture errors ([3e1c8dd](https://github.com/scbrown/seeds/commit/3e1c8ddcef6436f8154f09cc38fd259cd03f7623))
+- *(cli)* Simplify the one-response HTTP fixture ([0ef6191](https://github.com/scbrown/seeds/commit/0ef6191f459e3fd51247db2c18c1c32a0db37c66))
+- *(haul)* Verify store admission and quiet create refusals ([73c256e](https://github.com/scbrown/seeds/commit/73c256e1aa15f61a1f2a9aea6d859f269c6a713f))
+- *(reader)* Isolate ready lookup cost after replica updates (#554) ([8cac4f1](https://github.com/scbrown/seeds/commit/8cac4f10b1605976c2ff078d5668114afa67a86d))
+
+### Perf
+
+- *(intake)* Run remote create duplicate checks concurrently (#557) ([c16143d](https://github.com/scbrown/seeds/commit/c16143dbe0d709c3214378c6e329f5bc55f690af))
+
 ## [0.44.10] - 2026-12-21
 
 ### Fixed

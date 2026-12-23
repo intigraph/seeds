@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.47.1] - 2026-12-23
+
+### Fixed
+
+- *(read-stream)* Read the live head without scanning the board (#572) ([8401f56](https://github.com/scbrown/seeds/commit/8401f56656489bcfd92e044b94440e307031dba1))
+
 ## [0.47.0] - 2026-12-23
 
 ### Added

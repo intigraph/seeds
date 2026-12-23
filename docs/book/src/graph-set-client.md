@@ -63,6 +63,33 @@ reads requires the qualified log and historical query permissions alone.
 The selected profile, when present, still requires its normal controls and
 must agree with the pin.
 
+### Owner pin refusals
+
+For `--at owner-head` and coordinate replay, match the exact JSON
+`error.message` as `graph-set mode: <reason>; no legacy fallback`.
+Stderr adds the prefix `sd: `. These refusals exit 5 with empty stdout in
+text mode. With `--json`, stdout contains `error.code` set to `REFUSED`
+and the specific code below.
+
+| `error.details.code` | Exact reason |
+| --- | --- |
+| `owner_store_mismatch` | `store_id differs from selected profile` |
+| `owner_epoch_mismatch` | `log_epoch differs from selected profile` |
+| `owner_epoch_stale` | `stale owner epoch in qualified log` |
+| `owner_absent` | `store absent from qualified log: wrong owner or owner not attached` |
+| `owner_log_missing` | `server does not serve owner-qualified history` |
+| `owner_log_incomplete` | `incomplete qualified log` |
+| `owner_log_malformed` | `qualified log JSON` |
+| `owner_log_refused` | `authenticated request refused` |
+
+Profile checks compare the store first, even when both fields differ.
+Central reads skip these two checks. A complete log can establish a stale
+epoch for a known store. If the store is absent, the client cannot distinguish
+a wrong owner from an unattached owner. The last four outcomes leave the
+owner unknown. The client stops without retrying or reading unpinned data.
+
+### Owner history
+
 `sd history` reads the owner's own history when the server admits it. The
 server must answer `GET /transactions?qualified=true` with a `next_cursor`
 vector that names the profile's `store_id` and `log_epoch`; a server without

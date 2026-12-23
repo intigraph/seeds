@@ -294,11 +294,11 @@ READ_GRAPHS = [RG] + [RG + suffix for suffix in [
 RS = "https://seeds.local/item/sd-routed"
 
 
-def routed_cut(head):
+def routed_cut(head, owner=OWNER):
     import base64
     members = {
-        g: {"generation": 1, "local_tx": head, "log_epoch": OWNER["log_epoch"],
-            "policy": "fixture-policy", "store_id": OWNER["store_id"]}
+        g: {"generation": 1, "local_tx": head, "log_epoch": owner["log_epoch"],
+            "policy": "fixture-policy", "store_id": owner["store_id"]}
         for g in READ_GRAPHS
     }
     raw = json.dumps({"catalog_revision": 1, "members": members, "version": 1},
@@ -306,7 +306,7 @@ def routed_cut(head):
     return "qcut1." + base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def run_routed(mode, args=("history", "sd-routed")):
+def run_routed(mode, args=("history", "sd-routed"), *, profile_selected=True, exercise=None):
     # The seed is written at owner local_tx 10, 20 and 30; the head is 30.
     # "precutover": it arrived at cutover already at revision 4.
     first = 4 if mode == "precutover" else 1
@@ -351,8 +351,13 @@ def run_routed(mode, args=("history", "sd-routed")):
                 return {"head": {"vars": ["probe"]},
                         "results": {"bindings": [{"probe": term("complete")}]}, "truncated": False}
             rows = []
-            if "<" + RS + ">" in q and "?p" in q and "?o" in q and "GRAPH <" + RG + ">" in q:
+            if exercise and q.startswith("SELECT ?s ") and ON + "status" in q and "GRAPH <" + RG + ">" in q:
+                rows = [{"s": term(RS, "uri")}]
+            elif "<" + RS + ">" in q and "?p" in q and "?o" in q and "GRAPH <" + RG + ">" in q:
                 rows = [{"s": term(RS, "uri"), "p": term(p, "uri"), "o": o} for p, o in facts(tx)]
+                if q.startswith("SELECT ?g "):
+                    for row in rows:
+                        row["g"] = term("0")
             return {"head": {"vars": list(rows[0]) if rows else []},
                     "results": {"bindings": rows}, "truncated": False}
 
@@ -371,6 +376,20 @@ def run_routed(mode, args=("history", "sd-routed")):
                 if mode == "legacy-shape":
                     self.reply({"count": 1, "transactions": [{"id": 1}]})
                     return
+                if mode == "refused":
+                    self.reply({"error": "synthetic-fixture-reader"}, 403)
+                    return
+                if mode == "truncated":
+                    self.reply({"truncated": True, "next_cursor": []})
+                    return
+                if mode == "invalid-json":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{")
+                    return
+                if mode == "malformed":
+                    self.reply({"next_cursor": [{**OWNER, "local_tx": 1}, {"store_id": OWNER["store_id"]}]})
+                    return
                 owner = dict(OWNER)
                 if mode == "stale-epoch":
                     owner["log_epoch"] = "fixture-epoch-retired"
@@ -388,7 +407,14 @@ def run_routed(mode, args=("history", "sd-routed")):
                     self.reply({"error": "composed read denied"}, 403)
                     return
                 assert sorted(b["graphs"]) == sorted(READ_GRAPHS), b
-                self.reply(self.answer(b["query"], None), cut=routed_cut(30))
+                head = OWNER
+                # Change the captured coordinate only after profile controls.
+                if mode in BAD_PINS and any(
+                    path == self.path and body["graphs"] == ["urn:fixture:denied"]
+                    for _, path, body in requests
+                ):
+                    head = BAD_PINS[mode]
+                self.reply(self.answer(b["query"], None), cut=routed_cut(30, head))
                 return
             if self.path == "/query":
                 tx = b["tx"]
@@ -454,15 +480,90 @@ def run_routed(mode, args=("history", "sd-routed")):
                    SEEDS_LEGACY_QUIPU_URL=f"http://127.0.0.1:{legacy.server_port}",
                    SEEDS_LEGACY_GRAPH=G)
         binary = pathlib.Path(os.environ.get("HISTORY_SD", "target/debug/sd")).resolve()
-        proc = subprocess.run(
-            [str(binary), "--quipu", base, "--graph", RG, "--json", *args],
-            env=env, capture_output=True, text=True, timeout=60)
-    owner.shutdown()
-    legacy.shutdown()
-    out = json.loads(proc.stdout) if proc.stdout.strip() else {}
-    assert not legacy_requests, (mode, legacy_requests)
-    return {"mode": mode, "exit": proc.returncode, "out": out, "stderr": proc.stderr,
-            "pinned": pinned, "requests": requests}
+        if not profile_selected:
+            env.pop("SEEDS_GRAPH_SET_PROFILE")
+
+        def invoke(fault, command, as_json=True):
+            nonlocal mode
+            mode = fault
+            requests.clear()
+            pinned.clear()
+            proc = subprocess.run(
+                [str(binary), "--quipu", base, "--graph", RG, *(["--json"] if as_json else []), *command],
+                env=env, capture_output=True, text=True, timeout=60)
+            assert not legacy_requests, (mode, legacy_requests)
+            if not as_json:
+                assert proc.stdout == "", proc
+            out = json.loads(proc.stdout) if proc.stdout.strip() else {}
+            return {"mode": mode, "exit": proc.returncode, "out": out, "stderr": proc.stderr,
+                    "pinned": pinned.copy(), "requests": requests.copy()}
+
+        try:
+            if exercise:
+                return exercise(invoke, profile_selected)
+            return invoke(mode, args)
+        finally:
+            owner.shutdown()
+            legacy.shutdown()
+
+
+BAD_PINS = {
+    "wrong-store": {**OWNER, "store_id": "fixture-other-owner"},
+    "wrong-epoch": {**OWNER, "log_epoch": "fixture-epoch-retired"},
+    "both": {"store_id": "fixture-other-owner", "log_epoch": "fixture-epoch-retired"},
+}
+
+
+def check_owner_errors(invoke, selected):
+    cases = {
+        "stale-epoch": ("owner_epoch_stale", "stale owner epoch in qualified log"),
+        "foreign-owner": ("owner_absent", "store absent from qualified log: wrong owner or owner not attached"),
+        "legacy-shape": ("owner_log_missing", "server does not serve owner-qualified history"),
+        "truncated": ("owner_log_incomplete", "incomplete qualified log"),
+        "invalid-json": ("owner_log_malformed", "qualified log JSON"),
+        "malformed": ("owner_log_malformed", "qualified log JSON"),
+        "refused": ("owner_log_refused", "authenticated request refused"),
+    }
+    if selected:
+        cases["wrong-store"] = cases["both"] = ("owner_store_mismatch", "store_id differs from selected profile")
+        cases["wrong-epoch"] = ("owner_epoch_mismatch", "log_epoch differs from selected profile")
+    good = {**OWNER, "local_tx": 10}
+    for verb in [["list"], ["show", "sd-routed"]]:
+        for fault, (code, reason) in cases.items():
+            for capture in (False, True):
+                pin = "owner-head" if capture else json.dumps({**good, **BAD_PINS.get(fault, {})})
+                for as_json in (False, True):
+                    r = invoke(fault, [*verb, "--at", pin], as_json)
+                    msg = f"graph-set mode: {reason}; no legacy fallback"
+                    assert r["exit"] == 5 and not r["pinned"], r
+                    assert r["stderr"].strip() == "sd: " + msg, r
+                    if as_json:
+                        error = r["out"]["error"]
+                        assert error["code"] == "REFUSED" and error["message"] == msg, r
+                        assert error["details"]["code"] == code, r
+                        if fault == "refused":
+                            assert error["details"]["http_status"] == 403, r
+                        for secret in ("fixture-other-owner", "fixture-epoch-retired", "synthetic-fixture-reader"):
+                            assert secret not in json.dumps(r["out"]), r
+                    paths = [path for _, path, _ in r["requests"]]
+                    expected = ["/health"]
+                    if selected:
+                        expected += ["/version", "/graph-sets/query", "/graph-sets/query"]
+                    if capture:
+                        expected.append("/graph-sets/query")
+                    if fault not in BAD_PINS:
+                        expected.append("/transactions")
+                    assert paths == expected, r
+                restored = invoke("admitted", [*verb, "--at", json.dumps(good)])
+                assert restored["exit"] == 0 and restored["out"]["at"] == good, restored
+                data = restored["out"]["data"]
+                rows = data["issues"] if verb == ["list"] else data
+                assert [(row["id"], row["title"]) for row in rows] == [("sd-routed", "version 1")], restored
+                assert set(restored["pinned"]) == {10}, restored
+
+
+for selected in (True, False):
+    run_routed("admitted", profile_selected=selected, exercise=check_owner_errors)
 
 
 for failure in ("owner-unavailable", "before-move", "short-answer", "pinned-400"):

@@ -200,6 +200,10 @@ fn pinned_answer(request: ureq::Request, input: Value, local_tx: u64) -> Result<
 
 use crate::native::cli::{At, OwnerPin};
 
+fn owner_error(code: &str, reason: &str) -> SdError {
+    invalid(reason).with_details(json!({"code": code}))
+}
+
 impl RemoteBackend {
     fn check_owner_log(&self, bearer: &str, store_id: &str, log_epoch: &str) -> Result<()> {
         let url = format!("{}/transactions?qualified=true&limit=1", self.base);
@@ -208,21 +212,55 @@ impl RemoteBackend {
             .set("Accept", "application/json")
             .set("Authorization", &format!("Bearer {}", bearer))
             .call()
-            .map_err(http_error)?;
-        let log: Value =
-            serde_json::from_str(&body(response)?).map_err(|_| invalid("qualified log JSON"))?;
+            .map_err(|error| {
+                let mut error = http_error(error);
+                if let Some(details) = &mut error.details {
+                    details["code"] = json!("owner_log_refused");
+                }
+                error
+            })?;
+        let malformed = || owner_error("owner_log_malformed", "qualified log JSON");
+        let log: Value = serde_json::from_str(&body(response)?).map_err(|_| malformed())?;
         if log.get("error").is_some() || log.get("truncated").is_some_and(|v| v != false) {
-            return Err(invalid("incomplete qualified log"));
+            return Err(owner_error(
+                "owner_log_incomplete",
+                "incomplete qualified log",
+            ));
         }
-        let cursor = log["next_cursor"]
-            .as_array()
-            .ok_or_else(|| invalid("server does not serve owner-qualified history"))?;
-        if !cursor
-            .iter()
-            .any(|c| c["store_id"] == store_id && c["log_epoch"] == log_epoch)
-        {
-            return Err(invalid(
-                "profile owner or epoch is absent from the qualified log",
+        let cursor = log["next_cursor"].as_array().ok_or_else(|| {
+            owner_error(
+                "owner_log_missing",
+                "server does not serve owner-qualified history",
+            )
+        })?;
+        // Validate the entire cursor before drawing conclusions about membership.
+        let mut found_store = false;
+        let mut found_epoch = false;
+        for entry in cursor {
+            let store = entry["store_id"]
+                .as_str()
+                .filter(|s| identifier(s))
+                .ok_or_else(malformed)?;
+            let epoch = entry["log_epoch"]
+                .as_str()
+                .filter(|s| identifier(s))
+                .ok_or_else(malformed)?;
+            entry["local_tx"].as_u64().ok_or_else(malformed)?;
+            if store == store_id {
+                found_store = true;
+                found_epoch |= epoch == log_epoch;
+            }
+        }
+        if !found_store {
+            return Err(owner_error(
+                "owner_absent",
+                "store absent from qualified log: wrong owner or owner not attached",
+            ));
+        }
+        if !found_epoch {
+            return Err(owner_error(
+                "owner_epoch_stale",
+                "stale owner epoch in qualified log",
             ));
         }
         Ok(())
@@ -294,8 +332,17 @@ impl RemoteBackend {
             At::Legacy(_) => return Err(invalid("a bare legacy pin cannot identify an owner")),
         };
         if let Some(mode) = &self.graph_sets {
-            if pin.store_id != mode.profile.store_id || pin.log_epoch != mode.profile.log_epoch {
-                return Err(invalid("owner differs from selected profile"));
+            if pin.store_id != mode.profile.store_id {
+                return Err(owner_error(
+                    "owner_store_mismatch",
+                    "store_id differs from selected profile",
+                ));
+            }
+            if pin.log_epoch != mode.profile.log_epoch {
+                return Err(owner_error(
+                    "owner_epoch_mismatch",
+                    "log_epoch differs from selected profile",
+                ));
             }
         }
         // Central reads can replay a known pin without access to the separate

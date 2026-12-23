@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.47.0] - 2026-12-23
+
+### Added
+
+- *(ready)* Show validated bound hauls at the first member’s rank (#564) ([22472bf](https://github.com/scbrown/seeds/commit/22472bfe2e7cef1b11d6fe8e02ccc00cd914a320))
+
+### Fixed
+
+- *(reader)* Retry interrupted snapshots sooner and report image age (#568) ([576abed](https://github.com/scbrown/seeds/commit/576abedf676239a285c5fa8cdbe8495e19d166ac))
+- *(read-stream)* Report a failed temp cleanup with the published state (#571) ([a4c8af6](https://github.com/scbrown/seeds/commit/a4c8af65920ffb24afaf1a68f70ac9f64dbbfb38))
+
+### Perf
+
+- *(ready)* Select push replica candidates in one indexed read (#569) ([df155f8](https://github.com/scbrown/seeds/commit/df155f8a115301dcb0bac65684055b0be90b67a1))
+
 ## [0.46.1] - 2026-12-23
 
 ### Fixed

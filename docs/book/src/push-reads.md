@@ -186,8 +186,21 @@ replaces an existing file. It opens no stream, socket or network connection and
 reads no credential, so it can run on a copy of the same pinned cut while the
 reader serves. On any error (a write error, an image that does not resume, or a
 file that appeared at the staged path meanwhile) it exits non-zero and nothing
-is published; only its own temporary file is removed. The output reports
-`replay_ms`, `write_ms`, `bytes` and `source_tx`.
+is published; only its own temporary file is removed, and if that removal
+fails the error says so. The output reports `replay_ms`, `write_ms`, `bytes`
+and `source_tx`. If the image was published and verified but its temporary
+file could not be removed, the command exits 1 with `"published": true` and
+`temp_left` naming the file and the error: the image is usable, and the
+leftover file is removed by hand. Its error code is
+`SNAPSHOT_PUBLISHED_CLEANUP_FAILED` with category `PARTIAL`. A run that failed
+before publication and also left its temporary file behind exits non-zero with
+`SNAPSHOT_UNPUBLISHED_CLEANUP_FAILED`. A `--result-json` failure carries no
+paths or OS text, so those codes are how automation tells the two apart.
+
+Writes never remove a file they did not create, so a crash (of the reader's
+own refresh or of `--write-snapshot`) can leave a temporary file next to the
+image, named `.<image name>.<pid>.<nanoseconds>.<n>.tmp`. Nothing reads it.
+Remove it by hand once no process with that pid is running.
 
 The staged path must be absolute, in a directory private to this UID, and must
 not exist yet (no file, directory or symlink, even dangling). It must not name

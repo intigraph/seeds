@@ -1079,6 +1079,10 @@ fn open_stream(
 /// that cannot be read is UNKNOWN, never a pass. N is a flag, not a packet
 /// key: older readers refuse unknown packet keys, the rollback target too.
 /// Replies carry no source commit time, so the bound is in transactions.
+///
+/// The verdict is about the file at the staged path. A serving reader may
+/// publish a newer image there while this one loads, so a replaced image
+/// starts the whole check again, once; replaced twice is UNKNOWN.
 pub fn check_snapshot(
     cfg: &Resolved,
     path: &Path,
@@ -1086,12 +1090,14 @@ pub fn check_snapshot(
     max_lag_tx: u64,
 ) -> Result<Outcome> {
     let c = Config::load(path, cfg)?;
-    let image = c
-        .resume(staged)?
-        .applied_source_tx()
-        .and_then(|tx| u64::try_from(tx).ok())
-        .ok_or_else(|| unknown("snapshot image has no applied source_tx"))?;
-    let head = serving_head(&c)?;
+    let (image, head) = on_one_image(staged, || {
+        let image = c
+            .resume(staged)?
+            .applied_source_tx()
+            .and_then(|tx| u64::try_from(tx).ok())
+            .ok_or_else(|| unknown("snapshot image has no applied source_tx"))?;
+        Ok((image, serving_head(&c)?))
+    })?;
     if image > head {
         return Err(unknown(
             "snapshot image is ahead of the serving reader's head",
@@ -1119,10 +1125,62 @@ pub fn check_snapshot(
     ))
 }
 
-/// The live head as the serving reader proves it: one bounded scoped ASK over
-/// the admitted socket, accepted only when the reply carries this exact
-/// binding and its end-to-end freshness fits the admitted bound. The request
-/// is version 1 with every optional field unset, which older readers decode.
+/// Run `check` against the file at `staged`, and again once if that file was
+/// replaced meanwhile. Whatever the first run said, answer or error, was about
+/// a file that is no longer there.
+fn on_one_image<T>(staged: &Path, mut check: impl FnMut() -> Result<T>) -> Result<T> {
+    // A published image is a new inode; the size and time also catch a copy
+    // written over the same one.
+    let identity = || {
+        fs::symlink_metadata(staged)
+            .ok()
+            .map(|m| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+    };
+    for _ in 0..2 {
+        let before = identity();
+        let result = check();
+        if identity() == before {
+            return result;
+        }
+    }
+    Err(unknown(
+        "snapshot image was replaced twice during the check",
+    ))
+}
+
+/// The gate's question to the serving reader. Only the reply's binding and
+/// cursors matter, so the query reads no facts: an empty group is true on any
+/// board, at any size. `ASK { GRAPH <board> { ?s ?p ?o } }` looks as cheap but
+/// is not: quipu stops an ASK at its first row only for a bare pattern, so
+/// under GRAPH it collects every fact and runs out of the query deadline on a
+/// large board. Readers admit the empty group in their scope check already.
+const HEAD_QUERY: &str = "ASK {}";
+
+/// Version 1 with every optional field unset, which older readers decode: the
+/// check runs before an upgrade, against the reader being replaced.
+fn head_request(c: &Config) -> Request {
+    Request {
+        version: 1,
+        primary_url: c.primary_url.clone(),
+        graph: c.graph.clone(),
+        principal: c.principal.clone(),
+        command: "read-stream-query".into(),
+        args: json!({"query": HEAD_QUERY}),
+        json: true,
+        format: None,
+        actor: "snapshot-check".into(),
+        now: String::new(),
+        max_ms: c.max_freshness_ms,
+        park_ms: None,
+        debug_phases: false,
+        typed_directive: None,
+        diagnostic: None,
+    }
+}
+
+/// The live head as the serving reader proves it: one bounded query over the
+/// admitted socket, accepted only when the reply carries this exact binding
+/// and its end-to-end freshness fits the admitted bound.
 fn serving_head(c: &Config) -> Result<u64> {
     let meta = fs::symlink_metadata(&c.socket)
         .map_err(|_| unknown("live head: serving reader socket unavailable"))?;
@@ -1133,27 +1191,10 @@ fn serving_head(c: &Config) -> Result<u64> {
     let mut stream = UnixStream::connect(&c.socket)
         .map_err(|_| unknown("live head: serving reader socket unavailable"))?;
     timeout(&stream)?;
-    send(
-        &mut stream,
-        &Request {
-            version: 1,
-            primary_url: c.primary_url.clone(),
-            graph: c.graph.clone(),
-            principal: c.principal.clone(),
-            command: "read-stream-query".into(),
-            args: json!({"query": format!("ASK {{ GRAPH <{}> {{ ?s ?p ?o }} }}", c.graph)}),
-            json: true,
-            format: None,
-            actor: "snapshot-check".into(),
-            now: String::new(),
-            max_ms: c.max_freshness_ms,
-            park_ms: None,
-            debug_phases: false,
-            typed_directive: None,
-            diagnostic: None,
-        },
-        MAX_REQUEST,
-    )?;
+    // The request names no park, so the reader may hold it for the default
+    // one while it waits for a fresh proof.
+    io(stream.set_read_timeout(Some(reply_timeout(super::config::DEFAULT_READ_PARK_MS))))?;
+    send(&mut stream, &head_request(c), MAX_REQUEST)?;
     let reply: std::result::Result<Reply, String> = receive(&mut stream, MAX_REPLY)?;
     let reply = reply.map_err(|reason| relayed_refusal(&reason))?;
     let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

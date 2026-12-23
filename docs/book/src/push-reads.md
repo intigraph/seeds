@@ -229,14 +229,17 @@ sd read-stream --config /absolute/private/reader.json --check-snapshot /absolute
 
 `--check-snapshot` resumes the staged image offline under the packet's pin to
 read its `source_tx`. Like any resume, this holds the image in memory. It then
-asks the serving reader for the live head with one scoped `ASK` over the
-packet's private socket. The answer is accepted only under the packet's exact
-binding and within its freshness bound. The check refuses, exiting non-zero,
-when the head minus the image's `source_tx` exceeds `--max-lag-tx`; then re-stage
-the image. A head that cannot be read (no serving reader, another binding, a
-stale reply, or a reader refusal) is `UNKNOWN` and never a pass. The command
-writes, moves and installs nothing, and it reports `image_source_tx`,
-`head_source_tx` and `lag_tx`.
+asks the serving reader for the live head over the packet's private socket. The
+query is `ASK {}`, which reads no facts, so its cost does not grow with the
+board, and readers of earlier versions answer it too. The answer is accepted
+only under the packet's exact binding and within its freshness bound. The check
+refuses, exiting non-zero, when the head minus the image's `source_tx` exceeds
+`--max-lag-tx`; then re-stage the image. A head that cannot be read (no serving
+reader, another binding, a stale reply, or a reader refusal) is `UNKNOWN` and
+never a pass. If the image is replaced while it is checked, for example by the
+serving reader's own periodic write, the check starts again once with the new
+image. A second replacement is `UNKNOWN`. The command writes, moves and installs
+nothing, and it reports `image_source_tx`, `head_source_tx` and `lag_tx`.
 
 The bound is a flag rather than a packet key because readers refuse unknown
 packet keys, including an older reader you may roll back to. It is in

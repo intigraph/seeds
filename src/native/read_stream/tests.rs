@@ -3136,30 +3136,9 @@ fn a_write_while_the_reader_starts_goes_to_the_primary_and_fails_loudly() {
     assert_eq!(server.join().unwrap(), 1, "the write reached the primary");
 }
 
-/// The request the snapshot gate sends to a serving reader.
-fn head_query(f: &Fixture) -> Request {
-    Request {
-        version: 1,
-        primary_url: f.config.primary_url.clone(),
-        graph: f.config.graph.clone(),
-        principal: f.config.principal.clone(),
-        command: "read-stream-query".into(),
-        args: json!({"query": format!("ASK {{ GRAPH <{}> {{ ?s ?p ?o }} }}", f.config.graph)}),
-        json: true,
-        format: None,
-        actor: "snapshot-check".into(),
-        now: String::new(),
-        max_ms: f.config.max_freshness_ms,
-        park_ms: None,
-        debug_phases: false,
-        typed_directive: None,
-        diagnostic: None,
-    }
-}
-
 /// The fixture reader's real answer to the gate's request.
 fn answer_head(f: &mut Fixture, now: u64) -> Reply {
-    let query = head_query(f);
+    let query = head_request(&f.config);
     render(&mut f.board, &f.config, &f.cfg, query, now).unwrap()
 }
 
@@ -3217,7 +3196,7 @@ fn a_staged_image_is_refused_past_its_lag_bound_and_passes_within_it() {
         ),
         (&json!(image), &json!(head), &json!(lag), &json!(false))
     );
-    // The serving reader was asked one version-1 scoped ASK with no optional fields,
+    // The serving reader was asked one version-1 query with no optional fields,
     // the shape an older reader decodes (its Request denies unknown fields).
     assert_eq!(asked["version"], json!(1));
     assert_eq!(asked["command"], json!("read-stream-query"));
@@ -3280,6 +3259,205 @@ fn an_unreadable_live_head_is_unknown_never_a_pass() {
         server.join().unwrap();
         assert!(e.message.contains("UNKNOWN"), "{case}: {}", e.message);
     }
+}
+
+/// The gate's query names no pattern, so no board size can make it scan.
+#[test]
+fn the_live_head_query_reads_no_facts() {
+    use spargebra::{algebra::GraphPattern, Query, SparqlParser};
+    let query = SparqlParser::new().parse_query(HEAD_QUERY).unwrap();
+    let Query::Ask {
+        dataset: None,
+        pattern: GraphPattern::Project { inner, .. },
+        ..
+    } = &query
+    else {
+        panic!("{query:?}")
+    };
+    assert!(
+        matches!(&**inner, GraphPattern::Bgp { patterns } if patterns.is_empty()),
+        "{query:?}"
+    );
+}
+
+/// The gate's query on a large board, beside the scan it replaced, which
+/// already runs out of the reader's deadline at this size in a debug build.
+/// `SEEDS_HEAD_FACTS` sets the fact count.
+#[test]
+#[ignore = "generates a large board; run explicitly"]
+fn the_live_head_query_is_fast_on_a_large_board() {
+    use quipu::{Datum, Op, Value as QValue};
+    let facts: usize = std::env::var("SEEDS_HEAD_FACTS")
+        .ok()
+        .map_or(200_000, |v| v.parse().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.db");
+    let store = quipu::Store::open(path.to_str().unwrap()).unwrap();
+    let mut board = QuipuBackend::writable(store, GRAPH).unwrap();
+    let graph = board.store().lookup(GRAPH).unwrap().unwrap();
+    let fact = Datum {
+        entity: board.store().intern("urn:test:fact").unwrap(),
+        attribute: board.store().intern("https://schema.org/text").unwrap(),
+        value: QValue::Str("template".into()),
+        valid_from: context().now,
+        valid_to: None,
+        op: Op::Assert,
+    };
+    board
+        .store_mut()
+        .transact_to_graph(&[fact], &context().now, None, None, graph)
+        .unwrap();
+    // The rest are copies of that committed row with their own values: the
+    // guarded write path takes minutes for this many in a debug build.
+    let mut bulk = rusqlite::Connection::open(&path).unwrap();
+    bulk.execute_batch(
+        "PRAGMA foreign_keys=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-1000000;",
+    )
+    .unwrap();
+    let rows = bulk.transaction().unwrap();
+    {
+        let mut copy = rows
+            .prepare(
+                "INSERT INTO facts (e, a, v, g, tx, valid_from, valid_to, op) \
+                 SELECT e, a, ?1, g, tx, valid_from, valid_to, op FROM facts \
+                 WHERE rowid = ?2",
+            )
+            .unwrap();
+        let template: i64 = rows
+            .query_row(
+                "SELECT rowid FROM facts WHERE g = ?1 AND v = ?2",
+                (graph, QValue::Str("template".into()).to_bytes()),
+                |row| row.get(0),
+            )
+            .unwrap();
+        let body = "synthetic body ".repeat(16);
+        for n in 1..facts {
+            let value = QValue::Str(format!("{n:08} {body}")).to_bytes();
+            assert_eq!(copy.execute((value, template)).unwrap(), 1);
+        }
+    }
+    rows.commit().unwrap();
+    let tx = u64::try_from(board.store().transaction_head().unwrap()).unwrap();
+    let timed = |query: &str| {
+        let started = Instant::now();
+        let answer = query_scope::evaluate(&board, GRAPH, tx, query);
+        let elapsed = started.elapsed();
+        eprintln!("{facts} facts, {query}: {elapsed:?} {answer:?}");
+        (answer, elapsed)
+    };
+    let (scan, _) = timed(&format!("ASK {{ GRAPH <{GRAPH}> {{ ?s ?p ?o }} }}"));
+    assert!(scan.unwrap_err().message.contains("query timeout"));
+    let (head, elapsed) = timed(HEAD_QUERY);
+    assert_eq!(head.unwrap(), json!({"result": true}));
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+}
+
+/// A reader may hold the gate's request while it waits for a fresh proof,
+/// longer than the ordinary IO timeout.
+#[test]
+fn a_parked_live_head_is_waited_for() {
+    let mut f = Fixture::new();
+    f.prove(2, 2);
+    let mut reply = answer_head(&mut f, 3);
+    let head = reply.source_tx;
+    let held = IO_TIMEOUT + Duration::from_millis(200);
+    reply.held_ms = u64::try_from(held.as_millis()).unwrap();
+    let listener = UnixListener::bind(&f.config.socket).unwrap();
+    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _: Value = receive(&mut stream, MAX_REQUEST).unwrap();
+        thread::sleep(held);
+        let _ = send(&mut stream, &Ok::<_, String>(reply), MAX_REPLY);
+    });
+    let got = serving_head(&f.config);
+    server.join().unwrap();
+    assert_eq!(got.unwrap(), head);
+}
+
+/// A serving reader that answers each request with the next of `replies`. It
+/// publishes a new image at `staged`, by rename, before the first `replace`.
+fn serve_replacing(
+    f: &Fixture,
+    staged: &Path,
+    replies: Vec<Reply>,
+    replace: usize,
+) -> thread::JoinHandle<usize> {
+    let _ = fs::remove_file(&f.config.socket);
+    let listener = UnixListener::bind(&f.config.socket).unwrap();
+    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let staged = staged.to_owned();
+    thread::spawn(move || {
+        let mut answered = 0;
+        for reply in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            timeout(&stream).unwrap();
+            let _: Value = receive(&mut stream, MAX_REQUEST).unwrap();
+            if answered < replace {
+                let next = staged.with_extension("next");
+                fs::copy(&staged, &next).unwrap();
+                fs::rename(&next, &staged).unwrap();
+            }
+            send(&mut stream, &Ok::<_, String>(reply), MAX_REPLY).unwrap();
+            answered += 1;
+        }
+        answered
+    })
+}
+
+#[test]
+fn a_replaced_image_restarts_the_check_once_then_is_unknown() {
+    let mut f = Fixture::new();
+    let staged = staging(&f).join("replica.snapshot");
+    write_snapshot(&f.cfg, &f.config_path, &staged).unwrap();
+    f.prove(2, 2);
+    let mut replies = || vec![answer_head(&mut f, 3), answer_head(&mut f, 3)];
+    let (once, twice) = (replies(), replies());
+
+    // Replaced once: the second run is on a settled file and gives the verdict.
+    let server = serve_replacing(&f, &staged, once, 1);
+    let out = check_snapshot(&f.cfg, &f.config_path, &staged, u64::MAX).unwrap();
+    assert_eq!(server.join().unwrap(), 2, "one restart");
+    let data: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert!(data["lag_tx"].is_u64(), "{data}");
+
+    // Replaced again: UNKNOWN, with no third run and no pass.
+    let server = serve_replacing(&f, &staged, twice, 2);
+    let e = check_snapshot(&f.cfg, &f.config_path, &staged, u64::MAX).unwrap_err();
+    assert_eq!(server.join().unwrap(), 2, "no third run");
+    assert!(
+        e.message.contains("UNKNOWN") && e.message.contains("replaced twice"),
+        "{}",
+        e.message
+    );
+}
+
+#[test]
+fn an_error_from_a_replaced_image_is_retried_and_a_settled_one_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let staged = dir.path().join("image");
+    fs::write(&staged, "0").unwrap();
+    // The reader's own swap makes the load fail; the next load succeeds.
+    let mut runs = 0;
+    let got = on_one_image(&staged, || {
+        runs += 1;
+        if runs == 1 {
+            let next = dir.path().join("next");
+            fs::write(&next, "1").unwrap();
+            fs::rename(&next, &staged).unwrap();
+            return Err(unknown("snapshot changed while it was read"));
+        }
+        Ok(runs)
+    });
+    assert_eq!(got.unwrap(), 2);
+    // An image that stayed put keeps its error, after one run.
+    let mut runs = 0;
+    let e = on_one_image::<()>(&staged, || {
+        runs += 1;
+        Err(unknown("no head"))
+    })
+    .unwrap_err();
+    assert_eq!((runs, e.message.contains("no head")), (1, true));
 }
 
 #[test]

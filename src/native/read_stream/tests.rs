@@ -342,7 +342,7 @@ fn large_signed_replica_read_latency() {
     let comments: usize = std::env::var("SEEDS_PROFILE_COMMENTS")
         .ok()
         .map(|v| v.parse().unwrap())
-        .unwrap_or(0);
+        .unwrap_or(items * 2);
     let comment_on = store.intern(&term::comment_on()).unwrap();
     let text = store.intern("https://schema.org/text").unwrap();
     let parent = store.intern(&vocab::item_iri(&f.id)).unwrap();
@@ -366,38 +366,90 @@ fn large_signed_replica_read_latency() {
         "qualification fixture: {items} items, {comments} comments, {} facts",
         facts.len()
     );
-    f.source
-        .store_mut()
-        .transact_to_graph(&facts, &context().now, None, None, graph)
-        .unwrap();
-    f.prove(1, 3);
+    // Keep each signed update small enough for a single proof round.
     let mut now = 4;
-    for (command, format) in [
-        ("list", "json"),
-        ("ready", "json"),
-        ("ready", "text"),
-        ("list", "json"),
-        ("ready", "json"),
-        ("ready", "text"),
-        ("list", "json"),
-        ("ready", "json"),
-        ("ready", "text"),
+    for batch in facts.chunks(5000) {
+        f.source
+            .store_mut()
+            .transact_to_graph(batch, &context().now, None, None, graph)
+            .unwrap();
+        f.prove(u8::try_from(f.challenge_calls + 1).unwrap(), now - 1);
+        now += 2;
+    }
+    let mut previous = None;
+    for (command, format, state) in [
+        ("ready", "json", "cold"),
+        ("list", "json", "after-ready"),
+        ("ready", "text", "renewed"),
+        ("list", "json", "warm"),
+        ("ready", "json", "warm"),
+        ("ready", "text", "renewed"),
+        ("list", "json", "warm"),
+        ("ready", "json", "warm"),
+        ("ready", "text", "renewed"),
+        ("ready", "json", "invalidated"),
+        ("ready", "json", "repeated"),
+        ("ready", "json", "preselected"),
+        ("ready", "json", "repeated"),
     ] {
+        // Make ready the first read after a real incremental transaction.
+        if matches!(state, "invalidated" | "preselected") {
+            let change = Datum {
+                entity: parent,
+                attribute: label,
+                value: QValue::Str(format!("qualification-{state}")),
+                valid_from: context().now,
+                valid_to: None,
+                op: Op::Assert,
+            };
+            f.source
+                .store_mut()
+                .transact_to_graph(&[change], &context().now, None, None, graph)
+                .unwrap();
+        }
         // The periodic probe runs across proof renewals even on a quiet board.
-        if format == "text" {
+        if matches!(state, "renewed" | "invalidated" | "preselected") {
             now += super::CHALLENGE_INTERVAL_MS;
             f.prove(u8::try_from(f.challenge_calls + 1).unwrap(), now - 1);
+        }
+        // The open and blocker queries are outside the selection spans.
+        // Isolate them after a second write without warming entity facts.
+        if state == "preselected" {
+            let (ids, _, _) = f
+                .board
+                .read(now, 5000, |backend, _| {
+                    let started = Instant::now();
+                    let ids = backend.ready_ids(None)?;
+                    eprintln!("ready ids only: {} ms", started.elapsed().as_millis());
+                    Ok(ids)
+                })
+                .unwrap();
+            assert_eq!(ids, f.source.ready_ids(None).unwrap());
         }
         let args = ["sd", "--format", format, command, "--limit", "5"];
         let mut request = f.request(&args);
         request.json = format == "json";
         request.format = Some(format.into());
         let challenges_before = f.challenge_calls;
+        f.board.debug_phases(command == "ready");
+        let phases = (command == "ready").then(debug_phases::Capture::new);
         let started = Instant::now();
         let capture = super::super::list_spans::ReaderCapture::new();
         let got = render(&mut f.board, &f.config, &f.cfg, request, now).unwrap();
         let elapsed = started.elapsed();
-        eprintln!("{}", capture.line().unwrap_or_default());
+        if let Some(phases) = phases {
+            let sample = phases.finish(Duration::ZERO, Duration::ZERO, elapsed, Duration::ZERO);
+            eprintln!("ready {state} {}", serde_json::to_string(&sample).unwrap());
+            if format == "json" {
+                let output = encode(&got.result).unwrap();
+                if matches!(state, "warm" | "repeated") {
+                    assert_eq!(previous.as_ref(), Some(&output));
+                }
+                previous = Some(output);
+            }
+        } else {
+            eprintln!("{}", capture.line().unwrap_or_default());
+        }
         drop(capture);
         eprintln!(
             "{}",
@@ -408,7 +460,7 @@ fn large_signed_replica_read_latency() {
         assert_eq!(unmark_partial(&cli, &got.result.stdout), expected.stdout);
         assert_eq!(f.challenge_calls - challenges_before, 0);
         eprintln!(
-            "synthetic signed replica {command} {format}: {} ms; warm_read_challenges=0",
+            "synthetic signed replica {command} {format} {state}: {} ms; warm_read_challenges=0",
             elapsed.as_millis()
         );
     }

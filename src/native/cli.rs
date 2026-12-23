@@ -2118,6 +2118,16 @@ mod tests {
         (&["undefer", "s-1"], "undefer", true),
         (&["haul", "create", "Group", "a", "b"], "haul create", true),
         (&["haul", "show", "h"], "haul show", false),
+        (
+            &["haul", "start", "h", "--job", "runner"],
+            "haul start",
+            true,
+        ),
+        (
+            &["haul", "finish", "h", "--job", "runner", "--state", "done"],
+            "haul finish",
+            true,
+        ),
         (&["haul", "add", "h", "c"], "haul add", true),
         (&["haul", "remove", "h", "c"], "haul remove", true),
         (&["dep", "add", "s-1", "s-2"], "dep add", true),

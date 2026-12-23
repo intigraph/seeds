@@ -1488,6 +1488,8 @@ fn capabilities_are_derived_and_classify_every_verb() {
     // Every leaf verb is classified; none is unknown.
     assert!(cmds.iter().all(|x| x["operation"] != "unknown"), "{c}");
     assert_eq!(op("create").as_deref(), Some("write"));
+    assert_eq!(op("haul start").as_deref(), Some("write"));
+    assert_eq!(op("haul finish").as_deref(), Some("write"));
     assert_eq!(op("comments add").as_deref(), Some("write"));
     assert_eq!(op("list").as_deref(), Some("read"));
     assert_eq!(op("graph").as_deref(), Some("read"));

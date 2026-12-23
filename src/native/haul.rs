@@ -3,6 +3,18 @@ use crate::backend::{Backend, Ctx};
 use crate::error::{Result, SdError};
 use crate::haul::{self, Edit, Harness};
 use serde_json::json;
+use std::io::Read;
+
+fn read_actuals(path: &std::path::Path) -> Result<String> {
+    let mut raw = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| {
+            f.take(haul::MAX_ACTUALS as u64 + 1)
+                .read_to_string(&mut raw)
+        })
+        .map_err(|e| SdError::usage(format!("cannot read {}: {e}", path.display())))?;
+    Ok(raw)
+}
 
 pub(super) fn run(
     command: &HaulCommand,
@@ -37,6 +49,35 @@ pub(super) fn run(
             }
             haul::create(b, ctx, title, members, estimate_k, plan)?
         }
+        HaulCommand::Start { id, job } => haul::start(b, ctx, id, job)?,
+        HaulCommand::Finish {
+            id,
+            job,
+            state,
+            reason,
+            force,
+            actuals_file,
+        } => {
+            let raw = actuals_file.as_deref().map(read_actuals).transpose()?;
+            let state = match state.as_str() {
+                "done" => haul::State::Done,
+                "handed-off" => haul::State::HandedOff,
+                _ => return Err(SdError::usage("expected done or handed-off")),
+            };
+            haul::finish(
+                b,
+                ctx,
+                id,
+                haul::Finish {
+                    job: job.as_deref(),
+                    state,
+                    reason: *reason,
+                    force: force.as_deref(),
+                    actuals: raw.as_deref(),
+                },
+                &cfg.haul.leads,
+            )?
+        }
         HaulCommand::Show { id } => haul::show(b, id)?,
         HaulCommand::Add {
             id,
@@ -60,6 +101,33 @@ pub(super) fn run(
         group.planned_tokens,
         group.limit_tokens
     );
+    if let Some(job) = &group.job {
+        text.push_str(&format!(
+            "
+Job {job} started {}",
+            group.started_at.as_deref().unwrap_or_default()
+        ));
+    }
+    if let Some(reason) = group.reason {
+        text.push_str(&format!(
+            "
+Reason {}",
+            json!(reason).as_str().unwrap_or_default()
+        ));
+    }
+    if let (Some(actor), Some(why)) = (&group.forced_by, &group.force) {
+        text.push_str(&format!(
+            "
+Forced by {actor}: {why}"
+        ));
+    }
+    if let Some(report) = &group.actuals {
+        text.push_str(&format!(
+            "
+Actuals {}",
+            json!(report)
+        ));
+    }
     for m in &group.members {
         text.push_str(&format!(
             "\n{}. {}  {}k{}{}",

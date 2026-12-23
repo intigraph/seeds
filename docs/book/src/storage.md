@@ -473,3 +473,9 @@ Each member pairs its `seeds:inHaul` IRI with a `seeds:haulSlot` string
 containing the JSON tuple `[haul ID, one-based position, estimate in thousands,
 defaulted]`. The ID distinguishes historical memberships. The haul and
 members commit in one revision-checked batch.
+
+Start records `seeds:haulJob` and `seeds:haulStartedAt` (dateTime).
+Finish uses the ordinary close timestamp and stores optional
+`seeds:haulReason` and `seeds:haulActuals` (validated JSON string).
+A forced handoff also records `seeds:haulForce` and `seeds:haulForcedBy`.
+Historical membership stays on the members.

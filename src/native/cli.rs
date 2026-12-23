@@ -1456,6 +1456,27 @@ pub enum HaulCommand {
         #[arg(long, value_delimiter = ',')]
         estimate_k: Vec<u32>,
     },
+    /// Recheck the plan and record the starting job
+    Start {
+        id: String,
+        #[arg(long)]
+        job: String,
+    },
+    /// Close the haul and record the job result
+    Finish {
+        id: String,
+        #[arg(long, required_unless_present = "force")]
+        job: Option<String>,
+        #[arg(long,value_parser=["done","handed-off"])]
+        state: String,
+        #[arg(long, value_enum)]
+        reason: Option<crate::haul::Reason>,
+        #[arg(long)]
+        actuals_file: Option<std::path::PathBuf>,
+        /// Lead explanation for a failed job
+        #[arg(long, value_name = "WHY")]
+        force: Option<String>,
+    },
     /// Show the plan and ordered members
     Show { id: String },
     /// Append a member before the haul starts
@@ -1959,6 +1980,8 @@ impl Command {
             Command::Haul { command } => match command {
                 HaulCommand::Create { .. } => "haul create",
                 HaulCommand::Show { .. } => "haul show",
+                HaulCommand::Start { .. } => "haul start",
+                HaulCommand::Finish { .. } => "haul finish",
                 HaulCommand::Add { .. } => "haul add",
                 HaulCommand::Remove { .. } => "haul remove",
             },

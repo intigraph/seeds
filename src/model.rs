@@ -879,6 +879,8 @@ impl Seed {
         [
             vocab::seeds("beadsJson"),
             vocab::seeds("dependencyOrigin"),
+            vocab::seeds("haulSlot"),
+            vocab::seeds("haulState"),
             vocab::seeds("deferredAt"),
             vocab::seeds("deferredBy"),
             vocab::seeds("observedDeferralWriteCount"),

@@ -452,3 +452,16 @@ deleted. It also checks the request count and the refusals:
 SEEDS_TEST_PROJECTIONS_SERVER=$(command -v quipu-server) \
   cargo test --lib --features projection-contract-tests summary_contract
 ```
+
+## Bound haul facts
+
+A [haul](verbs/haul.md) has `seeds:issueType` set to `haul` and one repository
+label. Its single-valued plan facts use the `seeds:` namespace. The strings
+`haulState` and `haulHarness` name the state and harness. The integers
+`haulWindowK`, `haulStartK`, `haulDefaultK`, `haulCeiling`, `haulFractionPct`
+and `haulReservePct` preserve the plan used at creation.
+
+Each member pairs its `seeds:inHaul` IRI with a `seeds:haulSlot` string
+containing the JSON tuple `[haul ID, one-based position, estimate in thousands,
+defaulted]`. The ID distinguishes historical memberships. The haul and
+members commit in one revision-checked batch.

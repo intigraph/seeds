@@ -18,6 +18,7 @@ pub mod config;
 mod create_spans;
 pub mod credentials;
 mod cutover;
+mod haul;
 mod intake;
 mod list_spans;
 pub mod prime;
@@ -4110,6 +4111,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             };
             Ok(ok(json, value.clone(), value.to_string(), vec![]))
         }
+        Command::Haul { command } => haul::run(command, cfg, ctx, b, json, at),
         Command::Dep { command } => match command {
             DepCommand::Add {
                 issue,

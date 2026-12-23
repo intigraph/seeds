@@ -85,6 +85,7 @@ pub(super) fn search_timeout() -> Result<std::time::Duration> {
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
+    pub haul: Option<crate::haul::Config>,
     /// `[quipu]`: where the graph lives.
     #[serde(default)]
     pub quipu: QuipuSection,
@@ -249,6 +250,7 @@ pub enum Location {
 /// The resolved configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
+    pub haul: crate::haul::Config,
     pub ca_file: Option<PathBuf>,
     pub ca_sha256: Option<String>,
     pub read_stream_config: Option<PathBuf>,
@@ -880,6 +882,11 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolved> {
         ));
     }
     Ok(Resolved {
+        haul: project
+            .as_ref()
+            .and_then(|c| c.haul.clone())
+            .or_else(|| user.as_ref().and_then(|c| c.haul.clone()))
+            .unwrap_or_default(),
         ca_file: ca_file.map(|p| expand(p, &user_base, home)),
         ca_sha256,
         read_stream_config: user

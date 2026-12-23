@@ -49,6 +49,7 @@
   - [lint](verbs/lint.md)
   - [orphans](verbs/orphans.md)
   - [dep](verbs/dep.md)
+  - [haul](verbs/haul.md)
   - [External prerequisites and unlock events](external-blockers.md)
   - [comments](verbs/comments.md)
   - [msg](verbs/msg.md)

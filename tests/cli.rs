@@ -4847,3 +4847,34 @@ fn review_status_legacy_reader() {
     let ready: Value = serde_json::from_str(&reader(&["ready", "--json"])).unwrap();
     assert_eq!(ids(&ready), [open.trim()]);
 }
+
+#[test]
+fn haul_commands_share_plan_and_preserve_order() {
+    let sb = Sandbox::new("haul");
+    let make = |title: &str, p: &str| {
+        sb.json(&["create", title, "-l", "repo:example/project", "-p", p])["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let a = make("first", "1");
+    let b = make("second", "2");
+    let c = make("third", "3");
+    std::fs::write(
+        sb.work().join(".seeds/config.toml"),
+        "[haul]\nestimate_k = 17\n",
+    )
+    .unwrap();
+    let group = sb.json(&["haul", "create", "Title", &a, &b, "--estimate-k", "42"]);
+    let id = group["id"].as_str().unwrap();
+    assert_eq!(group["members"][1]["estimate_k"], 17);
+    assert_eq!(group["members"][1]["rider"], true);
+    assert_eq!(group, sb.json(&["haul", "show", id]));
+    let added = sb.json(&["haul", "add", id, &c]);
+    assert_eq!(added["members"][2]["id"], c);
+    let removed = sb.json(&["haul", "remove", id, &b]);
+    assert_eq!(removed["members"][1]["id"], c);
+    assert_eq!(removed["members"][1]["position"], 2);
+    assert_eq!(removed, sb.json(&["haul", "show", id]));
+    assert!(sb.ok(&["haul", "show", id]).contains("(default)"));
+}

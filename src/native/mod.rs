@@ -2147,7 +2147,7 @@ fn run_connected_inner(
             "sd sync runs from a local store ([quipu] store) to a [sync] remote; this \
              configuration's primary store is already the remote",
         )),
-        _ => dispatch(cli, cfg, ctx, remote),
+        _ => remote.with_write_tracking(|remote| dispatch(cli, cfg, ctx, remote)),
     }
 }
 

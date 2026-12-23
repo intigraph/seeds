@@ -3234,7 +3234,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             if !existed {
                 hints.extend(crate::repo_label::advisory(&seed.id, &seed.issue_type, &seed.labels));
             }
-            span.finish();
+            span.finish(cli.quiet);
             Ok(ok(json, output::with_tx(seed.to_json(), tx), text, hints))
         }
         Command::Q(a) => {

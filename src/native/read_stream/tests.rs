@@ -972,8 +972,131 @@ fn a_failed_issue_does_not_burn_the_slot_and_reconnect_or_clock_jump_challenge_a
     assert!(live.challenge_due(3_700)); // first challenge immediately on reconnect
 }
 
+/// Exercise the signed source and applier offline. Model the HTTP producer's
+/// eight-slot inbox: while polls keep emitting pages it does not dequeue
+/// challenges. Advance a synthetic clock one challenge interval per page.
+fn replay_with_challenge_pressure(fact_target: usize, batch_size: usize, page_size: usize) {
+    use crate::backend::{SeedWrite, WriteBatch};
+    let mut f = Fixture::new();
+    let template = f.source.snapshot(None).unwrap().seeds[&f.id].clone();
+    let facts_per_batch = batch_size * template.facts().len();
+    let batches = fact_target.div_ceil(facts_per_batch);
+    let mut head = 0;
+    for batch in 0..batches {
+        let seeds = (0..batch_size)
+            .map(|row| {
+                let mut seed = template.clone();
+                seed.id = format!("sd-replay{}", batch * batch_size + row);
+                SeedWrite {
+                    seed,
+                    expected_revision: None,
+                }
+            })
+            .collect();
+        head = f
+            .source
+            .commit(
+                &WriteBatch {
+                    seeds,
+                    source: "seeds:create".into(),
+                    ..Default::default()
+                },
+                &context(),
+            )
+            .unwrap();
+    }
+
+    let started = Instant::now();
+    let mut live = Liveness::new();
+    let mut inbox = Vec::new();
+    let mut now = 1;
+    let mut refused = 0;
+    loop {
+        let (frames, _) = f.session.poll(f.source.store(), page_size, None).unwrap();
+        if frames.is_empty() {
+            break;
+        }
+        for frame in frames {
+            let outcome = f.board.apply_frame(frame.event, &frame.data, now).unwrap();
+            live.frame_applied(now, &outcome);
+        }
+        assert!(live.challenge_due(now));
+        let nonce = u128::from(now).to_be_bytes();
+        f.board.challenge(nonce, now).unwrap();
+        live.challenge_sent(now);
+        let status = if inbox.len() < 8 {
+            inbox.push(nonce);
+            202
+        } else {
+            refused += 1;
+            429
+        };
+        assert!(!live.challenge_failed(live.generation(), Some(status)));
+        assert!(f.board.staleness_bound(now).is_none());
+        now += CHALLENGE_INTERVAL_MS;
+    }
+    assert!(refused > 0);
+    assert_eq!(f.board.applied_source_tx(), Some(head as i64));
+    for nonce in inbox {
+        let (frames, answered) = f
+            .session
+            .poll(f.source.store(), page_size, Some(nonce))
+            .unwrap();
+        assert!(answered);
+        for frame in frames {
+            f.board.apply_frame(frame.event, &frame.data, now).unwrap();
+        }
+    }
+    // Only a fresh challenge can now admit reads.
+    f.prove(255, now);
+    assert!(has_headroom(&f.board, now + 1));
+    eprintln!(
+        "{} facts in {batches} transactions, {refused} busy replies, one session in {:?}",
+        batches * facts_per_batch,
+        started.elapsed()
+    );
+}
+
 #[test]
-fn reconnect_backoff_is_jittered_capped_and_resets_only_after_a_live_minute() {
+fn signed_replay_survives_challenge_pressure() {
+    replay_with_challenge_pressure(300, 1, 1);
+}
+
+#[test]
+#[ignore = "large offline replay with two in-memory stores"]
+fn signed_replay_board_scale() {
+    replay_with_challenge_pressure(2_100_000, 50, 64);
+}
+
+#[test]
+fn reconnect_after_short_replay_resets_wait_and_tolerates_a_full_challenge_queue() {
+    let mut live = super::Liveness::new();
+    for tx in 1..=20 {
+        let now = tx * 10_000;
+        live.disconnected(now, 0);
+        live.reconnected();
+        live.frame_applied(
+            now + 500,
+            &quipu::applier::Outcome::Applied {
+                source_txs: vec![tx as i64],
+            },
+        );
+        let generation = live.generation();
+        assert!(!live.challenge_failed(generation - 1, None));
+        assert!(!live.challenge_failed(generation, Some(429)));
+        assert!(live.challenge_failed(generation, Some(429)));
+        live.disconnected(now + 600, 0);
+        assert_eq!(
+            live.next_reconnect - (now + 600),
+            super::RECONNECT_INITIAL_MS / 2
+        );
+        live.reconnected();
+        assert!(live.challenge_failed(live.generation(), Some(403)));
+    }
+}
+
+#[test]
+fn reconnect_backoff_is_jittered_capped_and_resets_after_a_quiet_live_minute() {
     // jitter 0 gives backoff/2, jitter 999 just under backoff
     for (jitter, expect) in [
         (
@@ -988,7 +1111,7 @@ fn reconnect_backoff_is_jittered_capped_and_resets_only_after_a_live_minute() {
         let mut live = super::Liveness::new();
         let mut now = 1_000;
         for want in expect {
-            live.frame_applied(now); // live, but dropped quickly
+            live.frame_applied(now, &quipu::applier::Outcome::Duplicate);
             live.disconnected(now + 10, jitter);
             assert_eq!(live.next_reconnect - (now + 10), want);
             assert!(live.reconnect_due(live.next_reconnect));
@@ -1010,7 +1133,7 @@ fn reconnect_backoff_is_jittered_capped_and_resets_only_after_a_live_minute() {
     );
     // a session live for a minute resets
     live.reconnected();
-    live.frame_applied(300_000);
+    live.frame_applied(300_000, &quipu::applier::Outcome::Duplicate);
     live.disconnected(300_000 + super::RECONNECT_HEALTHY_MS, 0);
     assert_eq!(
         live.next_reconnect - (300_000 + super::RECONNECT_HEALTHY_MS),

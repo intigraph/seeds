@@ -98,6 +98,44 @@ allocation (about 2 GiB), and loading it does not hold it twice in memory.
 
 `--check` always validates the pinned bootstrap and ignores the snapshot.
 
+### Routine version upgrades
+
+Keep the old reader serving while you check a restart image with the target
+binary. Default to a checked snapshot for a version change with the same
+packet and pin. Budget **seconds for resume and a fresh proof, plus the
+remaining catch-up time**. Estimate that time as the transaction gap divided
+by the measured replay rate for similar writes. Allow for service restart
+and head movement too. Reads are unavailable from stop until the new reader
+has a fresh signed proof. A socket alone does not signal readiness.
+
+1. Prefer the serving reader's refreshed snapshot under the same pin. It
+   refreshes at most once per 15 minutes after frames arrive. Check its
+   actual lag just before the upgrade with the command below, using the
+   configured snapshot path as the image argument. Preserve the image and
+   its private directory across package replacement.
+2. If you need to build an image, run the offline staging step below while
+   the old reader serves. A deployment lane with `--seeds-snapshot-stage`
+   can do this when the pin is recent enough. It cannot advance an old pin
+   to the live head. Check the staged file before installing it and avoid
+   replacing a newer snapshot with an older one.
+3. Choose `--max-lag-tx` from the outage budget and measured rate. On
+   refusal or UNKNOWN, leave the old reader up. Wait for a refresh or
+   prepare a newer signed cut and repeat the check. Only after a pass,
+   stop the reader, install the checked image if staged, upgrade and start.
+   Verify `replay_load source=snapshot` and a successful fresh board read.
+   Keep the previous binary, packet and compatible image for rollback.
+
+Without a usable image, plan a maintenance window of **minutes** for the
+full cut plus catch-up. A rollback that cannot resume its image costs
+another replay. Offline staging prepares a file. The new reader still starts after the old one stops.
+
+During sustained catch-up the source polls pages before draining its
+eight pending challenges. At a 1.5 s cadence the ninth challenge can get
+HTTP 429 after 12 s. The reader keeps applying transactions through that
+response while making progress. A committed transaction resets the next
+disconnect wait to 0.5–1 s. Repeated failures without progress still back
+off up to 60 s. A busy reply never proves freshness.
+
 ### Stage the image offline
 
 The first start with `snapshot` set still replays the whole cut, and a cut that
@@ -135,7 +173,7 @@ file owned by the reader's UID) before the reader starts. That start logs `repla
 
 ### Check a staged image before installing it
 
-A resumed image serves at once and then catches up through the signed stream
+A resumed reader must obtain a fresh proof. It catches up through the signed stream
 from its own `source_tx`, so the further it lags the live head, the longer that
 catch-up. The reader itself cannot refuse an old image at start: its only
 fallback is the pinned bootstrap cut, which is older still. Check the staged

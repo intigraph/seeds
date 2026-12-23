@@ -3280,38 +3280,63 @@ fn the_live_head_query_reads_no_facts() {
     );
 }
 
-/// The gate's query on a board of production size, beside the scan it
-/// replaced. `SEEDS_HEAD_FACTS` sets the fact count.
+/// The gate's query on a large board, beside the scan it replaced, which
+/// already runs out of the reader's deadline at this size in a debug build.
+/// `SEEDS_HEAD_FACTS` sets the fact count.
 #[test]
 #[ignore = "generates a large board; run explicitly"]
 fn the_live_head_query_is_fast_on_a_large_board() {
     use quipu::{Datum, Op, Value as QValue};
     let facts: usize = std::env::var("SEEDS_HEAD_FACTS")
         .ok()
-        .map_or(2_100_000, |v| v.parse().unwrap());
-    let mut board = QuipuBackend::in_memory(GRAPH).unwrap();
-    let graph = board.store().graph_create(GRAPH).unwrap();
-    let text = board.store().intern("https://schema.org/text").unwrap();
-    for batch in (0..facts).collect::<Vec<_>>().chunks(50_000) {
-        let batch: Vec<Datum> = batch
-            .iter()
-            .map(|n| Datum {
-                entity: board
-                    .store()
-                    .intern(&format!("urn:test:fact:{}", n / 10))
-                    .unwrap(),
-                attribute: text,
-                value: QValue::Str(format!("{n} {}", "synthetic body ".repeat(16))),
-                valid_from: context().now,
-                valid_to: None,
-                op: Op::Assert,
-            })
-            .collect();
-        board
-            .store_mut()
-            .transact_to_graph(&batch, &context().now, None, None, graph)
+        .map_or(200_000, |v| v.parse().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.db");
+    let store = quipu::Store::open(path.to_str().unwrap()).unwrap();
+    let mut board = QuipuBackend::writable(store, GRAPH).unwrap();
+    let graph = board.store().lookup(GRAPH).unwrap().unwrap();
+    let fact = Datum {
+        entity: board.store().intern("urn:test:fact").unwrap(),
+        attribute: board.store().intern("https://schema.org/text").unwrap(),
+        value: QValue::Str("template".into()),
+        valid_from: context().now,
+        valid_to: None,
+        op: Op::Assert,
+    };
+    board
+        .store_mut()
+        .transact_to_graph(&[fact], &context().now, None, None, graph)
+        .unwrap();
+    // The rest are copies of that committed row with their own values: the
+    // guarded write path takes minutes for this many in a debug build.
+    let mut bulk = rusqlite::Connection::open(&path).unwrap();
+    bulk.execute_batch(
+        "PRAGMA foreign_keys=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-1000000;",
+    )
+    .unwrap();
+    let rows = bulk.transaction().unwrap();
+    {
+        let mut copy = rows
+            .prepare(
+                "INSERT INTO facts (e, a, v, g, tx, valid_from, valid_to, op) \
+                 SELECT e, a, ?1, g, tx, valid_from, valid_to, op FROM facts \
+                 WHERE rowid = ?2",
+            )
             .unwrap();
+        let template: i64 = rows
+            .query_row(
+                "SELECT rowid FROM facts WHERE g = ?1 AND v = ?2",
+                (graph, QValue::Str("template".into()).to_bytes()),
+                |row| row.get(0),
+            )
+            .unwrap();
+        let body = "synthetic body ".repeat(16);
+        for n in 1..facts {
+            let value = QValue::Str(format!("{n:08} {body}")).to_bytes();
+            assert_eq!(copy.execute((value, template)).unwrap(), 1);
+        }
     }
+    rows.commit().unwrap();
     let tx = u64::try_from(board.store().transaction_head().unwrap()).unwrap();
     let timed = |query: &str| {
         let started = Instant::now();

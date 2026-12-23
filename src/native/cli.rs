@@ -1456,6 +1456,28 @@ pub enum HaulCommand {
         #[arg(long, value_delimiter = ',')]
         estimate_k: Vec<u32>,
     },
+    /// Recheck the plan and record the starting job
+    Start {
+        id: String,
+        #[arg(long)]
+        job: String,
+    },
+    /// Close the haul and record the job result
+    Finish {
+        id: String,
+        /// Starting job name, required unless a lead supplies --force
+        #[arg(long)]
+        job: Option<String>,
+        #[arg(long,value_parser=["done","handed-off"])]
+        state: String,
+        #[arg(long, value_enum)]
+        reason: Option<crate::haul::Reason>,
+        #[arg(long)]
+        actuals_file: Option<std::path::PathBuf>,
+        /// Lead explanation for a failed job
+        #[arg(long, value_name = "WHY")]
+        force: Option<String>,
+    },
     /// Show the plan and ordered members
     Show { id: String },
     /// Append a member before the haul starts
@@ -1959,6 +1981,8 @@ impl Command {
             Command::Haul { command } => match command {
                 HaulCommand::Create { .. } => "haul create",
                 HaulCommand::Show { .. } => "haul show",
+                HaulCommand::Start { .. } => "haul start",
+                HaulCommand::Finish { .. } => "haul finish",
                 HaulCommand::Add { .. } => "haul add",
                 HaulCommand::Remove { .. } => "haul remove",
             },
@@ -2095,6 +2119,16 @@ mod tests {
         (&["undefer", "s-1"], "undefer", true),
         (&["haul", "create", "Group", "a", "b"], "haul create", true),
         (&["haul", "show", "h"], "haul show", false),
+        (
+            &["haul", "start", "h", "--job", "runner"],
+            "haul start",
+            true,
+        ),
+        (
+            &["haul", "finish", "h", "--job", "runner", "--state", "done"],
+            "haul finish",
+            true,
+        ),
         (&["haul", "add", "h", "c"], "haul add", true),
         (&["haul", "remove", "h", "c"], "haul remove", true),
         (&["dep", "add", "s-1", "s-2"], "dep add", true),

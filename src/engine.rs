@@ -4758,7 +4758,7 @@ fn review_transition_allowed(from: &str, to: &str) -> bool {
         )
 }
 
-fn set_status(s: &mut Seed, status: &str, now: &str, reason: Option<&str>) {
+pub(crate) fn set_status(s: &mut Seed, status: &str, now: &str, reason: Option<&str>) {
     set_status_as(s, status, now, reason, None);
 }
 

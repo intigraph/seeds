@@ -1488,6 +1488,8 @@ fn capabilities_are_derived_and_classify_every_verb() {
     // Every leaf verb is classified; none is unknown.
     assert!(cmds.iter().all(|x| x["operation"] != "unknown"), "{c}");
     assert_eq!(op("create").as_deref(), Some("write"));
+    assert_eq!(op("haul start").as_deref(), Some("write"));
+    assert_eq!(op("haul finish").as_deref(), Some("write"));
     assert_eq!(op("comments add").as_deref(), Some("write"));
     assert_eq!(op("list").as_deref(), Some("read"));
     assert_eq!(op("graph").as_deref(), Some("read"));
@@ -4882,4 +4884,45 @@ fn haul_commands_share_plan_and_preserve_order() {
     assert_eq!(removed["members"][1]["position"], 2);
     assert_eq!(removed, sb.json(&["haul", "show", id]));
     assert!(sb.ok(&["haul", "show", id]).contains("(default)"));
+    let running = sb.json(&["haul", "start", id, "--job", "runner"]);
+    assert_eq!(running["state"], "running");
+    assert_eq!(running["job"], "runner");
+    assert!(running["started_at"].is_string());
+    let file = sb.work().join("actuals.json");
+    let actuals = serde_json::json!({"members":[{"id":a,"outcome":"done","context_before":0,"context_after":42000},{"id":c,"outcome":"not-started"}],"wall_seconds":90,"pr_urls":["https://example.org/project/changes/2"]});
+    let finish = [
+        "haul",
+        "finish",
+        id,
+        "--job",
+        "runner",
+        "--state",
+        "handed-off",
+        "--reason",
+        "yield",
+        "--actuals-file",
+        file.to_str().unwrap(),
+    ];
+    for bad in ["{".to_owned(), " ".repeat(65537), "{}".to_owned()] {
+        std::fs::write(&file, bad).unwrap();
+        assert!(!sb.run(&finish).status.success());
+        assert_eq!(running, sb.json(&["haul", "show", id]));
+    }
+    std::fs::write(&file, actuals.to_string()).unwrap();
+    let ended = sb.json(&finish);
+    assert_eq!(ended["actuals"], actuals);
+    assert_eq!(ended, sb.json(&finish));
+    assert_eq!(ended, sb.json(&["haul", "show", id]));
+    let text = sb.ok(&["haul", "show", id]);
+    for part in [
+        "runner",
+        "handed-off",
+        "yield",
+        "42000",
+        "not-started",
+        "90",
+        "https://example.org/project/changes/2",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
 }

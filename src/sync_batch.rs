@@ -240,7 +240,9 @@ fn units(batch: &WriteBatch, clauses: usize) -> Vec<Unit> {
 /// becomes a batch of its own, and the backend's check then refuses it by
 /// name.
 pub fn split_for_cap(batch: &WriteBatch, cap: usize, clauses: usize) -> Vec<WriteBatch> {
-    if estimate_bytes(batch) <= cap && clause_count(batch) <= clauses {
+    if !batch.read_revisions.is_empty()
+        || (estimate_bytes(batch) <= cap && clause_count(batch) <= clauses)
+    {
         return vec![batch.clone()];
     }
     let budget = cap.saturating_sub(BATCH_OVERHEAD).max(1);
@@ -272,6 +274,9 @@ pub fn split_for_cap(batch: &WriteBatch, cap: usize, clauses: usize) -> Vec<Writ
 /// Halve `batch` along its unit boundaries, keeping their order. `None`
 /// when it is one unit and cannot be split.
 fn halve(batch: &WriteBatch) -> Option<(WriteBatch, WriteBatch)> {
+    if !batch.read_revisions.is_empty() {
+        return None;
+    }
     let us = units(batch, usize::MAX);
     if us.len() < 2 {
         return None;

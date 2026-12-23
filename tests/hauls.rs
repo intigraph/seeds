@@ -19,6 +19,22 @@ fn board() -> (QuipuBackend, Ctx) {
 fn remote_gate_accepts_haul_plan_and_membership() {
     let (mut b, c, ids) = members(&["a", "a"]);
     let group = haul::create(&mut b, &c, "Group", &ids, &[40], plan()).unwrap();
+    haul::start(&mut b, &c, &group.id, "worker").unwrap();
+    let actuals=serde_json::json!({"members":[{"id":ids[0],"outcome":"failed"},{"id":ids[1],"outcome":"blocked"}]}).to_string();
+    haul::finish(
+        &mut b,
+        &c,
+        &group.id,
+        Finish {
+            state: State::HandedOff,
+            reason: Some(Reason::Failing),
+            force: Some("lost"),
+            actuals: Some(&actuals),
+            ..done()
+        },
+        std::slice::from_ref(&c.actor),
+    )
+    .unwrap();
     let snapshot = b.snapshot(None).unwrap();
     let mut data = String::new();
     for id in ids.iter().chain([&group.id]) {
@@ -250,4 +266,303 @@ fn lost_revision_race_leaves_no_partial_haul() {
     let err = haul::create(&mut race, &c, "Group", &ids, &[], plan()).unwrap_err();
     assert_eq!(err.kind, seeds::error::ErrorKind::Conflict);
     assert_eq!(race.snapshot(None).unwrap().seeds, before.seeds);
+}
+
+use haul::{Finish, Reason, State};
+
+fn done() -> Finish<'static> {
+    Finish {
+        job: Some("worker"),
+        state: State::Done,
+        reason: None,
+        force: None,
+        actuals: None,
+    }
+}
+
+#[test]
+fn owner_transitions_and_retries() {
+    let (mut b, c, ids) = members(&["a", "a"]);
+    let id = haul::create(&mut b, &c, "group", &ids, &[], plan())
+        .unwrap()
+        .id;
+    assert!(haul::finish(&mut b, &c, &id, done(), &[]).is_err());
+    assert!(haul::start(&mut b, &c, &id, " ").is_err());
+    let running = haul::start(&mut b, &c, &id, "worker").unwrap();
+    let snap = b.snapshot(None).unwrap();
+    assert_eq!(haul::start(&mut b, &c, &id, "worker").unwrap(), running);
+    assert!(haul::start(&mut b, &c, &id, "other").is_err());
+    for bad in [
+        Finish {
+            job: Some("other"),
+            ..done()
+        },
+        Finish {
+            job: None,
+            ..done()
+        },
+        Finish {
+            reason: Some(Reason::Context),
+            ..done()
+        },
+        Finish {
+            state: State::HandedOff,
+            ..done()
+        },
+        Finish {
+            force: Some("lost"),
+            ..done()
+        },
+        Finish {
+            state: State::Ready,
+            ..done()
+        },
+    ] {
+        assert!(haul::finish(&mut b, &c, &id, bad, &[]).is_err());
+    }
+    assert_eq!(snap.tx, b.snapshot(None).unwrap().tx);
+    let ended = haul::finish(&mut b, &c, &id, done(), &[]).unwrap();
+    assert_eq!(ended.state, State::Done);
+    let after = b.snapshot(None).unwrap();
+    assert_eq!(after.get(&id).unwrap().status, "closed");
+    for member in ids {
+        assert_eq!(snap.get(&member).unwrap(), after.get(&member).unwrap());
+    }
+    assert_eq!(ended, haul::finish(&mut b, &c, &id, done(), &[]).unwrap());
+    assert!(haul::start(&mut b, &c, &id, "worker").is_err());
+    assert!(haul::finish(
+        &mut b,
+        &c,
+        &id,
+        Finish {
+            state: State::HandedOff,
+            reason: Some(Reason::Blocked),
+            ..done()
+        },
+        &[]
+    )
+    .is_err());
+    assert_eq!(after.tx, b.snapshot(None).unwrap().tx);
+}
+
+#[test]
+fn start_rechecks_members() {
+    let (mut b, c, ids) = members(&["a", "a", "a"]);
+    let id = haul::create(&mut b, &c, "group", &ids[..2], &[], plan())
+        .unwrap()
+        .id;
+    engine::dep_add(&mut b, &c, &ids[0], &ids[2], "blocks").unwrap();
+    assert!(haul::start(&mut b, &c, &id, "worker")
+        .unwrap_err()
+        .to_string()
+        .contains("outside"));
+    engine::close(&mut b, &c, &ids[1..], Some("finished"), false).unwrap();
+    assert!(haul::start(&mut b, &c, &id, "worker")
+        .unwrap_err()
+        .to_string()
+        .contains("closed"));
+    assert_eq!(haul::show(&b, &id).unwrap().state, State::Ready);
+}
+
+#[test]
+fn forced_handoff_is_audited_and_releases_members() {
+    let (mut b, c, ids) = members(&["a", "a"]);
+    let id = haul::create(&mut b, &c, "group", &ids, &[], plan())
+        .unwrap()
+        .id;
+    haul::start(&mut b, &c, &id, "worker").unwrap();
+    let lead = Ctx {
+        actor: "supervisor".into(),
+        ..c.clone()
+    };
+    let leads = [lead.actor.clone()];
+    let forced = Finish {
+        job: None,
+        state: State::HandedOff,
+        reason: Some(Reason::Failing),
+        force: Some("runner lost"),
+        actuals: None,
+    };
+    assert!(haul::finish(&mut b, &c, &id, forced, &leads).is_err());
+    assert!(haul::finish(
+        &mut b,
+        &lead,
+        &id,
+        Finish {
+            reason: Some(Reason::Yield),
+            ..forced
+        },
+        &leads
+    )
+    .is_err());
+    assert!(haul::finish(
+        &mut b,
+        &lead,
+        &id,
+        Finish {
+            force: Some(" "),
+            ..forced
+        },
+        &leads
+    )
+    .is_err());
+    let before = b.snapshot(None).unwrap();
+    let ended = haul::finish(&mut b, &lead, &id, forced, &leads).unwrap();
+    assert_eq!(ended.forced_by.as_deref(), Some("supervisor"));
+    assert_eq!(ended.force.as_deref(), Some("runner lost"));
+    let after = b.snapshot(None).unwrap();
+    assert_eq!(after.get(&id).unwrap().status, "closed");
+    for member in &ids {
+        assert_eq!(before.get(member).unwrap(), after.get(member).unwrap());
+    }
+    assert_eq!(
+        ended,
+        haul::finish(&mut b, &lead, &id, forced, &leads).unwrap()
+    );
+    haul::create(&mut b, &c, "again", &ids, &[], plan()).unwrap();
+    assert_eq!(ended, haul::show(&b, &id).unwrap());
+}
+
+#[test]
+fn racing_start_checks_revision_without_board_reads() {
+    struct Race(QuipuBackend, Option<String>);
+    impl Backend for Race {
+        fn snapshot(&self, _: Option<u64>) -> Result<Snapshot> {
+            panic!("whole board")
+        }
+        fn snapshot_seeds(&self, ids: &[String]) -> Result<Snapshot> {
+            self.0.snapshot_seeds(ids)
+        }
+        fn snapshot_dependents(&self, ids: &[String]) -> Result<Snapshot> {
+            self.0.snapshot_dependents(ids)
+        }
+        fn ready_ids(&self, _: Option<u64>) -> Result<Vec<String>> {
+            unreachable!()
+        }
+        fn claims_of(&self, _: &str) -> Result<Vec<(u64, seeds::backend::Claims)>> {
+            unreachable!()
+        }
+        fn commit(&mut self, batch: &WriteBatch, ctx: &Ctx) -> Result<u64> {
+            let winner = Ctx {
+                actor: "another".into(),
+                ..ctx.clone()
+            };
+            if let Some(member) = &self.1 {
+                engine::close(
+                    &mut self.0,
+                    &winner,
+                    std::slice::from_ref(member),
+                    Some("finished"),
+                    false,
+                )
+                .unwrap();
+            } else {
+                haul::start(&mut self.0, &winner, &batch.seeds[0].seed.id, "first").unwrap();
+            }
+            self.0.commit(batch, ctx)
+        }
+    }
+    let (mut b, c, ids) = members(&["a", "a"]);
+    let id = haul::create(&mut b, &c, "group", &ids, &[], plan())
+        .unwrap()
+        .id;
+    let mut race = Race(b, None);
+    assert_eq!(
+        haul::start(&mut race, &c, &id, "second").unwrap_err().kind,
+        seeds::error::ErrorKind::Conflict
+    );
+    assert_eq!(
+        haul::show(&race, &id).unwrap().job.as_deref(),
+        Some("first")
+    );
+    haul::finish(
+        &mut race.0,
+        &c,
+        &id,
+        Finish {
+            job: Some("first"),
+            ..done()
+        },
+        &[],
+    )
+    .unwrap();
+    let next = haul::create(&mut race.0, &c, "next", &ids, &[], plan())
+        .unwrap()
+        .id;
+    race.1 = Some(ids[0].clone());
+    assert_eq!(
+        haul::start(&mut race, &c, &next, "third").unwrap_err().kind,
+        seeds::error::ErrorKind::Conflict
+    );
+    assert_eq!(haul::show(&race, &next).unwrap().state, State::Ready);
+}
+
+#[test]
+fn actuals_are_bounded_and_part_of_finish_identity() {
+    use serde_json::json;
+    let (mut b, c, ids) = members(&["a", "a"]);
+    let id = haul::create(&mut b, &c, "group", &ids, &[], plan())
+        .unwrap()
+        .id;
+    haul::start(&mut b, &c, &id, "worker").unwrap();
+    let members = json!([{"id":ids[0],"outcome":"done"},{"id":ids[1],"outcome":"blocked"}]);
+    let before = b.snapshot(None).unwrap();
+    for bad in [
+        json!({"members":[]}),
+        json!({"members":[members[0],members[0]]}),
+        json!({"members":[members[0],{"id":"outside","outcome":"failed"}]}),
+        json!({"members":[members[0],{"id":ids[1],"outcome":"other"}]}),
+        json!({"members":[members[0],{"id":ids[1],"outcome":"failed","context_before":-1}]}),
+        json!({"members":members,"wall_seconds":4294967296u64}),
+        json!({"members":members,"pr_urls":["file:///path"]}),
+        json!({"members":members,"unknown":0}),
+    ] {
+        assert!(
+            haul::finish(
+                &mut b,
+                &c,
+                &id,
+                Finish {
+                    actuals: Some(&bad.to_string()),
+                    ..done()
+                },
+                &[]
+            )
+            .is_err(),
+            "{bad}"
+        );
+    }
+    assert_eq!(before.tx, b.snapshot(None).unwrap().tx);
+    let input = json!({"members":members}).to_string();
+    let request = Finish {
+        actuals: Some(&input),
+        state: State::HandedOff,
+        reason: Some(Reason::Context),
+        ..done()
+    };
+    let ended = haul::finish(&mut b, &c, &id, request, &[]).unwrap();
+    assert_eq!(ended, haul::show(&b, &id).unwrap());
+    assert!(haul::finish(
+        &mut b,
+        &c,
+        &id,
+        Finish {
+            actuals: None,
+            ..request
+        },
+        &[]
+    )
+    .is_err());
+    assert!(haul::finish(
+        &mut b,
+        &c,
+        &id,
+        Finish {
+            reason: Some(Reason::Oversize),
+            ..request
+        },
+        &[]
+    )
+    .is_err());
+    haul::create(&mut b, &c, "next", &ids, &[], plan()).unwrap();
 }

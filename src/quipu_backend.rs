@@ -1486,6 +1486,10 @@ impl QuipuBackend {
         let graph_of = |id: &str| if eph.contains(id) { ge } else { g };
 
         // 1. Every precondition, before anything is staged.
+        for (id, expected) in &batch.read_revisions {
+            let (exists, rev) = self.revision_of(g, &vocab::item_iri(id))?;
+            check_revision(id, Some(*expected), exists, rev)?;
+        }
         for w in &batch.seeds {
             let (exists, rev) =
                 self.revision_of(graph_of(&w.seed.id), &vocab::item_iri(&w.seed.id))?;

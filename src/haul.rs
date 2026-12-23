@@ -1,4 +1,7 @@
 //! Manual bound hauls. All token quantities in the plan are in thousands.
+mod run;
+use run::optional;
+pub use run::{finish, start, Actuals, Finish, Reason, MAX_ACTUALS};
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +22,7 @@ pub enum Harness {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub leads: Vec<String>,
     pub harness: Harness,
     pub claude_window_k: u32,
     pub codex_window_k: u32,
@@ -34,6 +38,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            leads: Vec::new(),
             harness: Harness::Codex,
             claude_window_k: 300,
             codex_window_k: 258,
@@ -170,6 +175,12 @@ pub struct Haul {
     pub title: String,
     pub repository: String,
     pub state: State,
+    pub job: Option<String>,
+    pub started_at: Option<String>,
+    pub reason: Option<Reason>,
+    pub actuals: Option<Actuals>,
+    pub force: Option<String>,
+    pub forced_by: Option<String>,
     pub plan: Plan,
     pub members: Vec<Member>,
     pub planned_tokens: u64,
@@ -265,6 +276,16 @@ fn describe(seed: &Seed, entries: &[Entry]) -> Result<Haul> {
         title: seed.title.clone(),
         repository: repository(seed)?.into(),
         state: token(seed, "haulState")?,
+        job: optional(seed, "haulJob")?,
+        started_at: optional(seed, "haulStartedAt")?,
+        reason: optional(seed, "haulReason")?
+            .map(|_| token(seed, "haulReason"))
+            .transpose()?,
+        actuals: optional(seed, "haulActuals")?
+            .map(|raw| Actuals::parse(&raw, entries).map_err(|e| SdError::conflict(e.to_string())))
+            .transpose()?,
+        force: optional(seed, "haulForce")?,
+        forced_by: optional(seed, "haulForcedBy")?,
         members,
         planned_tokens,
         limit_tokens: window * u64::from(plan.fraction_pct) / 100,

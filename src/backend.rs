@@ -209,6 +209,8 @@ pub struct SeedWrite {
 /// batches, each its own transaction; see [`crate::sync_batch::split_for_cap`].)
 #[derive(Debug, Clone, Default)]
 pub struct WriteBatch {
+    /// Shared seeds whose revisions must still match, without rewriting them.
+    pub read_revisions: Vec<(String, u64)>,
     /// Seeds to create or replace.
     pub seeds: Vec<SeedWrite>,
     /// New comments (a comment is never edited).

@@ -12,7 +12,7 @@ sd haul add sd-h sd-c --estimate-k 20
 sd haul remove sd-h sd-b
 ```
 
-Use the returned ID in place of `sd-h`. All four commands accept `--json`
+Use the returned ID in place of `sd-h`. All commands accept `--json`
 and return the haul, its plan and members in order. A rider has lower priority
 than the first member. Estimates apply in order. Omitted estimates use the
 plan default and carry `defaulted: true`. A new haul is ready. Edits recheck
@@ -42,3 +42,45 @@ estimate_k = 30
 The `_k` values are thousands of tokens. Startup plus member estimates plus
 5% of the full window must fit inside 70% of that window. The 30k fallback
 is a planning assumption. No file overlap warning or dispatch runs here.
+
+## Record a run
+
+```bash
+sd haul start sd-h --job run-1
+sd haul finish sd-h --job run-1 --state done
+sd haul show sd-h --json
+```
+
+Start rechecks the current members against the saved plan and records the
+job and start time. Only that job can finish normally. Repeating the same
+start while running or the same finish after closing makes no write.
+Finish closes only the haul. Each member keeps its own status and can join
+another haul if still eligible.
+
+For an early stop use `--state handed-off --reason context`. Other reasons
+are `oversize`, `blocked`, `failing` and `yield` (another ready seed outranks
+the next member). Omit the reason for `done`.
+
+Either finish can include `--actuals-file report.json`. Supply one entry per
+member in a JSON file of at most 64 KiB. Outcomes are `done`, `blocked`,
+`failed` and `not-started`. Counts are optional unsigned 32-bit integers
+in individual tokens or seconds. Omit unknown measurements. Supply up to
+32 HTTP or HTTPS pull request URLs of at most 2048 bytes each.
+
+```json
+{
+  "members": [
+    {"id": "sd-a", "outcome": "done", "context_before": 21000, "context_after": 54000},
+    {"id": "sd-b", "outcome": "not-started"}
+  ],
+  "wall_seconds": 125,
+  "pr_urls": ["https://example.org/project/changes/1"]
+}
+```
+
+For a dead job, list permitted actor names in the active `[haul]` section
+with `leads = ["supervisor"]` (empty by default). A listed lead can run
+`sd haul finish sd-h --state handed-off --reason failing --force "runner lost"`.
+This records the explanation and actor alongside the original job. The
+list checks the CLI actor name. Deployments must authenticate writers and
+protect configuration separately.

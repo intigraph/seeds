@@ -1551,6 +1551,63 @@ fn a_brief_intake_read_matches_the_full_read_apart_from_bodies() {
 }
 
 #[test]
+fn haul_lifecycle_round_trips_on_remote_store() {
+    let Some(server) = quipu_server() else {
+        return;
+    };
+    let mut remote = RemoteBackend::connect(
+        &server.base,
+        "https://example.invalid/haul",
+        None,
+        None,
+        &[],
+    )
+    .unwrap();
+    let c = ctx();
+    let ids = ["first", "second"].map(|title| {
+        engine::create(
+            &mut remote,
+            &c,
+            &CreateReq {
+                title: title.into(),
+                labels: vec!["repo:example/project".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .0
+        .id
+    });
+    let group = crate::haul::create(
+        &mut remote,
+        &c,
+        "group",
+        &ids,
+        &[],
+        crate::haul::Config::default().plan(),
+    )
+    .unwrap();
+    use crate::haul::{finish, start, Finish, State};
+    let running = start(&mut remote, &c, &group.id, "runner").unwrap();
+    assert_eq!(crate::haul::show(&remote, &group.id).unwrap(), running);
+    let closed = finish(
+        &mut remote,
+        &c,
+        &group.id,
+        Finish {
+            job: Some("runner"),
+            state: State::Done,
+            reason: None,
+            force: None,
+            actuals: None,
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(crate::haul::show(&remote, &group.id).unwrap(), closed);
+}
+
+#[test]
 fn hidden_kind_counts_match_model_without_listing_hidden_bodies() {
     let Some(server) = quipu_server() else {
         return;
@@ -1613,24 +1670,6 @@ fn hidden_kind_counts_match_model_without_listing_hidden_bodies() {
     )
     .unwrap();
     assert_eq!(crate::haul::show(&remote, &group.id).unwrap(), group);
-    use crate::haul::{finish, start, Finish, State};
-    let running = start(&mut remote, &c, &group.id, "runner").unwrap();
-    assert_eq!(crate::haul::show(&remote, &group.id).unwrap(), running);
-    let closed = finish(
-        &mut remote,
-        &c,
-        &group.id,
-        Finish {
-            job: Some("runner"),
-            state: State::Done,
-            reason: None,
-            force: None,
-            actuals: None,
-        },
-        &[],
-    )
-    .unwrap();
-    assert_eq!(crate::haul::show(&remote, &group.id).unwrap(), closed);
     engine::dep_add(&mut remote, &c, &created[6], &created[7], "blocks").unwrap();
     crate::blockers::engine::gate(
         &mut remote,

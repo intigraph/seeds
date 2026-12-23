@@ -10,7 +10,11 @@ sd dep add example-2 --blocker 'Approval decision' --blocker-graph urn:example:d
 sd dep add example-3 --blocker urn:example:service --blocker-graph urn:example:operations --ask 'ASK { <urn:example:service> <urn:example:healthy> true }'
 ```
 
-Automatic discovery checks ROOT and up to 16 named graphs. If there are more,
+On a [split project](config.md), pass `--blocker-graph` for both names and
+IRIs. The board owner alone cannot tell Seeds which other graphs to search.
+Use a custom `--ask` without its own dataset so Seeds can supply the graph.
+
+On a single store, automatic discovery checks ROOT and up to 16 named graphs. If there are more,
 if the target is absent, or if a node occurs in
 several graphs, declare `--blocker-graph`. The stored graph is pinned; later
 reconciliation does not silently switch datasets. Without `--done-when` or

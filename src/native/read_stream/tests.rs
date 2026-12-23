@@ -342,7 +342,7 @@ fn large_signed_replica_read_latency() {
     let comments: usize = std::env::var("SEEDS_PROFILE_COMMENTS")
         .ok()
         .map(|v| v.parse().unwrap())
-        .unwrap_or(0);
+        .unwrap_or(items * 2);
     let comment_on = store.intern(&term::comment_on()).unwrap();
     let text = store.intern("https://schema.org/text").unwrap();
     let parent = store.intern(&vocab::item_iri(&f.id)).unwrap();
@@ -374,8 +374,8 @@ fn large_signed_replica_read_latency() {
     let mut now = 4;
     let mut previous = None;
     for (command, format, state) in [
-        ("list", "json", "cold"),
-        ("ready", "json", "after-list"),
+        ("ready", "json", "cold"),
+        ("list", "json", "after-ready"),
         ("ready", "text", "renewed"),
         ("list", "json", "warm"),
         ("ready", "json", "warm"),

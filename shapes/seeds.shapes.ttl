@@ -249,6 +249,19 @@ seeds:SeedShape a sh:NodeShape ;
         sh:nodeKind sh:IRI ;
         sh:message "seeds: a discovered-from seed is an item IRI" ;
     ] ;
+    sh:property [ sh:path seeds:haulSlot ; sh:datatype xsd:string ] ;
+    sh:property [ sh:path seeds:haulState ; sh:maxCount 1 ; sh:in ("forming" "ready" "running" "done" "handed-off") ] ;
+    sh:property [ sh:path seeds:haulHarness ; sh:maxCount 1 ; sh:in ("claude" "codex") ] ;
+    sh:property [ sh:path seeds:haulWindowK ; sh:maxCount 1 ; sh:datatype xsd:integer ] ;
+    sh:property [ sh:path seeds:haulStartK ; sh:maxCount 1 ; sh:datatype xsd:integer ] ;
+    sh:property [ sh:path seeds:haulFractionPct ; sh:maxCount 1 ; sh:datatype xsd:integer ] ;
+    sh:property [ sh:path seeds:haulReservePct ; sh:maxCount 1 ; sh:datatype xsd:integer ] ;
+    sh:property [ sh:path seeds:haulCeiling ; sh:maxCount 1 ; sh:datatype xsd:integer ] ;
+    sh:property [ sh:path seeds:haulDefaultK ; sh:maxCount 1 ; sh:datatype xsd:integer ] ;
+    sh:property [
+        sh:path seeds:inHaul ;
+        sh:nodeKind sh:IRI ;
+    ] ;
     sh:property [
         sh:path seeds:workflowRun ;
         sh:maxCount 1 ;

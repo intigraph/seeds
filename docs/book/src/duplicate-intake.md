@@ -99,8 +99,9 @@ canonical-name candidates are floored at 0.90, the same as local ones.
 ### Where a slow create spends its time
 
 A single `sd create` that takes a second or more prints one
-`create_phase_span` line on stderr. `SEEDS_CREATE_SPANS=1` prints it on
-every create. Each phase is a separate wall span with a `_ms` and a `_calls`
+`create_phase_span` line on stderr unless it succeeds with `--quiet`.
+Slow refusals and failures still print the line. `SEEDS_CREATE_SPANS=1`
+forces it even for fast or quiet creates. Each phase has a `_ms` and a `_calls`
 field:
 
 - `validate`: the dry-run create that checks the request (parent, deps, keys);

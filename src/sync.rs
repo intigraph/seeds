@@ -649,6 +649,7 @@ fn merge_seed(base: Option<&Seed>, l: &Seed, r: &Seed, sides: Sides) -> (Seed, V
             sides,
             dbg,
         ),
+        in_haul: pick_set(base.map(|b| &b.in_haul), &l.in_haul, &r.in_haul),
         discovered_from: pick_set(
             base.map(|b| &b.discovered_from),
             &l.discovered_from,

@@ -34,6 +34,7 @@ pub mod blockers;
 pub mod directive_rank;
 pub mod engine;
 pub mod error;
+pub mod haul;
 pub mod ids;
 pub mod intake;
 pub mod message;

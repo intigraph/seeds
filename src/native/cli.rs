@@ -281,6 +281,11 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<DupesCommand>,
     },
+    /// Group work for one repository and one context window
+    Haul {
+        #[command(subcommand)]
+        command: HaulCommand,
+    },
     /// Manage dependencies
     Dep {
         #[command(subcommand)]
@@ -1436,6 +1441,34 @@ pub enum DupesCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum HaulCommand {
+    /// Create an ordered haul. Use --for-harness to select its budget.
+    Create {
+        title: String,
+        members: Vec<String>,
+        #[arg(long, value_parser=["claude","codex"])]
+        for_harness: Option<String>,
+        /// Context window in thousands of tokens
+        #[arg(long)]
+        window_k: Option<u32>,
+        /// Estimates in member order, in thousands of tokens
+        #[arg(long, value_delimiter = ',')]
+        estimate_k: Vec<u32>,
+    },
+    /// Show the plan and ordered members
+    Show { id: String },
+    /// Append a member before the haul starts
+    Add {
+        id: String,
+        member: String,
+        #[arg(long)]
+        estimate_k: Option<u32>,
+    },
+    /// Remove a member and recheck the remaining plan
+    Remove { id: String, member: String },
+}
+
 /// `sd dep` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum DepCommand {
@@ -1483,7 +1516,7 @@ pub enum DepCommand {
         /// down: what it depends on; up: what depends on it
         #[arg(long, default_value = "down", value_parser = ["down", "up"])]
         direction: String,
-        /// Only edges of this type (blocks, related, parent-child, discovered-from)
+        /// Only edges of this type (blocks, related, parent-child, discovered-from, in-haul)
         #[arg(short = 't', long = "type")]
         dep_type: Option<String>,
     },
@@ -1796,6 +1829,7 @@ impl Command {
             | Command::Delete(_)
             | Command::Defer(_)
             | Command::Undefer(_) => true,
+            Command::Haul { command } => !matches!(command, HaulCommand::Show { .. }),
             Command::Dep { command } => !matches!(command, DepCommand::List { .. }),
             Command::Dupes { command } => command.is_some(),
             Command::Blockers { command } => matches!(
@@ -1921,6 +1955,12 @@ impl Command {
             Command::Epic { command } => match command {
                 EpicCommand::Status { .. } => "epic status",
                 EpicCommand::CloseEligible { .. } => "epic close-eligible",
+            },
+            Command::Haul { command } => match command {
+                HaulCommand::Create { .. } => "haul create",
+                HaulCommand::Show { .. } => "haul show",
+                HaulCommand::Add { .. } => "haul add",
+                HaulCommand::Remove { .. } => "haul remove",
             },
             Command::Dep { command } => match command {
                 DepCommand::Add { .. } => "dep add",
@@ -2053,6 +2093,10 @@ mod tests {
         ),
         (&["defer", "s-1", "s-2", "--until", "+1d"], "defer", true),
         (&["undefer", "s-1"], "undefer", true),
+        (&["haul", "create", "Group", "a", "b"], "haul create", true),
+        (&["haul", "show", "h"], "haul show", false),
+        (&["haul", "add", "h", "c"], "haul add", true),
+        (&["haul", "remove", "h", "c"], "haul remove", true),
         (&["dep", "add", "s-1", "s-2"], "dep add", true),
         (&["dupes"], "dupes", false),
         (

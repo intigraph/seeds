@@ -4,7 +4,7 @@
 //! or query text enter the observation, only fixed phase names and millis.
 //!
 //! The line is printed to stderr when the create (finished or refused) took
-//! at least [`SLOW`], so a fast create stays quiet. `SEEDS_CREATE_SPANS=1`
+//! at least [`SLOW`], except on a successful quiet create. `SEEDS_CREATE_SPANS=1`
 //! prints it on every create.
 use std::{
     cell::RefCell,
@@ -101,8 +101,11 @@ impl Span {
         }
     }
 
-    pub(super) fn finish(mut self) {
+    pub(super) fn finish(mut self, quiet: bool) {
         self.succeeded = true;
+        if quiet && !self.always {
+            ACTIVE.with(|a| a.take());
+        }
     }
 }
 
@@ -149,6 +152,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quiet_success_suppresses_automatic_create_diagnostics() {
+        Span::new(false, false).finish(true);
+        assert!(last_line().is_none());
+    }
+
+    #[test]
     fn phases_are_summed_only_inside_a_span() {
         assert_eq!(phase("validate", || 7), 7);
         assert!(last_line().is_none());
@@ -159,7 +168,7 @@ mod tests {
         phase("dupes_resolve", || ());
         phase("not_a_phase", || ());
         directive_mode("thread");
-        span.finish();
+        span.finish(false);
         let line = last_line().expect("a finished span records its line");
         assert!(line.starts_with("sd create: create_phase_span "), "{line}");
         assert!(line.contains(" dupes_resolve_calls=2 "), "{line}");

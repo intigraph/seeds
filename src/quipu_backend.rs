@@ -1032,7 +1032,7 @@ impl Backend for QuipuBackend {
                 subjects.extend(self.indexed_subjects(graph, &query, true)?);
             } else {
                 // Attached stores need the query engine's cross-file view.
-                for kind in ["ask", "ops"] {
+                for kind in ["ask", "ops", "haul"] {
                     query.issue_type = Some(kind.into());
                     let pattern = vocab::seed_query_pattern(&query)
                         .ok_or_else(|| SdError::failed("hidden kind has no query pattern"))?;
@@ -1175,6 +1175,7 @@ impl Backend for QuipuBackend {
             term::child_of(),
             term::related_to(),
             term::discovered_from(),
+            term::in_haul(),
         ];
         let items: Vec<String> = ids
             .iter()

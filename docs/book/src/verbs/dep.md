@@ -21,6 +21,7 @@ Types (`-t, --type`):
 | `blocks` (default) | issue cannot proceed until depends-on closes | yes |
 | `parent-child` | issue is a child of depends-on (one parent) | no |
 | `related` | a link | no |
+| `in-haul` | ordered membership, edited with `sd haul` | no |
 | `discovered-from` | issue was found while working depends-on | no |
 
 - Both seeds must exist (exit 3). A seed cannot depend on itself, and a

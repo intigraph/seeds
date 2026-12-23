@@ -881,9 +881,32 @@ fn result_envelope_before_write_transport_failure_is_not_a_commit() {
     assert!(!sb.work().join(".seeds/seeds.db").exists());
 }
 
+// A larger show query can span several reads. Closing with unread bytes
+// can reset the connection and mask the response the test is exercising.
+fn drain_http_request(stream: &std::net::TcpStream) {
+    use std::io::{BufRead, BufReader, Read};
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let mut length = 0;
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = n.trim().parse::<usize>().unwrap();
+        }
+    }
+    reader.read_exact(&mut vec![0; length]).unwrap();
+}
+
 #[test]
 fn result_envelope_http_status_has_no_private_response_body() {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
     for (status, category) in [(401, "AUTH"), (403, "POLICY"), (408, "TIMEOUT")] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -896,8 +919,7 @@ fn result_envelope_http_status_has_no_private_response_body() {
             )
             .unwrap()
             .unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf).unwrap();
+            drain_http_request(&stream);
             let body = "Bearer private-response-body";
             write!(stream,"HTTP/1.1 {status} Failure\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         });
@@ -942,45 +964,26 @@ fn result_envelope_http_status_has_no_private_response_body() {
 // value that is not an xsd:date or xsd:dateTime is refused, never coerced.
 #[test]
 fn result_envelope_malformed_remote_read_stays_failed() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::Write;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let thread = std::thread::spawn(move || {
         // A simple `show` is one POST /query: no health or stats preflight.
-        for reply in ["private malformed response"] {
-            let (stream, _) = test_tcp::accept_until(
-                &listener,
-                std::time::Instant::now() + std::time::Duration::from_secs(30),
-                || false,
-            )
-            .unwrap()
-            .unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                .unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let mut length = 0;
-            loop {
-                line.clear();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = n.trim().parse::<usize>().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            write!(
-                reader.get_mut(),
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                reply.len()
-            )
-            .unwrap();
-        }
+        let reply = "private malformed response";
+        let (mut stream, _) = test_tcp::accept_until(
+            &listener,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            || false,
+        )
+        .unwrap()
+        .unwrap();
+        drain_http_request(&stream);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        )
+        .unwrap();
     });
     let sb = Sandbox::new("envelope-malformed-read");
     let o = sb
@@ -4846,4 +4849,37 @@ fn review_status_legacy_reader() {
     assert_eq!(ids(&listed).len(), 3);
     let ready: Value = serde_json::from_str(&reader(&["ready", "--json"])).unwrap();
     assert_eq!(ids(&ready), [open.trim()]);
+}
+
+#[test]
+fn haul_commands_share_plan_and_preserve_order() {
+    let sb = Sandbox::new("haul");
+    let make = |title: &str, p: &str| {
+        sb.json(&["create", title, "-l", "repo:example/project", "-p", p])["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(!sb.run(&["create", "empty", "-t", "haul"]).status.success());
+    let a = make("first", "1");
+    assert!(!sb.run(&["update", &a, "-t", "haul"]).status.success());
+    let b = make("second", "2");
+    let c = make("third", "3");
+    std::fs::write(
+        sb.work().join(".seeds/config.toml"),
+        "[haul]\nestimate_k = 17\n",
+    )
+    .unwrap();
+    let group = sb.json(&["haul", "create", "Title", &a, &b, "--estimate-k", "42"]);
+    let id = group["id"].as_str().unwrap();
+    assert_eq!(group["members"][1]["estimate_k"], 17);
+    assert_eq!(group["members"][1]["rider"], true);
+    assert_eq!(group, sb.json(&["haul", "show", id]));
+    let added = sb.json(&["haul", "add", id, &c]);
+    assert_eq!(added["members"][2]["id"], c);
+    let removed = sb.json(&["haul", "remove", id, &b]);
+    assert_eq!(removed["members"][1]["id"], c);
+    assert_eq!(removed["members"][1]["position"], 2);
+    assert_eq!(removed, sb.json(&["haul", "show", id]));
+    assert!(sb.ok(&["haul", "show", id]).contains("(default)"));
 }

@@ -571,6 +571,7 @@ pub(super) fn decode_resolution(body: &str) -> Result<Vec<quipu::resolution::Ent
 
 #[cfg(test)]
 mod tests {
+    mod concurrency;
 
     #[test]
     fn a_failed_or_panicked_directive_hint_thread_is_unknown_never_an_error() {

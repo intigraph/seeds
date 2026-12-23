@@ -105,12 +105,17 @@ forces it even for fast or quiet creates. Each phase has a `_ms` and a `_calls`
 field:
 
 - `validate`: the dry-run create that checks the request (parent, deps, keys);
+- `dupes_group` measures wall time from starting the duplicate reads until all finish.
 - `dupes_active`: the duplicate gate's snapshot of active seeds;
 - `dupes_closed`: the hint window's bounded read of recently closed seeds;
 - `dupes_resolve`: the resolver round trip (embedding and name match);
 - `create`: the create itself (the write, or the second dry run);
 - `directive_wait`: the wait for the nearest-directive lookup, which runs on
   its own thread from before the duplicate gate.
+
+Remote creates run the active, closed (when eligible) and resolver reads
+concurrently. Their individual durations can overlap. Count only `dupes_group_ms`
+when adding up the phases. Backends without concurrent reads run them in order.
 
 `local_ms` is the rest, `create_total_ms` the whole, and the line also names
 how the directive lookup ran (`skip`, `thread` or `inline`), `dry_run` and

@@ -1463,7 +1463,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                 }
                 released += 1;
                 let waited = now.saturating_sub(since);
-                let took = refresh.answering(|| {
+                pauses.answering(|| {
                     answer(
                         &mut stream,
                         request,
@@ -1476,7 +1476,6 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                         &mut refusals,
                     )
                 });
-                pauses.answered(took);
             }
             // A long park outlives one proof: keep asking, inside the
             // Liveness rate limit, so a proof delayed behind a write burst is
@@ -1574,7 +1573,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                             let park = park_ms(&request, cfg);
                             parked.park((stream, request), accepted, accepted.saturating_add(park));
                         } else {
-                            let took = refresh.answering(|| {
+                            pauses.answering(|| {
                                 answer(
                                     &mut stream,
                                     request,
@@ -1587,7 +1586,6 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                                     &mut refusals,
                                 )
                             });
-                            pauses.answered(took);
                         }
                     }
                 }

@@ -42,8 +42,14 @@ impl Pauses {
         }
     }
 
-    /// One reply was rendered and sent (or refused) in the current pass.
-    pub(super) fn answered(&mut self, took: Duration) {
+    /// Render and send (or refuse) one reply in the current pass.
+    pub(super) fn answering(&mut self, answer: impl FnOnce()) {
+        let started = Instant::now();
+        answer();
+        self.answered(started.elapsed());
+    }
+
+    fn answered(&mut self, took: Duration) {
         self.answers += 1;
         self.answering += took;
     }

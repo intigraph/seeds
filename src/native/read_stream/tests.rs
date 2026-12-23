@@ -3973,10 +3973,11 @@ fn snapshot_peak_memory() {
     );
 }
 
-/// Whether an image write slows the reads beside it, and what giving way
-/// saves. Compare cold `ready` reads with no write, with a writer that does
-/// not know a read is being answered, and with one that does. Run alone, with
-/// --release --ignored --nocapture.
+/// Whether an image write slows the reads beside it. Compares cold `ready`
+/// reads without and with one. Run it alone, with --release --ignored
+/// --nocapture and TMPDIR on a disk, inside a memory limit like the service's:
+/// systemd-run --user --scope -p MemoryHigh=1500M -p MemoryMax=1900M.
+/// The slowdown it looks for needs the image not to fit in that limit.
 #[test]
 #[ignore = "requires about 2 GiB of RAM and 2 GiB of disk; prints a comparison"]
 fn snapshot_read_contention() {
@@ -4002,13 +4003,15 @@ fn snapshot_read_contention() {
     let read = |f: &mut Fixture| {
         f.board.drop_read_memo();
         let request = f.request(&["sd", "--json", "ready"]);
+        let started = Instant::now();
         render(&mut f.board, &f.config, &f.cfg, request, 42).unwrap();
+        started.elapsed()
     };
-    let report = |name: &str, mut took: Vec<Duration>, write: Duration| {
+    let report = |name: &str, mut took: Vec<Duration>| {
         took.sort();
         let mean = took.iter().sum::<Duration>() / u32::try_from(took.len()).unwrap();
         eprintln!(
-            "{name}: reads={} mean={mean:?} median={:?} longest={:?} write={write:?}",
+            "{name}: reads={} mean={mean:?} median={:?} longest={:?}",
             took.len(),
             took[took.len() / 2],
             took[took.len() - 1]
@@ -4016,34 +4019,15 @@ fn snapshot_read_contention() {
     };
     read(&mut f);
     for _ in 0..3 {
-        let idle = snapshot::Refresh::new(snapshot::Origin::Snapshot);
-        let took = (0..15).map(|_| idle.answering(|| read(&mut f))).collect();
-        report("no write", took, Duration::ZERO);
-        for gives_way in [false, true] {
-            let mut refresh = snapshot::Refresh::new(snapshot::Origin::Bootstrap);
-            let mut took = vec![];
-            let write = Instant::now();
-            while snapshot::refresh_if_due(&f.board, &path, &mut refresh, 0).is_none() {
-                let one = if gives_way {
-                    refresh.answering(|| read(&mut f))
-                } else {
-                    let started = Instant::now();
-                    read(&mut f);
-                    started.elapsed()
-                };
-                took.push(one);
-                // As the serving loop does, leave time between reads.
-                thread::sleep(one);
-            }
-            report(
-                if gives_way {
-                    "write, gives way"
-                } else {
-                    "write"
-                },
-                took,
-                write.elapsed(),
-            );
+        report("no write", (0..15).map(|_| read(&mut f)).collect());
+        let mut refresh = snapshot::Refresh::new(snapshot::Origin::Bootstrap);
+        let mut took = vec![];
+        while snapshot::refresh_if_due(&f.board, &path, &mut refresh, 0).is_none() {
+            let one = read(&mut f);
+            took.push(one);
+            // As the serving loop does, leave time between reads.
+            thread::sleep(one);
         }
+        report("write", took);
     }
 }

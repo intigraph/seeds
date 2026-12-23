@@ -17,10 +17,7 @@
 //! deletes the image, so a restart never resumes a lineage the source ended.
 use super::super::stream_projection::SNAPSHOT_RESTART_LIMIT;
 use super::*;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
+use std::sync::{Arc, Mutex};
 
 /// Normal refresh interval after bootstrap or a completed write.
 pub(super) const REFRESH_EVERY_MS: u64 = 15 * 60 * 1000;
@@ -311,23 +308,36 @@ impl Gate {
     }
 }
 
-/// Lets a queued frame or read take the shared pager between two steps, even
-/// when the writer stays runnable.
-const IDLE_PAUSE: Duration = Duration::from_micros(50);
-/// While a read is being answered the writer leaves the pager free this many
-/// times as long as its last step held it, so the read loses at most about a
-/// fifth of its time to the copy and the copy still advances.
-const ANSWERING_PAUSE: u32 = 4;
-/// A step's time includes its own wait for the pager. Cap the pause so one
-/// long query does not stall the copy for several times its length.
-const MAX_PAUSE: Duration = Duration::from_millis(20);
+/// Copy steps (up to 256 KiB each) between two releases of the image's pages.
+const RELEASE_STEPS: usize = 64;
 
-fn pause(step: Duration, answering: bool) -> Duration {
-    if answering {
-        (step * ANSWERING_PAUSE).clamp(IDLE_PAUSE, MAX_PAUSE)
-    } else {
-        IDLE_PAUSE
+/// Write the image's dirty pages to disk and drop them from the page cache.
+/// They count towards the reader's own memory limit, and an image is as large
+/// as the replica: left to pile up they reach the limit, and then the kernel
+/// stalls the copy while it holds the pager lock that every read needs. Call
+/// it between steps, when the worker does not hold that lock.
+/// Best effort: the final sync is what makes the image durable.
+fn release_pages(file: &fs::File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is open for the whole block and neither call touches
+        // this process's memory. A zero length means to the end of the file.
+        unsafe {
+            libc::sync_file_range(
+                fd,
+                0,
+                0,
+                libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                    | libc::SYNC_FILE_RANGE_WRITE
+                    | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+            );
+            libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
 }
 
 struct Temporary {
@@ -391,8 +401,6 @@ pub(super) struct Refresh {
     initial: bool,
     ended: bool,
     running: Option<Running>,
-    /// The loop is answering a read: the writer gives way to it.
-    answering: Arc<AtomicBool>,
     #[cfg(test)]
     pub(super) step_hook: Option<Box<dyn Fn(usize) + Send>>,
 }
@@ -410,7 +418,6 @@ impl Refresh {
             dirty: false,
             ended: false,
             running: None,
-            answering: Arc::default(),
             #[cfg(test)]
             step_hook: None,
         }
@@ -468,15 +475,6 @@ impl Refresh {
         }
     }
 
-    /// Answer one read with the image writer giving way, and say how long the
-    /// answer took.
-    pub(super) fn answering(&self, answer: impl FnOnce()) -> Duration {
-        let started = Instant::now();
-        self.answering.store(true, Ordering::Relaxed);
-        answer();
-        self.answering.store(false, Ordering::Relaxed);
-        started.elapsed()
-    }
     /// An image write is running, or finished and not yet reaped.
     pub(super) fn writing(&self) -> bool {
         self.running.is_some()
@@ -503,7 +501,6 @@ impl Refresh {
         let path = path.to_owned();
         let gate = Arc::new(Gate::default());
         let cancel = gate.clone();
-        let answering = self.answering.clone();
         #[cfg(test)]
         let hook = self.step_hook.take();
         let worker = io(thread::Builder::new()
@@ -516,19 +513,18 @@ impl Refresh {
                         path: temp,
                         published: false,
                     };
-                    source.write_steps(
-                        &temp.path,
-                        || {
-                            #[cfg(test)]
-                            if let Some(hook) = &hook {
-                                hook(steps);
-                            }
-                            drop(cancel.check()?);
-                            steps += 1;
-                            Ok(())
-                        },
-                        |step| pause(step, answering.load(Ordering::Relaxed)),
-                    )?;
+                    source.write_steps(&temp.path, || {
+                        #[cfg(test)]
+                        if let Some(hook) = &hook {
+                            hook(steps);
+                        }
+                        drop(cancel.check()?);
+                        steps += 1;
+                        if steps % RELEASE_STEPS == 0 {
+                            release_pages(&file);
+                        }
+                        Ok(())
+                    })?;
                     drop(cancel.check()?);
                     io(file.sync_all())?;
                     let image = Image {
@@ -606,21 +602,41 @@ pub(super) fn refresh_if_due(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn the_writer_gives_way_only_while_a_read_is_answered() {
-        let ms = Duration::from_millis;
-        assert_eq!(pause(ms(1), false), IDLE_PAUSE);
-        assert_eq!(pause(ms(1), true), ms(4));
-        assert_eq!(pause(Duration::ZERO, true), IDLE_PAUSE);
-        assert_eq!(pause(ms(900), true), MAX_PAUSE);
-        let refresh = Refresh::new(Origin::Snapshot);
-        let flag = refresh.answering.clone();
-        let took = refresh.answering(|| {
-            assert!(flag.load(Ordering::Relaxed));
-            thread::sleep(ms(2));
-        });
-        assert!(took >= ms(2));
-        assert!(!flag.load(Ordering::Relaxed));
+    fn released_pages_leave_the_cache_and_keep_their_content() {
+        use std::os::fd::AsRawFd;
+        const LEN: usize = 4 << 20;
+        // Not the default temporary directory: a tmpfs never drops its pages.
+        let mut file = tempfile::tempfile_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let cached = |file: &fs::File| {
+            let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+            let mut seen = vec![0u8; LEN.div_ceil(page)];
+            // SAFETY: a private read-only mapping of LEN bytes the file has,
+            // unmapped here, with one result byte per page.
+            unsafe {
+                let map = libc::mmap(
+                    std::ptr::null_mut(),
+                    LEN,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                );
+                assert_ne!(map, libc::MAP_FAILED);
+                assert_eq!(libc::mincore(map, LEN, seen.as_mut_ptr().cast()), 0);
+                libc::munmap(map, LEN);
+            }
+            seen.iter().filter(|p| **p & 1 == 1).count() * page
+        };
+        file.write_all(&vec![7; LEN]).unwrap();
+        assert!(cached(&file) > LEN / 2);
+        release_pages(&file);
+        assert!(cached(&file) < LEN / 4, "{} bytes left", cached(&file));
+        let mut back = vec![];
+        std::io::Seek::rewind(&mut file).unwrap();
+        file.read_to_end(&mut back).unwrap();
+        assert!(back == vec![7; LEN]);
     }
 
     #[test]

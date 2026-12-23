@@ -510,15 +510,11 @@ impl ImageSource {
             .map_err(|_| SdError::refused("snapshot connection unavailable"))
     }
 
-    /// Copy the replica to `path` in short steps. Each step holds the pager
-    /// that every read and commit needs, so `pause` says how long to leave it
-    /// free after a step that took the given time.
     #[cfg(unix)]
     pub(super) fn write_steps(
         &self,
         path: &Path,
         mut before_step: impl FnMut() -> Result<()>,
-        pause: impl Fn(std::time::Duration) -> std::time::Duration,
     ) -> Result<()> {
         use rusqlite::backup::{Backup, StepResult};
         let mut file = Self::destination(path)?;
@@ -534,7 +530,6 @@ impl ImageSource {
             // invisible restarts at three passes over its original size.
             const PAGES: i32 = 64;
             let pages = if budget.is_none() { 1 } else { PAGES };
-            let stepping = std::time::Instant::now();
             match backup.step(pages).map_err(image_error)? {
                 StepResult::Done => return Ok(()),
                 StepResult::More => {
@@ -550,7 +545,9 @@ impl ImageSource {
                         return Err(SdError::refused(SNAPSHOT_RESTART_LIMIT));
                     }
                     busy = 0;
-                    std::thread::sleep(pause(stepping.elapsed()));
+                    // Let a queued reader acquire the shared pager before
+                    // the next batch, even when the writer stays runnable.
+                    std::thread::sleep(std::time::Duration::from_micros(50));
                 }
                 StepResult::Busy | StepResult::Locked if busy < 100 => {
                     busy += 1;

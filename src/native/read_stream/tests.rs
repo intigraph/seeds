@@ -973,7 +973,34 @@ fn a_failed_issue_does_not_burn_the_slot_and_reconnect_or_clock_jump_challenge_a
 }
 
 #[test]
-fn reconnect_backoff_is_jittered_capped_and_resets_only_after_a_live_minute() {
+fn reconnect_after_short_replay_resets_wait_and_tolerates_a_full_challenge_queue() {
+    let mut live = super::Liveness::new();
+    for tx in 1..=20 {
+        let now = tx * 10_000;
+        live.disconnected(now, 0);
+        live.reconnected();
+        live.frame_applied(
+            now + 500,
+            &quipu::applier::Outcome::Applied {
+                source_txs: vec![tx as i64],
+            },
+        );
+        let generation = live.generation();
+        assert!(!live.challenge_failed(generation - 1, None));
+        assert!(!live.challenge_failed(generation, Some(429)));
+        assert!(live.challenge_failed(generation, Some(429)));
+        live.disconnected(now + 600, 0);
+        assert_eq!(
+            live.next_reconnect - (now + 600),
+            super::RECONNECT_INITIAL_MS / 2
+        );
+        live.reconnected();
+        assert!(live.challenge_failed(live.generation(), Some(403)));
+    }
+}
+
+#[test]
+fn reconnect_backoff_is_jittered_capped_and_resets_after_a_quiet_live_minute() {
     // jitter 0 gives backoff/2, jitter 999 just under backoff
     for (jitter, expect) in [
         (
@@ -988,7 +1015,7 @@ fn reconnect_backoff_is_jittered_capped_and_resets_only_after_a_live_minute() {
         let mut live = super::Liveness::new();
         let mut now = 1_000;
         for want in expect {
-            live.frame_applied(now); // live, but dropped quickly
+            live.frame_applied(now, &quipu::applier::Outcome::Duplicate);
             live.disconnected(now + 10, jitter);
             assert_eq!(live.next_reconnect - (now + 10), want);
             assert!(live.reconnect_due(live.next_reconnect));
@@ -1010,7 +1037,7 @@ fn reconnect_backoff_is_jittered_capped_and_resets_only_after_a_live_minute() {
     );
     // a session live for a minute resets
     live.reconnected();
-    live.frame_applied(300_000);
+    live.frame_applied(300_000, &quipu::applier::Outcome::Duplicate);
     live.disconnected(300_000 + super::RECONNECT_HEALTHY_MS, 0);
     assert_eq!(
         live.next_reconnect - (300_000 + super::RECONNECT_HEALTHY_MS),

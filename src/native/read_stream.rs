@@ -871,8 +871,7 @@ const _: () = assert!(CHALLENGE_INTERVAL_MS + PROOF_DELIVERY_MS <= MAX_FRESH_MS 
 /// Reconnect backoff after the stream drops: exponential, capped, jittered.
 const RECONNECT_INITIAL_MS: u64 = 1_000;
 const RECONNECT_MAX_MS: u64 = 60_000;
-/// A session must have applied a frame and then stayed up this long before
-/// the backoff resets; a connect that hangs and fails never counts.
+/// A quiet stream can also earn a reset by staying live this long.
 const RECONNECT_HEALTHY_MS: u64 = 60_000;
 
 /// When to challenge and when to reconnect; pure so the policy is tested.
@@ -889,6 +888,8 @@ struct Liveness {
     backoff: u64,
     /// When this stream first applied a frame; None until it proves live.
     live_since: Option<u64>,
+    /// A transaction committed since the last challenge reply.
+    replay_progress: bool,
     /// When the last challenge of either kind went out.
     last_sent: Option<u64>,
     /// When the last on-demand challenge went out.
@@ -908,6 +909,7 @@ impl Liveness {
             next_reconnect: 0,
             backoff: RECONNECT_INITIAL_MS,
             live_since: None,
+            replay_progress: false,
             last_sent: None,
             last_on_demand: None,
             scheduled_sent: 0,
@@ -963,10 +965,23 @@ impl Liveness {
         self.next_challenge = 0;
     }
     /// The stream applied a frame: it is live from the first one.
-    fn frame_applied(&mut self, now: u64) {
+    fn frame_applied(&mut self, now: u64, outcome: &quipu::applier::Outcome) {
+        if matches!(outcome, quipu::applier::Outcome::Applied { .. }) {
+            self.backoff = RECONNECT_INITIAL_MS;
+            self.replay_progress = true;
+        }
         if self.open && self.live_since.is_none() {
             self.live_since = Some(now);
         }
+    }
+    /// Quipu drains its bounded challenge inbox only once polling catches
+    /// up. A full inbox during replay is backpressure, never a freshness proof.
+    fn challenge_failed(&mut self, generation: u64, status: Option<u16>) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        let progressing = std::mem::take(&mut self.replay_progress);
+        !(status == Some(202) || status == Some(429) && progressing)
     }
     /// Wait `[backoff/2, backoff)` (jitter_permille in 0..1000), then double
     /// the backoff up to the cap.
@@ -976,8 +991,7 @@ impl Liveness {
         self.next_reconnect = now.saturating_add(wait);
         self.backoff = self.backoff.saturating_mul(2).min(RECONNECT_MAX_MS);
     }
-    /// The stream dropped. The backoff resets only if it had been live long
-    /// enough; a connect that never applied a frame never resets it.
+    /// A long-lived stream resets even without new transactions.
     fn disconnected(&mut self, now: u64, jitter_permille: u64) {
         if !self.open {
             return;
@@ -1005,6 +1019,7 @@ impl Liveness {
         self.generation = self.generation.wrapping_add(1);
         self.next_challenge = 0;
         self.live_since = None;
+        self.replay_progress = false;
     }
 }
 
@@ -1231,11 +1246,15 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
     // service recovery rather than silently replacing another consumer.
     let mut incoming = Some(open_stream(&remote, &board)?);
     let (challenges, challenge_requests) = mpsc::sync_channel::<(u64, ureq::Request, Vec<u8>)>(1);
-    let (replies, challenge_replies) = mpsc::sync_channel::<(u64, bool)>(1);
+    let (replies, challenge_replies) = mpsc::sync_channel::<(u64, Option<u16>)>(1);
     thread::spawn(move || {
         while let Ok((generation, request, body)) = challenge_requests.recv() {
-            let ok = request.send_bytes(&body).is_ok_and(|r| r.status() == 202);
-            if replies.send((generation, ok)).is_err() {
+            let status = match request.send_bytes(&body) {
+                Ok(r) => Some(r.status()),
+                Err(ureq::Error::Status(code, _)) => Some(code),
+                Err(ureq::Error::Transport(_)) => None,
+            };
+            if replies.send((generation, status)).is_err() {
                 break;
             }
         }
@@ -1284,7 +1303,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                                     refusals.freshness.proof(t_send_ms, spans::millis(elapsed));
                                 }
                             }
-                            live.frame_applied(now);
+                            live.frame_applied(now, &outcome);
                             applied = true;
                         } else {
                             dropped = true;
@@ -1309,10 +1328,8 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
         }
         // Replies are tagged with the stream generation that sent them; a late
         // failure of an older stream never disconnects the current one.
-        if let Ok((generation, ok)) = challenge_replies.try_recv() {
-            if !ok && generation == live.generation() {
-                dropped = true;
-            }
+        if let Ok((generation, status)) = challenge_replies.try_recv() {
+            dropped |= live.challenge_failed(generation, status);
         }
         if !dropped && live.challenge_due(now) {
             match issue_challenge(&mut board, &remote, &challenges, live.generation(), now)? {

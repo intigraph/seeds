@@ -2774,7 +2774,7 @@ impl Backend for RemoteBackend {
             Ok(body) => match update_report(&body) {
                 // asserted > 0 exactly when the absence guard matched.
                 Some((changed, tx)) => {
-                    match self.delivery_receipt(&message.id) {
+                    match self.delivery_receipt(&message.id, window) {
                         Ok(Some((window, original))) if original.same_delivery(message) => {
                             self.sent_receipt = Some((window, original));
                             Ok((changed > 0, tx.unwrap_or(0)))
@@ -2796,7 +2796,7 @@ impl Backend for RemoteBackend {
             Err((false, e)) => Err(e),
             Err((true, e)) => {
                 // The request may have landed: look before saying anything.
-                match self.delivery_receipt(&message.id) {
+                match self.delivery_receipt(&message.id, window) {
                     Ok(Some((window, original))) if original.same_delivery(message) => {
                         self.sent_receipt = Some((window, original));
                         eprintln!(

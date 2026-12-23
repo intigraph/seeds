@@ -153,15 +153,16 @@ pub(super) fn collect(
 }
 
 impl RemoteBackend {
-    /// Binding and payload are read in the same query, including a sentinel
-    /// binding row when the payload is missing. Never turn a dangling key into absence.
+    /// Read the binding and the attempted window together. A retry may be
+    /// bound to an earlier window, which must be named explicitly too.
     pub(super) fn delivery_receipt(
         &self,
         id: &str,
+        attempted: &str,
     ) -> Result<Option<(String, crate::message::Message)>> {
         let bg = crate::message::binding_graph(&self.graph);
         let iri = crate::message::message_iri(id);
-        let query = format!("SELECT ?window ?p ?o WHERE {{ GRAPH <{bg}> {{ <{iri}> <{}> ?window }} OPTIONAL {{ GRAPH ?window {{ <{iri}> ?p ?o }} }} }} LIMIT 1000", crate::message::binding_predicate());
+        let query = format!("SELECT ?window ?p ?o WHERE {{ GRAPH <{bg}> {{ <{iri}> <{}> ?window }} OPTIONAL {{ GRAPH <{attempted}> {{ <{iri}> ?p ?o }} }} }} LIMIT 1000", crate::message::binding_predicate());
         let (rows, truncated) = self.select_marked(&query, None)?;
         if truncated || rows.len() >= 1000 {
             return Err(SdError::failed("truncated delivery receipt"));
@@ -169,18 +170,25 @@ impl RemoteBackend {
         if rows.is_empty() {
             return Ok(None);
         }
-        let mut window = None;
+        if let [row] = rows.as_slice() {
+            if let Some(Obj::Iri(bound)) = row.get("window") {
+                if bound != attempted
+                    && crate::message::is_window_of(&self.graph, bound)
+                    && !row.contains_key("p")
+                    && !row.contains_key("o")
+                {
+                    return self.message_receipt(id);
+                }
+            }
+        }
         let mut facts = Vec::new();
         for row in rows {
             let Some(Obj::Iri(w)) = row.get("window") else {
                 return Err(SdError::failed("invalid delivery binding"));
             };
-            if !crate::message::is_window_of(&self.graph, w)
-                || window.as_ref().is_some_and(|old| old != w)
-            {
+            if w != attempted {
                 return Err(SdError::failed("ambiguous or foreign delivery binding"));
             }
-            window = Some(w.clone());
             match (row.get("p"), row.get("o")) {
                 (Some(Obj::Iri(p)), Some(o)) => facts.push((p.clone(), o.clone())),
                 _ => return Err(SdError::failed("dangling delivery binding")),
@@ -189,7 +197,7 @@ impl RemoteBackend {
         let message = crate::message::Message::from_facts(&facts)
             .filter(|m| m.id == id)
             .ok_or_else(|| SdError::failed("malformed delivery receipt"))?;
-        Ok(window.map(|w| (w, message)))
+        Ok(Some((attempted.to_owned(), message)))
     }
 }
 
@@ -556,6 +564,8 @@ mod tests {
             assert_eq!(requests.len(), 4, "health + two send calls + one ACK");
             assert!(requests[1].starts_with("POST /update "));
             assert!(requests[2].contains("OPTIONAL"));
+            assert!(requests[2].contains(&format!("GRAPH <{w}>")));
+            assert!(!requests[2].contains("GRAPH ?window"));
             let update =
                 url::form_urlencoded::parse(requests[3].split_once('\n').unwrap().1.as_bytes())
                     .find(|(k, _)| k == "update")

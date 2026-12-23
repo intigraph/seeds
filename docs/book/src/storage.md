@@ -455,6 +455,14 @@ SEEDS_TEST_PROJECTIONS_SERVER=$(command -v quipu-server) \
 
 ## Bound haul facts
 
+The remote tests create and read back hauls on Quipu 0.11.0 and 0.14.0.
+Admission depends on the loaded shapes. The existing remote gate
+(`shapes/quipu-gate.shapes.ttl`) accepts any string issue type and allows
+additional predicates, so it needs no update for hauls. The full profile
+in `shapes/seeds.shapes.ttl` checks the haul fields. Deployments that
+pin that profile should refresh the pin and load the updated file to
+enforce those checks.
+
 A [haul](verbs/haul.md) has `seeds:issueType` set to `haul` and one repository
 label. Its single-valued plan facts use the `seeds:` namespace. The strings
 `haulState` and `haulHarness` name the state and harness. The integers

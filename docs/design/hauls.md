@@ -2,20 +2,15 @@
 
 Status: Accepted 2026-12-22. Phase 0 measured. Phase 1 introduces manual
 grouping in seeds. Dispatch and handoff remain future work.
-Author: hammond, 2026-12-22.
 
-Directive (Stiwi, 2026-12-22, verbatim): "i want to support this idea of seeds
-'hauls' like gastown convoys. These are linked seeds that can be accomplished
-in the same context window. Open to other names too."
+**Directive.** Group linked seeds so one ephemeral agent can finish them in
+a single context window.
 
-Review (Stiwi, 2026-12-22, verbatim, voice-typed): "Haul beeds ti be
-overloaded.to mean what im taloing about for ephemeral agents. Persistent crew
-cam tldetermine when to handoff, eph agents should have a lomited breakglass
-ability to and this should go into our reasoning of what and how many seeds fit
-into the conext window we need to leverage. Not approved yet"
+**Review.** Persistent workers decide when to hand off, while ephemeral jobs
+reserve context for one emergency handoff.
 
-Decision (Stiwi, 2026-12-22, verbatim): "I'll go with your recommendation for
-the hall design questions. Hall, not hole." (voice input; "hall" is "haul")
+**Decision.** The accepted design calls the fixed group a bound haul and
+adopts the sizing and delivery rules below.
 
 ## Summary
 
@@ -36,15 +31,11 @@ one load, one pull request and one CI run per seed.
 The seeds stay ordinary seeds. The bound haul is a grouping stored in the
 tracker, not a workflow engine.
 
-## The name: "haul", overloaded
+## Open and bound hauls
 
-Shantytown documents "haul delivery", "haul advance" and "plates and hauls"
-(`docs/cli-dispatch.md`, `docs/configuration.md`). There it is the automatic
-next-work feed for one worker. Per the review, the word is kept and widened:
-a haul is what an agent carries in one session, open for crew and bound for
-ephemeral agents. Shantytown's docs gain that one definition; no command is
-renamed. Where this document says "haul" without a qualifier it means a bound
-haul.
+Shantytown uses an open haul to deliver work from a persistent worker's
+queue (`docs/cli-dispatch.md`, `docs/configuration.md`). Existing commands
+keep their names. Below, haul means a bound haul.
 
 Persistent crew are out of scope for the sizing and enforcement here. A crew
 member keeps the open haul and decides for themselves when to hand off or
@@ -97,12 +88,9 @@ Rules:
 
 ### How it differs from a Gas Town convoy
 
-A convoy (`gt convoy create "Feature X" gt-abc12 gt-def34 --notify`) is a named
-set of beads tracked together, usually across several agents. Gas Town created
-one on every dispatch. A bound haul keeps "linked items with one name" and
-changes the rest: it is opt-in, sized to one context window, and run by one
-job. Shantytown's "no convoys" principle stands: `st` gets no convoy verb and
-a single-seed job runs exactly as today.
+A Gas Town convoy tracks a named group of work items across agents.
+One agent runs a bound haul in a single job. Grouping is optional and
+single-seed jobs keep their current behavior.
 
 ## Sizing: how many seeds fit the window we want to use
 
@@ -164,8 +152,8 @@ pool at their own ranks.
 - Once per job. It ends the job; it is not a pause.
 - It grants nothing. The turn budget, the context budget and the deadline
   still apply and still stop the job if the agent does not hand off first.
-- It cannot skip a member and continue. Dropping one member while working the
-  rest is the ordinary "mark blocked and carry on" path.
+- A handoff ends work on the whole haul. If only one member is blocked,
+  the agent marks that member blocked and continues with the others.
 - It cannot spawn. An ephemeral agent still cannot start another one. The
   handoff is a record; `st` or Chaski recruits the successor by rank.
 - It must leave a checkpoint: work committed and pushed, each finished member
@@ -196,10 +184,9 @@ Seeds stores four relations today: `blocks`, `parent-child`, `related` and
 | Estimate | A per-member context estimate, in thousands of tokens |
 | Actuals | At close: members done, tokens per member, wall time, pull requests, CI runs, and the handoff reason if any |
 
-Predicate names belong to the Camayoc vocabulary and the shape goes through
-the normal proposal. A haul is left out of board counts and the 200-item cap,
-as Asks are; only members count. Seeds stores and checks the grouping. It runs
-nothing; the formulas page already rules out a second engine.
+The [storage reference](../book/src/storage.md#bound-haul-facts) lists the
+predicates and compatible stores. Only members count toward board totals
+and the 200-item cap. Seeds stores and checks the grouping.
 
 ## Commands
 
@@ -266,7 +253,7 @@ keeps reviews small and gives up most of the CI saving.
 
 ## Who forms bound hauls
 
-- Leads and masrani (backlog stewardship lane) form them by hand from the Next
+- Leads and backlog stewards form them by hand from the Next
   lane.
 - `sd haul suggest` proposes groupings from the graph: same repository, same
   parent, a `blocks` chain, overlapping files from Bobbin and Yupana. It only
@@ -278,7 +265,7 @@ keeps reviews small and gives up most of the CI saving.
 | Component | Change |
 |---|---|
 | Seeds | `haul` type, `in-haul` relation, `sd haul` verbs, creation checks, `sd ready --hauls`, actuals at close |
-| Camayoc | Vocabulary and shape for the haul, membership and handoff reason |
+| Camayoc | Vocabulary and pinned seeds validation profile |
 | Shantytown | Ephemeral job accepts a haul; boundary report; `st haul handoff`; successor recruitment; the docs define open and bound hauls |
 | Chaski | Recruit one job per ready haul |
 | Sprint dashboard | Hauls on the sprint view: members, state, plan against actual, handoff rate |
@@ -326,7 +313,7 @@ and the bound haul is removed, not kept as ceremony.
 
 ## Settled by the review
 
-- The name is "haul", overloaded: open for crew, bound for ephemeral agents.
+- Persistent workers use open hauls and ephemeral agents use bound hauls.
 - Bound hauls are for ephemeral agents. Persistent crew decide their own
   handoffs.
 - Ephemeral agents get a limited break-glass handoff, and it is part of the
@@ -338,10 +325,5 @@ and the bound haul is removed, not kept as ceremony.
 2. Plan fraction: start at 70% of the window, tuned by evidence.
 3. One pull request per haul, one commit per member, split when the risk
    classifier rates the combined change high.
-4. Leads and masrani form bound hauls; other crew do not, at first.
+4. Initially, only leads and backlog stewards form bound hauls.
 5. A haul may cross epics, provided it stays in one repository.
-
-## Delivery
-
-One P0 epic in Seeds, "Bound hauls for ephemeral agents", naming the directive
-above, one child per phase.

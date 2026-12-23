@@ -14,6 +14,21 @@ fn board() -> (QuipuBackend, Ctx) {
     )
 }
 
+#[cfg(feature = "shacl")]
+#[test]
+fn remote_gate_accepts_haul_plan_and_membership() {
+    let (mut b, c, ids) = members(&["a", "a"]);
+    let group = haul::create(&mut b, &c, "Group", &ids, &[40], plan()).unwrap();
+    let snapshot = b.snapshot(None).unwrap();
+    let mut data = String::new();
+    for id in ids.iter().chain([&group.id]) {
+        let seed = snapshot.get(id).unwrap();
+        seeds::validate::push_ntriples(&mut data, &seeds::vocab::item_iri(id), &seed.facts());
+    }
+    let gate = include_str!("../shapes/quipu-gate.shapes.ttl");
+    assert!(quipu::validate_shapes(gate, &data).unwrap().conforms);
+}
+
 #[test]
 fn membership_round_trip_preserves_board_and_readiness() {
     let (mut b, c, member_ids) = members(&["a", "a"]);

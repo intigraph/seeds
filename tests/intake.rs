@@ -10,7 +10,7 @@ impl Sandbox {
     fn new() -> Self {
         Self(tempfile::tempdir().unwrap())
     }
-    fn run(&self, args: &[&str]) -> Output {
+    fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_sd"));
         cmd.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -22,7 +22,10 @@ impl Sandbox {
             .arg(self.0.path().join("board.db"))
             .args(args)
             .current_dir(self.0.path());
-        cmd.output().unwrap()
+        cmd
+    }
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
     }
     fn ok(&self, args: &[&str]) -> String {
         let result = self.run(args);
@@ -192,19 +195,11 @@ fn create_phase_span_names_each_phase_and_stays_quiet_by_default() {
     assert!(quiet.status.success());
     assert!(!String::from_utf8_lossy(&quiet.stderr).contains("create_phase_span"));
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sd"));
-    cmd.env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", s.0.path())
-        .env("XDG_CONFIG_HOME", s.0.path())
-        .env("SEEDS_ACTOR", "fixture-author")
-        .env("SEEDS_PREFIX", "fixture")
+    let forced = s
+        .command(&["create", "Measure the create path", "--dry-run", "--json"])
         .env("SEEDS_CREATE_SPANS", "1")
-        .arg("--store")
-        .arg(s.0.path().join("board.db"))
-        .args(["create", "Measure the create path", "--dry-run", "--json"])
-        .current_dir(s.0.path());
-    let forced = cmd.output().unwrap();
+        .output()
+        .unwrap();
     assert!(forced.status.success());
     let stderr = String::from_utf8_lossy(&forced.stderr);
     let line = stderr
@@ -230,4 +225,24 @@ fn create_phase_span_names_each_phase_and_stays_quiet_by_default() {
     );
     // stdout stays the JSON contract.
     let _: Value = serde_json::from_slice(&forced.stdout).unwrap();
+}
+
+#[test]
+fn quiet_create_keeps_timing_on_duplicate_refusal() {
+    let s = Sandbox::new();
+    let title = "Repair parser authentication";
+    s.ok(&["create", title, "--silent"]);
+    let refused = s
+        .command(&["create", title, "--quiet"])
+        .env("SEEDS_CREATE_SPANS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(5));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.lines().any(|line| {
+            line.starts_with("sd create: create_phase_span ") && line.ends_with(" failed=true")
+        }),
+        "{stderr}"
+    );
 }

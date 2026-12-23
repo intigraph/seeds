@@ -306,6 +306,17 @@ pub fn show(b: &dyn Backend, id: &str) -> Result<Haul> {
 }
 
 fn validate(b: &dyn Backend, group: &Haul, entries: &[Entry]) -> Result<()> {
+    validate_members(group, entries)?;
+    let mut refs = BTreeSet::new();
+    for (s, _) in entries {
+        refs.extend(s.in_haul.iter().filter(|h| *h != &group.id).cloned());
+        refs.extend(s.blocked_on.iter().cloned());
+    }
+    let context = b.snapshot_seeds(&refs.into_iter().collect::<Vec<_>>())?;
+    validate_edges(&context, group, entries)
+}
+
+fn validate_members(group: &Haul, entries: &[Entry]) -> Result<()> {
     let plan = &group.plan;
     if entries.len() < 2 {
         return Err(SdError::refused("a haul needs at least two members"));
@@ -317,7 +328,6 @@ fn validate(b: &dyn Backend, group: &Haul, entries: &[Entry]) -> Result<()> {
         )));
     }
     let mut ids = BTreeSet::new();
-    let mut refs = BTreeSet::new();
     for (s, k) in entries {
         if !ids.insert(&s.id) {
             return Err(SdError::refused(format!("duplicate member {}", s.id)));
@@ -340,10 +350,11 @@ fn validate(b: &dyn Backend, group: &Haul, entries: &[Entry]) -> Result<()> {
                 s.id, group.repository
             )));
         }
-        refs.extend(s.in_haul.iter().filter(|h| *h != &group.id).cloned());
-        refs.extend(s.blocked_on.iter().cloned());
     }
-    let context = b.snapshot_seeds(&refs.into_iter().collect::<Vec<_>>())?;
+    Ok(())
+}
+
+fn validate_edges(context: &crate::model::Snapshot, group: &Haul, entries: &[Entry]) -> Result<()> {
     for (index, (s, _)) in entries.iter().enumerate() {
         for other in s.in_haul.iter().filter(|h| *h != &group.id) {
             let h = context.get(other)?;

@@ -598,3 +598,114 @@ fn ready_hauls_active_and_historical_membership() {
     assert!(bound.is_empty());
     assert_eq!(page.issues[0].id, ids[2]);
 }
+
+#[test]
+fn ready_hauls_refuse_incomplete_or_inconsistent_reads() {
+    use seeds::backend::{Claims, SeedQuery};
+    use seeds::error::SdError;
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        None,
+        Missing,
+        Truncated,
+        Unavailable,
+        Stale,
+        Slot,
+    }
+    struct Scoped<'a> {
+        board: &'a QuipuBackend,
+        group: &'a str,
+        tail: &'a str,
+        fault: Fault,
+    }
+    impl Backend for Scoped<'_> {
+        fn scoped_reads(&self) -> bool {
+            true
+        }
+        fn snapshot(&self, _: Option<u64>) -> Result<Snapshot> {
+            panic!("whole board read")
+        }
+        fn snapshot_seeds(&self, ids: &[String]) -> Result<Snapshot> {
+            let mut snap = self.board.snapshot_seeds(ids)?;
+            if matches!(self.fault, Fault::Missing) {
+                snap.seeds.remove(self.group);
+            }
+            if matches!(self.fault, Fault::Slot) {
+                if let Some(s) = snap.seeds.get_mut(self.tail) {
+                    s.extra
+                        .retain(|(p, _)| p != &seeds::vocab::seeds("haulSlot"));
+                }
+            }
+            Ok(snap)
+        }
+        fn snapshot_where(&self, q: &SeedQuery) -> Result<Snapshot> {
+            assert!(q.statuses.is_some());
+            self.board.snapshot_where(q)
+        }
+        fn snapshot_dependents(&self, ids: &[String]) -> Result<Snapshot> {
+            let mut snap = self.board.snapshot_dependents(ids)?;
+            if ids.iter().any(|id| id == self.group) {
+                match self.fault {
+                    Fault::Truncated => {
+                        snap.seeds.remove(self.tail);
+                    }
+                    Fault::Unavailable => return Err(SdError::failed("membership unavailable")),
+                    Fault::Stale => snap.seeds.get_mut(self.tail).unwrap().revision += 1,
+                    Fault::Slot => snap
+                        .seeds
+                        .get_mut(self.tail)
+                        .unwrap()
+                        .extra
+                        .retain(|(p, _)| p != &seeds::vocab::seeds("haulSlot")),
+                    _ => (),
+                }
+            }
+            Ok(snap)
+        }
+        fn ready_ids(&self, at: Option<u64>) -> Result<Vec<String>> {
+            self.board.ready_ids(at)
+        }
+        fn claims_of(&self, _: &str) -> Result<Vec<(u64, Claims)>> {
+            unreachable!()
+        }
+        fn commit(&mut self, _: &WriteBatch, _: &Ctx) -> Result<u64> {
+            unreachable!()
+        }
+    }
+    let (mut b, c, ids) = members(&["a", "a", "a"]);
+    let group = haul::create(&mut b, &c, "Group", &ids[..2], &[], plan()).unwrap();
+    let req = engine::ReadyReq {
+        filter: engine::Filter {
+            issue_type: Some("task".into()),
+            ..Default::default()
+        },
+        limit: Some(1),
+        ..Default::default()
+    };
+    let read = |fault| {
+        engine::ready_hauls(
+            &Scoped {
+                board: &b,
+                group: &group.id,
+                tail: &ids[1],
+                fault,
+            },
+            &c,
+            &req,
+            None,
+        )
+    };
+    let (page, bound) = read(Fault::None).unwrap();
+    assert_eq!(page.issues[0].id, ids[2]);
+    assert!(bound.is_empty());
+    for fault in [
+        Fault::Missing,
+        Fault::Truncated,
+        Fault::Unavailable,
+        Fault::Stale,
+        Fault::Slot,
+    ] {
+        assert!(read(fault).is_err());
+    }
+}

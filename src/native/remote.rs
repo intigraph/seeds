@@ -6587,6 +6587,20 @@ mod tests {
         if !serves_watermark {
             assert_eq!(remote.watermark().unwrap(), None);
             assert!(WATERMARK_FALLBACK_LOGGED.load(Ordering::Relaxed));
+            let mut missing =
+                RemoteBackend::connect(&answering("404 Not Found", ""), "urn:g", None, None, &[])
+                    .unwrap();
+            assert!(missing.pin_haul_reads(None).is_err());
+            let mut pinned = RemoteBackend::connect(
+                &answering("200 OK", r#"{"watermark_tx":9}"#),
+                "urn:g",
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+            pinned.pin_haul_reads(None).unwrap();
+            assert_eq!(pinned.read_pin.get(), Some(9));
             assert_eq!(remote.graph_facts(graph, None).unwrap().len(), 20);
             assert!(remote.snapshot(None).unwrap().seeds.len() >= 20);
             eprintln!(
@@ -6755,6 +6769,20 @@ mod tests {
         );
         assert_eq!(watermark("404 Not Found", "").unwrap(), None);
         assert!(WATERMARK_FALLBACK_LOGGED.load(Ordering::Relaxed));
+        let mut missing =
+            RemoteBackend::connect(&answering("404 Not Found", ""), "urn:g", None, None, &[])
+                .unwrap();
+        assert!(missing.pin_haul_reads(None).is_err());
+        let mut pinned = RemoteBackend::connect(
+            &answering("200 OK", r#"{"watermark_tx":9}"#),
+            "urn:g",
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        pinned.pin_haul_reads(None).unwrap();
+        assert_eq!(pinned.read_pin.get(), Some(9));
         for refused in ["401 Unauthorized", "403 Forbidden"] {
             let err = watermark(refused, r#"{"error":"no"}"#).unwrap_err();
             assert!(err.to_string().contains("/watermark"), "{err}");

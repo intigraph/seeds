@@ -1,6 +1,6 @@
 //! Bind only complete, independently ready groups. Discovery starts at ready
 //! members so neither history nor unrelated haul subjects need a board scan.
-use super::{describe, ordered_entries, run, token, validate, State};
+use super::{describe, ordered_entries, run, token, validate_edges, validate_members, State};
 use crate::backend::Backend;
 use crate::error::{ErrorKind, Result, SdError};
 use crate::model::Seed;
@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn bind(
     b: &dyn Backend,
-    candidates: &[Seed],
+    candidates: Vec<Seed>,
     eligible: impl Fn(&Seed) -> bool,
     bound: &mut BTreeMap<String, Vec<Seed>>,
 ) -> Result<Vec<Seed>> {
@@ -17,9 +17,9 @@ pub(crate) fn bind(
         .flat_map(|s| s.in_haul.iter().cloned())
         .collect();
     if ids.is_empty() {
-        return Ok(candidates.to_vec());
+        return Ok(candidates);
     }
-    let groups = b.snapshot_seeds(&ids.iter().cloned().collect::<Vec<_>>())?;
+    let mut groups = b.snapshot_seeds(&ids.iter().cloned().collect::<Vec<_>>())?;
     let mut active = BTreeSet::new();
     let mut ready = Vec::new();
     for id in ids {
@@ -51,7 +51,7 @@ pub(crate) fn bind(
                 }
             }
         }
-        for s in candidates {
+        for s in &candidates {
             for id in &s.in_haul {
                 if members.contains_key(id) && deps.get(&s.id)? != s {
                     return Err(SdError::conflict(
@@ -60,24 +60,44 @@ pub(crate) fn bind(
                 }
             }
         }
+        // All eligible members are candidates, so their other haul links
+        // are already in groups. Resolve blocker targets once for the batch.
+        let blockers: BTreeSet<_> = candidates
+            .iter()
+            .filter(|s| !s.in_haul.is_disjoint(&active))
+            .chain(ready.iter().filter_map(|id| groups.seeds.get(id)))
+            .flat_map(|s| s.blocked_on.iter().cloned())
+            .collect();
+        if !blockers.is_empty() {
+            let targets = b.snapshot_seeds(&blockers.iter().cloned().collect::<Vec<_>>())?;
+            for id in blockers {
+                groups.seeds.insert(id.clone(), targets.get(&id)?.clone());
+            }
+        }
         for (id, seeds) in members {
             let entries = ordered_entries(id, seeds)?;
             if entries.len() < 2
                 || entries.iter().any(|(s, _)| {
-                    by_id.get(&s.id).copied() != Some(s) || s.revision == 0 || !eligible(s)
+                    by_id.get(&s.id).copied() != Some(s)
+                        || s.revision == 0
+                        || !eligible(s)
+                        || s.in_haul.intersection(&active).count() != 1
                 })
             {
                 continue;
             }
             let mut seed = groups.get(id)?.clone();
             let group = describe(&seed, &entries)?;
-            if !run::can_start(&group)
+            if !groups.open_blockers(&seed).is_empty()
+                || !run::can_start(&group)
                 || group.started_at.is_some()
                 || !crate::repo_label::is_well_formed(&format!("repo:{}", group.repository))
             {
                 continue;
             }
-            match validate(b, &group, &entries) {
+            match validate_members(&group, &entries)
+                .and_then(|()| validate_edges(&groups, &group, &entries))
+            {
                 Ok(()) => (),
                 Err(e) if e.kind == ErrorKind::Refused => continue,
                 Err(e) => return Err(e),
@@ -90,10 +110,10 @@ pub(crate) fn bind(
         }
     }
     Ok(candidates
-        .iter()
+        .into_iter()
         .filter_map(|s| {
             if s.in_haul.is_disjoint(&active) {
-                Some(s.clone())
+                Some(s)
             } else {
                 replacements.remove(&s.id)
             }

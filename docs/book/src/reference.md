@@ -25,7 +25,7 @@ Accepted on every verb.
 | [`create [TITLE]`](verbs/create.md) | `--title`, `-t/--type`, `-p/--priority`, `-d/--description`, `--description-file`, `-a/--assignee`, `-l/--labels`, `--parent`, `--deps`, `--dry-run`, `--silent`, `--strict`, `--distinct-from <ID>` ([duplicate hints](duplicate-intake.md#hint-mode)) |
 | [`show <ID>...`](verbs/show.md) | |
 | [`list`](verbs/list.md) | `-s/--status`, `-t/--type`, `--assignee`, `--unassigned`, `-l/--label`, `-p/--priority`, `-a/--all`, `--limit` (default 50, 0 = all), `--sort` |
-| [`ready`](verbs/ready.md) | `--limit` (default: none), `--assignee [NAME]`, `--unassigned`, `-l/--label`, `-t/--type`, `-p/--priority`, `--parent` |
+| [`ready`](verbs/ready.md) | `--hauls`, `--limit` (default: none), `--assignee [NAME]`, `--unassigned`, `-l/--label`, `-t/--type`, `-p/--priority`, `--parent` |
 | [`count`](verbs/count.md) | `--by`, `--status`, `--type`, `--assignee`, `--include-closed` |
 | [`update <ID>...`](verbs/update.md) | `--title`, `-d/--description`, `--notes`, `-s/--status`, `-p/--priority`, `--assignee`, `--claim`, `--add-label`, `--remove-label`, `--defer` |
 | [`close <ID>...`](verbs/close.md) | `-r/--reason`, `-f/--force` |

@@ -1031,6 +1031,7 @@ impl Filter {
     }
 }
 
+#[derive(Default)]
 struct CompiledFilter {
     status: Option<String>,
     issue_type: Option<String>,
@@ -2640,10 +2641,11 @@ fn ready_inner(
         _ => None,
     };
     let requested = filter.compile()?;
+    let unfiltered = CompiledFilter::default();
     let f = if bound.is_some() {
-        Filter::default().compile()?
+        &unfiltered
     } else {
-        filter.compile()?
+        &requested
     };
     // A descendant scope walks the whole parent tree: it keeps the snapshot.
     let scoped = bound.is_some() || (scoped(b, at) && scope.is_none());
@@ -2792,15 +2794,16 @@ fn ready_inner(
     if let Some(bound) = bound {
         seeds = crate::haul::ready::bind(
             b,
-            &seeds,
+            seeds,
             |s| {
                 !s.ephemeral
                     && s.lane.as_deref() != Some(model::ICEBOX)
                     && !s.labels.contains(vocab::DEPLOY_OPERATION)
                     && !is_deferred(s, &ctx.now)
-                    && s.status != "deferred"
-                    && (s.issue_type != "haul"
-                        || (s.blocked_on.is_empty() && crate::blockers::currently_done(b, s, at)))
+                    && (s.status == "open"
+                        || lapsed_deferral(s, &ctx.now)
+                        || lapsed_block(s, &ctx.now))
+                    && (s.issue_type != "haul" || crate::blockers::currently_done(b, s, at))
             },
             bound,
         )?;

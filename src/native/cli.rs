@@ -2,6 +2,50 @@
 
 use clap::{Args, Parser, Subcommand};
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerPin {
+    pub store_id: String,
+    pub log_epoch: String,
+    pub local_tx: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum At {
+    Legacy(u64),
+    OwnerHead,
+    Owner(OwnerPin),
+}
+
+impl std::str::FromStr for At {
+    type Err = String;
+    fn from_str(input: &str) -> Result<Self, String> {
+        match input {
+            "owner-head" => Ok(Self::OwnerHead),
+            s if s.starts_with('{') => serde_json::from_str(s)
+                .map(Self::Owner)
+                .map_err(|_| "expected {store_id, log_epoch, local_tx} JSON".into()),
+            s => s
+                .parse()
+                .map(Self::Legacy)
+                .map_err(|_| "expected a transaction, owner-head or owner coordinate JSON".into()),
+        }
+    }
+}
+
+impl Cli {
+    pub fn legacy_tx(&self) -> Option<u64> {
+        match self.at {
+            Some(At::Legacy(tx)) => Some(tx),
+            _ => None,
+        }
+    }
+
+    pub fn owner_read(&self) -> bool {
+        matches!(self.at, Some(At::OwnerHead | At::Owner(_)))
+    }
+}
+
 /// `sd`: seed work items as facts in a quipu graph.
 #[derive(Debug, Parser)]
 #[command(
@@ -70,9 +114,9 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "IRI")]
     pub graph: Option<String>,
 
-    /// Read as of this quipu transaction (a pin). Reads only.
+    /// Read at a legacy transaction, owner-head or routed {store_id,log_epoch,local_tx} JSON.
     #[arg(long, global = true, value_name = "TX")]
-    pub at: Option<u64>,
+    pub at: Option<At>,
 
     /// Claimed agent name for this write (self-asserted, recorded as declared) [env: SEEDS_AGENT_NAME, BR_AGENT_NAME]
     #[arg(long, global = true, value_name = "NAME")]
@@ -2260,6 +2304,25 @@ mod tests {
     #[test]
     fn pin_flag_parses_as_a_transaction() {
         let cli = parse(&["show", "s-1", "--at", "42"]);
-        assert_eq!(cli.at, Some(42));
+        assert_eq!(cli.legacy_tx(), Some(42));
+        assert!(!cli.owner_read());
+    }
+
+    #[test]
+    fn owner_pins_never_parse_as_legacy_transactions() {
+        for value in [
+            "owner-head",
+            r#"{"store_id":"owner","log_epoch":"epoch","local_tx":42}"#,
+        ] {
+            let cli = parse(&["list", "--at", value]);
+            assert!(cli.owner_read());
+            assert_eq!(cli.legacy_tx(), None);
+        }
+        for value in [
+            r#"{"local_tx":42}"#,
+            r#"{"store_id":"owner","log_epoch":"epoch","local_tx":42,"tx":1}"#,
+        ] {
+            assert!(Cli::try_parse_from(["sd", "list", "--at", value]).is_err());
+        }
     }
 }

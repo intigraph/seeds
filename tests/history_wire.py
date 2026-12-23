@@ -306,7 +306,7 @@ def routed_cut(head):
     return "qcut1." + base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def run_routed(mode):
+def run_routed(mode, args=("history", "sd-routed")):
     # The seed is written at owner local_tx 10, 20 and 30; the head is 30.
     # "precutover": it arrived at cutover already at revision 4.
     first = 4 if mode == "precutover" else 1
@@ -387,7 +387,7 @@ def run_routed(mode):
                 if b["graphs"] == ["urn:fixture:denied"]:
                     self.reply({"error": "composed read denied"}, 403)
                     return
-                assert b["graphs"] == READ_GRAPHS, b
+                assert sorted(b["graphs"]) == sorted(READ_GRAPHS), b
                 self.reply(self.answer(b["query"], None), cut=routed_cut(30))
                 return
             if self.path == "/query":
@@ -399,10 +399,18 @@ def run_routed(mode):
                 named = re.findall(r"FROM (?:NAMED )?<([^>]+)>", b["query"])
                 assert named and set(named) <= set(READ_GRAPHS), b["query"]
                 pinned.append(tx["local_tx"])
+                if mode == "owner-unavailable":
+                    self.reply({"error": "incomplete-read"}, 503)
+                    return
                 if mode == "pinned-400":
                     self.reply({"error": "historical read spans more than one owner"}, 400)
                     return
-                self.reply(self.answer(b["query"], tx["local_tx"]))
+                answer = self.answer(b["query"], tx["local_tx"])
+                if mode == "short-answer" and "results" in answer:
+                    answer["truncated"] = True
+                if mode == "before-move":
+                    answer = {"boolean": False}
+                self.reply(answer)
                 return
             self.send_error(404)
 
@@ -447,7 +455,7 @@ def run_routed(mode):
                    SEEDS_LEGACY_GRAPH=G)
         binary = pathlib.Path(os.environ.get("HISTORY_SD", "target/debug/sd")).resolve()
         proc = subprocess.run(
-            [str(binary), "--quipu", base, "--graph", RG, "--json", "history", "sd-routed"],
+            [str(binary), "--quipu", base, "--graph", RG, "--json", *args],
             env=env, capture_output=True, text=True, timeout=60)
     owner.shutdown()
     legacy.shutdown()
@@ -455,6 +463,12 @@ def run_routed(mode):
     assert not legacy_requests, (mode, legacy_requests)
     return {"mode": mode, "exit": proc.returncode, "out": out, "stderr": proc.stderr,
             "pinned": pinned, "requests": requests}
+
+
+for failure in ("owner-unavailable", "before-move", "short-answer", "pinned-400"):
+    result = run_routed(failure, ["list", "--at", json.dumps({**OWNER, "local_tx": 10})])
+    assert result["exit"] != 0 and "data" not in result["out"], result
+    assert set(result["pinned"]) == {10}, result
 
 
 routed = {m: run_routed(m) for m in

@@ -30,7 +30,7 @@ pub(super) fn input(cli: &Cli) -> Vec<String> {
             args.extend([flag.into(), value.clone()]);
         }
     }
-    if let Some(tx) = cli.at {
+    if let Some(tx) = cli.legacy_tx() {
         args.extend(["--at".into(), tx.to_string()]);
     }
     args
@@ -54,7 +54,7 @@ pub(super) fn receive() -> Option<Cli> {
 pub(super) fn run(cli: &Cli) -> Value {
     let started = Instant::now();
     let result = collect(cli, started);
-    let mut live = result.unwrap_or_else(|| json!({"status": "unreadable", "summary": super::probe::empty_summary(cli.at), "hint": "Run `sd where --json` and `sd doctor`."}));
+    let mut live = result.unwrap_or_else(|| json!({"status": "unreadable", "summary": super::probe::empty_summary(cli.legacy_tx()), "hint": "Run `sd where --json` and `sd doctor`."}));
     live["elapsed_ms"] = json!(started.elapsed().as_millis());
     live
 }
@@ -84,7 +84,7 @@ fn collect(cli: &Cli, started: Instant) -> Option<Value> {
     loop {
         if started.elapsed() >= BUDGET {
             return Some(
-                json!({"status": "partial", "summary": super::probe::empty_summary(cli.at), "hint": "Board summary deadline reached; run `sd where --json` and retry `sd prime`."}),
+                json!({"status": "partial", "summary": super::probe::empty_summary(cli.legacy_tx()), "hint": "Board summary deadline reached; run `sd where --json` and retry `sd prime`."}),
             );
         }
         match recv.try_recv() {

@@ -376,6 +376,8 @@ fn batch_subjects(batch: &WriteBatch) -> BTreeSet<String> {
 pub struct RemoteBackend {
     #[cfg(unix)]
     graph_sets: Option<graph_sets::Mode>,
+    #[cfg(unix)]
+    owner_pin: Option<super::cli::OwnerPin>,
     base: String,
     graph: String,
     token: Option<String>,
@@ -657,6 +659,9 @@ fn read_status_error(what: &str, code: u16, response: ureq::Response) -> SdError
 }
 
 fn status_error(what: &str, code: u16, body: &str) -> SdError {
+    if code == 400 && body.contains("composed reads require plain current queries") {
+        return SdError::refused("a bare --at number belongs to the legacy store; use --at owner-head or pass its at JSON");
+    }
     if let Some((verdict, reason)) = attestation_verdict(code, body) {
         let hint = match verdict.as_str() {
             "skew" => {
@@ -983,6 +988,8 @@ impl RemoteBackend {
             audience: None,
             #[cfg(unix)]
             graph_sets: None,
+            #[cfg(unix)]
+            owner_pin: None,
             cache_audience: ca_file.is_none() && ca_sha256.is_none(),
             agent,
             graph_registered: false,
@@ -1246,6 +1253,10 @@ impl RemoteBackend {
             }
             None => body,
         };
+        #[cfg(unix)]
+        if let Some(pin) = &self.owner_pin {
+            return self.owner_query(pin, body).map_err(|e| (false, e));
+        }
         let search_remaining = self
             .search_deadline
             .get()
@@ -3175,6 +3186,12 @@ impl Backend for RemoteBackend {
         &self,
         req: &crate::engine::SearchReq,
     ) -> Result<Option<crate::engine::SearchPage>> {
+        // Like legacy historical search, use the pinned snapshot. The
+        // substring index only describes current data.
+        #[cfg(unix)]
+        if self.owner_pin.is_some() {
+            return Ok(None);
+        }
         {
             for needle in crate::engine::search_terms(&req.query)? {
                 if needle.contains('\0') || needle.chars().count() < 3 {
@@ -3845,12 +3862,19 @@ impl Backend for RemoteBackend {
         Some(self.max_write_bytes)
     }
 
-    /// The old-vocabulary gate reads current state, also for a pinned read.
+    /// Legacy pins check current vocabulary. Owner pins stay on the owner snapshot.
     fn legacy_present(&self) -> Result<bool> {
         let query = self.vocabulary_query();
         let body = json!({"query": query});
-        let answer =
-            self.unpinned(|| self.post("/query", "application/json", &body.to_string(), false))?;
+        #[cfg(unix)]
+        let pinned = self.owner_pin.is_some();
+        #[cfg(not(unix))]
+        let pinned = false;
+        let answer = if pinned {
+            self.post("/query", "application/json", &body.to_string(), false)?
+        } else {
+            self.unpinned(|| self.post("/query", "application/json", &body.to_string(), false))?
+        };
         let (main_legacy, eph_legacy, eph_present) = preflight_answer(&answer)?;
         if eph_present {
             self.ephemeral_seen.set(true);

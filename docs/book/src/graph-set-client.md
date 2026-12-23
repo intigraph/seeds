@@ -48,8 +48,20 @@ routes. It then verifies a granted composed `ASK` and an ungranted-graph control
 that must return HTTP 403 with only `composed read denied`. Missing support,
 wrong lineage, incomplete answers and denied reads refuse without a legacy
 fallback. Reads use `/graph-sets/query` with the complete seven-graph read set and
-validate the returned composition cut. Historical pins are unsupported; a
-behind-witness cut is not a historical replay facility.
+validate the returned composition cut. For [historical reads](pinning.md#routed-projects),
+`--at owner-head` takes a watermark from a complete single-owner cut.
+Every data query then uses an explicit owner dataset and the same coordinate
+on `/query`. Both capture and replay check the qualified transaction log.
+They refuse missing owners, wrong lineage, incomplete answers and pins
+with no project or ephemeral facts, including empty and pre-move snapshots.
+Pinned reads leave pending write recovery to an ordinary invocation.
+
+Central clients without a profile use their configured read bearer.
+Capturing a watermark requires that reader in the graph-set registry with
+access to the seven graphs. Replaying a known coordinate through central
+reads requires the qualified log and historical query permissions alone.
+The selected profile, when present, still requires its normal controls and
+must agree with the pin.
 
 `sd history` reads the owner's own history when the server admits it. The
 server must answer `GET /transactions?qualified=true` with a `next_cursor`
@@ -72,10 +84,10 @@ versions are only in the legacy store, so it exits 2 with
 `error.details.code = "history_precutover_routed"`,
 `earliest_routed_revision` and the legacy read command. None of these prints
 partial history, and none falls back to legacy history. `--retained-facts` still
-refuses before any request. `sd show --at` remains refused in this mode.
+refuses before any request.
 Legacy projects retain transaction history.
 
-The initial command set is create, update, close, comments add/list, show,
+The current-state command set is create, update, close, comments add/list, show,
 list, ready, blocked, search, count and history. Other commands refuse. Bulk create,
 stdin payloads and file-indirected agent context are outside this pilot.
 Description and comment files are bounded to 1 MiB and included by content in

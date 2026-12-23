@@ -163,43 +163,12 @@ impl Mode {
         selected: &[String],
         minimum: Option<u64>,
     ) -> Result<()> {
-        if token.len() > 16384 {
-            return Err(invalid("cut byte bound"));
-        }
-        let encoded = token
-            .strip_prefix("qcut1.")
-            .ok_or_else(|| invalid("cut version"))?;
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|_| invalid("cut encoding"))?;
-        let cut: Value = serde_json::from_slice(&bytes).map_err(|_| invalid("cut JSON"))?;
-        if serde_json::to_vec(&cut).map_err(|_| invalid("cut canonicalization"))? != bytes
-            || cut["version"] != 1
-            || cut["catalog_revision"].as_u64().is_none()
-            || cut.as_object().is_none_or(|o| o.len() != 3)
+        let cut = checked_cut(token, selected, minimum)?;
+        let member = &cut["members"][&selected[0]];
+        if member["store_id"] != self.profile.store_id
+            || member["log_epoch"] != self.profile.log_epoch
         {
-            return Err(invalid("noncanonical or malformed cut"));
-        }
-        let members = cut["members"]
-            .as_object()
-            .ok_or_else(|| invalid("cut members"))?;
-        if selected.is_empty() || members.len() != selected.len() {
-            return Err(invalid("cut selection differs"));
-        }
-        for graph in selected {
-            let m = members
-                .get(graph)
-                .ok_or_else(|| invalid("cut selection differs"))?;
-            if m["store_id"] != self.profile.store_id
-                || m["log_epoch"] != self.profile.log_epoch
-                || m["local_tx"].as_u64().is_none()
-                || minimum.is_some_and(|tx| m["local_tx"].as_u64().is_none_or(|n| n < tx))
-                || m["generation"].as_u64().is_none()
-                || m["policy"].as_str().is_none_or(|p| !identifier(p))
-                || m.as_object().is_none_or(|o| o.len() != 5)
-            {
-                return Err(invalid("foreign store/epoch or malformed cut member"));
-            }
+            return Err(invalid("foreign store/epoch or malformed cut member"));
         }
         Ok(())
     }
@@ -267,4 +236,56 @@ impl Mode {
             Err(error) => Err(http_error(error)),
         }
     }
+}
+
+pub(super) fn checked_cut(token: &str, selected: &[String], minimum: Option<u64>) -> Result<Value> {
+    if token.len() > 16384 {
+        return Err(invalid("cut byte bound"));
+    }
+    let encoded = token
+        .strip_prefix("qcut1.")
+        .ok_or_else(|| invalid("cut version"))?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| invalid("cut encoding"))?;
+    let cut: Value = serde_json::from_slice(&bytes).map_err(|_| invalid("cut JSON"))?;
+    if serde_json::to_vec(&cut).map_err(|_| invalid("cut canonicalization"))? != bytes
+        || cut["version"] != 1
+        || cut["catalog_revision"].as_u64().is_none()
+        || cut.as_object().is_none_or(|o| o.len() != 3)
+    {
+        return Err(invalid("noncanonical or malformed cut"));
+    }
+    let members = cut["members"]
+        .as_object()
+        .ok_or_else(|| invalid("cut members"))?;
+    if selected.is_empty() || members.len() != selected.len() {
+        return Err(invalid("cut selection differs"));
+    }
+    let mut owner = None;
+    for graph in selected {
+        let m = members
+            .get(graph)
+            .ok_or_else(|| invalid("cut selection differs"))?;
+        let id = m["store_id"]
+            .as_str()
+            .filter(|s| identifier(s))
+            .ok_or_else(|| invalid("cut store"))?;
+        let epoch = m["log_epoch"]
+            .as_str()
+            .filter(|s| identifier(s))
+            .ok_or_else(|| invalid("cut epoch"))?;
+        if owner
+            .replace((id, epoch))
+            .is_some_and(|prior| prior != (id, epoch))
+            || m["local_tx"].as_u64().is_none()
+            || minimum.is_some_and(|tx| m["local_tx"].as_u64().is_none_or(|n| n < tx))
+            || m["generation"].as_u64().is_none()
+            || m["policy"].as_str().is_none_or(|p| !identifier(p))
+            || m.as_object().is_none_or(|o| o.len() != 5)
+        {
+            return Err(invalid("foreign store/epoch or malformed cut member"));
+        }
+    }
+    Ok(cut)
 }

@@ -10,7 +10,7 @@ pub(super) fn empty_summary(at: Option<u64>) -> Value {
 }
 
 pub(super) fn run(cli: &Cli) -> Value {
-    let mut scope = empty_summary(cli.at);
+    let mut scope = empty_summary(cli.legacy_tx());
     match read(cli, &mut scope) {
         Ok(()) => json!({"status": "ok", "summary": scope}),
         Err(e) => {
@@ -78,7 +78,7 @@ fn read(cli: &Cli, scope: &mut Value) -> Result<()> {
             )?;
             scope["reachable"] = json!(true);
             scope["replica"] = remote.replica().map_or(Value::Null, |r| r.to_json());
-            board(&remote, &ctx, cli.at, scope)
+            board(&remote, &ctx, cli.legacy_tx(), scope)
         }
         config::Location::Store(path) => {
             let canonical = std::fs::canonicalize(path).map_err(|e| {
@@ -105,7 +105,7 @@ fn read(cli: &Cli, scope: &mut Value) -> Result<()> {
             board(
                 &crate::quipu_backend::QuipuBackend::read_only(store, &graph),
                 &ctx,
-                cli.at,
+                cli.legacy_tx(),
                 scope,
             )
         }

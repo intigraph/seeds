@@ -443,6 +443,10 @@ impl Refresh {
         }
     }
 
+    /// An image write is running, or finished and not yet reaped.
+    pub(super) fn writing(&self) -> bool {
+        self.running.is_some()
+    }
     pub(super) fn applied(&mut self) {
         self.dirty = true;
     }

@@ -1,4 +1,5 @@
 """Synthetic integration test. Put Quipu's docs/probes/seeds-routed-lab on PYTHONPATH."""
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -6,6 +7,21 @@ import sys
 import tempfile
 
 from probe import Lab, Witness, prepare
+
+
+class HistoricalLab(Lab):
+    def qp(self, *args):
+        # Give the owner a real transaction before the project has any facts.
+        if args[:2] == ("db", "respace"):
+            data = self.root / "before.nt"
+            data.write_text('<urn:example:x> <urn:example:p> "earlier" .\n')
+            super().qp(
+                "ingest", data, "--graph", self.graph + "#seeds-provenance",
+                "--timestamp", "2026-01-01T00:00:00Z", "--declare-count", "1",
+                "--declare-sha256", hashlib.sha256(data.read_bytes()).hexdigest(),
+                "--db", args[args.index("--db") + 1],
+            )
+        return super().qp(*args)
 
 
 def exercise(lab, legacy, routed):
@@ -38,6 +54,8 @@ def exercise(lab, legacy, routed):
             return None
         if success:
             return json.loads(result.stdout)
+        if pin == "1":
+            assert "owner-head" in result.stdout + result.stderr, result
 
     def select(profile_mode):
         if profile_mode:
@@ -48,6 +66,7 @@ def exercise(lab, legacy, routed):
     head = read(["list"], "owner-head")
     assert head and head["data"]["issues"][0]["title"] == "Original", failures
     pin = head["at"]
+    assert pin["local_tx"] > 1
     assert all(pin[k] == owner[k] for k in ("store_id", "log_epoch"))
     for url in legacy, routed:
         lab.sd(url, "update", item, "--title", "Changed", "--if-revision", "1")
@@ -73,17 +92,24 @@ def exercise(lab, legacy, routed):
                 if args[0] in ("list", "show", "ready", "search"):
                     data = value["data"]
                     assert (data["issues"] if isinstance(data, dict) else data)[0]["title"] == "Original", value
-        for bad in ("1", json.dumps(dict(pin, local_tx=0)),
+        for bad in ("1", json.dumps(dict(pin, local_tx=1)),
                     json.dumps(dict(pin, local_tx=pin["local_tx"] + 100)),
                     json.dumps(dict(pin, store_id="wrong")),
                     json.dumps(dict(pin, log_epoch="retired"))):
             read(["list"], bad, False)
+    # Only the disposable lab owns this file. Neither mode may return the
+    # empty project still present on the central server.
+    (owners / "seeds.db").rename(owners / "unavailable.db")
+    for mode in False, True:
+        select(mode)
+        for args in commands[:2]:
+            read(args, json.dumps(pin), False)
     assert not failures, failures
 
 
 with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
     root = Path(tmp)
-    lab = Lab(root, Path(shutil.which("quipu")).parent, root / "results.json",
+    lab = HistoricalLab(root, Path(shutil.which("quipu")).parent, root / "results.json",
               Path(sys.argv[1]).resolve())
     witness = Witness(root)
     try:

@@ -30,10 +30,11 @@ pub(crate) fn bind(
         if seed.issue_type != "haul" || seed.ephemeral || seed.revision == 0 {
             return Err(SdError::conflict(format!("{id}: invalid haul reference")));
         }
-        let state = token::<State>(seed, "haulState")?;
-        if matches!(state, State::Done | State::HandedOff) && seed.status == "closed" {
+        // Ordinary close leaves the last haul state in place.
+        if seed.status == "closed" {
             continue;
         }
+        let state = token::<State>(seed, "haulState")?;
         active.insert(id.clone());
         if state == State::Ready && seed.status == "open" && eligible(seed) {
             ready.push(id);
@@ -87,7 +88,11 @@ pub(crate) fn bind(
                 continue;
             }
             let mut seed = groups.get(id)?.clone();
-            let group = describe(&seed, &entries)?;
+            let group = match describe(&seed, &entries) {
+                Ok(group) => group,
+                Err(e) if e.kind == ErrorKind::Refused => continue,
+                Err(e) => return Err(e),
+            };
             if !groups.open_blockers(&seed).is_empty()
                 || !run::can_start(&group)
                 || group.started_at.is_some()

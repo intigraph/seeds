@@ -1004,7 +1004,7 @@ pub struct SearchArgs {
 pub struct ReadyArgs {
     /// Replace active members with eligible bound hauls at the head member’s rank
     #[arg(long)]
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hauls: bool,
     /// Cut the list at N. Without it, ready is NOT truncated; with it, a
     /// truncated list says so on stderr.

@@ -86,9 +86,10 @@ it, and that page is marked partial.
 `sd ready --hauls --json` returns a list. Without `--hauls`, members still
 appear individually and hauls stay hidden, even with `--type haul`.
 
-With `--hauls`, forming, ready and running hauls reserve their members.
-An ineligible haul and its members stay off the list. Completed and
-handed-off hauls release their members to ordinary ready checks.
+With `--hauls`, active hauls reserve their members. An ineligible haul,
+such as one missing its repository label, hides only itself and its members.
+Closing a haul releases its members to ordinary ready checks, including
+when you use `sd close` directly.
 
 A ready, open haul with no job replaces its first member at that member's
 position in the sort order. The row has the haul's ID, revision and

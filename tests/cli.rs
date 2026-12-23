@@ -4984,3 +4984,28 @@ fn ready_hauls_bind_before_filtering_and_paging() {
         row["bound_members"][1]["revision"]
     );
 }
+
+#[test]
+fn ready_hauls_reserve_members_without_a_repository_until_closed() {
+    let sb = Sandbox::new("ready-hauls-close");
+    let loose = sb.json(&["create", "Loose"]);
+    let a = sb.json(&["create", "Head", "-l", "repo:example/project"]);
+    let b = sb.json(&["create", "Tail", "-l", "repo:example/project"]);
+    let group = sb.json(&[
+        "haul",
+        "create",
+        "Group",
+        a["id"].as_str().unwrap(),
+        b["id"].as_str().unwrap(),
+    ]);
+    let id = group["id"].as_str().unwrap();
+    sb.ok(&["label", "remove", id, "repo:example/project"]);
+    let rows = sb.json(&["ready", "--hauls"]);
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["id"], loose["id"]);
+
+    sb.ok(&["close", id]);
+    let ordinary = sb.json(&["ready"]);
+    assert_eq!(ordinary.as_array().unwrap().len(), 3);
+    assert_eq!(sb.json(&["ready", "--hauls"]), ordinary);
+}

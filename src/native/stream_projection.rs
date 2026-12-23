@@ -488,6 +488,9 @@ fn image_error(e: rusqlite::Error) -> SdError {
 #[derive(Clone)]
 pub(super) struct ImageSource(std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>);
 
+#[cfg(unix)]
+pub(super) const SNAPSHOT_RESTART_LIMIT: &str = "snapshot restart limit reached";
+
 impl ImageSource {
     fn destination(path: &Path) -> Result<rusqlite::Connection> {
         let file = rusqlite::Connection::open_with_flags(
@@ -539,7 +542,7 @@ impl ImageSource {
                     let left = budget.get_or_insert_with(|| 3 * i64::from(progress.pagecount));
                     *left -= i64::from(pages);
                     if restarts > 2 || *left <= 0 {
-                        return Err(SdError::refused("snapshot restart limit reached"));
+                        return Err(SdError::refused(SNAPSHOT_RESTART_LIMIT));
                     }
                     busy = 0;
                     // Let a queued reader acquire the shared pager before

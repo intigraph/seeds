@@ -65,8 +65,8 @@ length. Measured on a synthetic cut of real seed facts:
 | 1,000,000 facts | 88–98 s | 0.43 s (540 MB image, written in 1.3 s) |
 
 With `snapshot` set, the reader starts serving after bootstrap and schedules
-the first image on a worker. Later writes wait at least 15 minutes after the
-previous attempt and require applied frames. Only one write runs at a time.
+the first image on a worker. After a successful write, the reader waits 15 minutes
+and requires newly applied frames before refreshing. Only one write runs at a time.
 The worker copies the shared in-memory database with SQLite online backup,
 starting with one page and taking up to 64 pages per step. Reads and updates
 can contend with one step for SQLite's lock. The worker also flushes the
@@ -78,6 +78,14 @@ a third restart or exhaustion of a three-pass page budget abandons the
 attempt. A busy source also has a retry limit. Sustained updates can therefore
 leave the image older than 15 minutes. A failed attempt logs `snapshot not
 written`, removes its own temporary file and keeps the previous image.
+After a restart limit the reader retries after 1, 2, 4, 8 and then 15 minutes
+until a write succeeds and resets the delay. Other failures wait 15 minutes.
+
+The periodic statistics report `snapshot_age_s` since the image was modified
+and `snapshot_age_tx` behind the reader's applied source transaction.
+Unavailable ages show `UNKNOWN`. The counters `snapshot_attempts` and
+`snapshot_restart_limits` cover the current reader process.
+
 Shutdown cancels the worker without joining it. Ending the lineage cancels
 publication and removes the previous image too.
 

@@ -15,12 +15,14 @@
 //! proof arrives, as after a bootstrap. Any refusal falls back to the pinned
 //! cut, and a stream that ends the lineage (rebootstrap, revoke, epoch end)
 //! deletes the image, so a restart never resumes a lineage the source ended.
+use super::super::stream_projection::SNAPSHOT_RESTART_LIMIT;
 use super::*;
 use std::sync::{Arc, Mutex};
 
-/// A snapshot is refreshed at most this often, and only after frames were
-/// applied. The first copy after bootstrap is scheduled immediately.
+/// Normal refresh interval after bootstrap or a completed write.
 pub(super) const REFRESH_EVERY_MS: u64 = 15 * 60 * 1000;
+
+const FIRST_RETRY_MS: u64 = 60_000;
 
 /// What `--write-snapshot` wrote.
 #[derive(Debug)]
@@ -285,9 +287,30 @@ impl Drop for Temporary {
     }
 }
 
+#[derive(Default)]
+struct Image {
+    modified: Option<SystemTime>,
+    tx: Option<i64>,
+}
+
+// A backup can restart on a newer transaction, and the reader can advance
+// again before reaping it. Sample the finished file on the worker. Missing
+// telemetry must never prevent publication.
+fn image_tx(path: &Path) -> Option<i64> {
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    db.query_row(
+        "SELECT source_tx FROM replica_progress WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )
+    .ok()
+}
+
 struct Running {
     gate: Arc<Gate>,
-    worker: thread::JoinHandle<(usize, Result<()>)>,
+    worker: thread::JoinHandle<(usize, Result<Image>)>,
     started: Instant,
     longest: Duration,
     previous: Instant,
@@ -303,6 +326,11 @@ impl Drop for Refresh {
 
 pub(super) struct Refresh {
     at: u64,
+    delay: u64,
+    next_retry: u64,
+    attempts: u64,
+    restart_limits: u64,
+    image: Image,
     dirty: bool,
     initial: bool,
     ended: bool,
@@ -316,6 +344,11 @@ impl Refresh {
         Self {
             initial: matches!(origin, Origin::Bootstrap),
             at: 0,
+            delay: REFRESH_EVERY_MS,
+            next_retry: FIRST_RETRY_MS,
+            attempts: 0,
+            restart_limits: 0,
+            image: Image::default(),
             dirty: false,
             ended: false,
             running: None,
@@ -323,16 +356,70 @@ impl Refresh {
             step_hook: None,
         }
     }
+    pub(super) fn startup(origin: Origin, path: Option<&Path>, board: &StreamBoard) -> Self {
+        let mut refresh = Self::new(origin);
+        if !refresh.initial {
+            refresh.image = Image {
+                modified: path.and_then(|p| fs::symlink_metadata(p).ok()?.modified().ok()),
+                tx: board.applied_source_tx(),
+            };
+        }
+        refresh
+    }
+
+    pub(super) fn stats(&self, now: SystemTime, head: Option<i64>) -> String {
+        let age = self
+            .image
+            .modified
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_secs());
+        let lag = head
+            .zip(self.image.tx)
+            .and_then(|(h, t)| u64::try_from(h.checked_sub(t)?).ok());
+        let display = |v: Option<u64>| v.map_or_else(|| "UNKNOWN".into(), |n| n.to_string());
+        format!(
+            "snapshot_age_s={} snapshot_age_tx={} snapshot_attempts={} snapshot_restart_limits={}",
+            display(age),
+            display(lag),
+            self.attempts,
+            self.restart_limits
+        )
+    }
+
+    fn finished(&mut self, now: u64, result: Result<Image>) -> String {
+        self.at = now;
+        self.delay = REFRESH_EVERY_MS;
+        match result {
+            Ok(image) => {
+                self.next_retry = FIRST_RETRY_MS;
+                if !self.ended {
+                    self.image = image;
+                }
+                "written".into()
+            }
+            Err(e) => {
+                self.dirty = true;
+                if e.message == SNAPSHOT_RESTART_LIMIT {
+                    self.restart_limits += 1;
+                    self.delay = self.next_retry;
+                    self.next_retry = (self.delay * 2).min(REFRESH_EVERY_MS);
+                }
+                format!("not written: {}", refusal_reason(&e.message))
+            }
+        }
+    }
+
     pub(super) fn applied(&mut self) {
         self.dirty = true;
     }
     pub(super) fn due(&self, now: u64) -> bool {
         !self.ended
             && self.running.is_none()
-            && (self.initial || (self.dirty && now.saturating_sub(self.at) >= REFRESH_EVERY_MS))
+            && (self.initial || (self.dirty && now.saturating_sub(self.at) >= self.delay))
     }
     pub(super) fn end_lineage(&mut self, path: &Path) {
         self.ended = true;
+        self.image = Image::default();
         if let Some(job) = &self.running {
             job.gate.cancel();
         }
@@ -367,11 +454,15 @@ impl Refresh {
                     })?;
                     drop(cancel.check()?);
                     io(file.sync_all())?;
+                    let image = Image {
+                        modified: file.metadata().ok().and_then(|m| m.modified().ok()),
+                        tx: image_tx(&temp.path),
+                    };
                     drop(file);
                     let _publish = cancel.check()?;
                     io(fs::rename(&temp.path, &path))?;
                     temp.published = true;
-                    Ok(())
+                    Ok(image)
                 })();
                 (steps, result)
             }))?;
@@ -411,6 +502,7 @@ pub(super) fn refresh_if_due(
             .unwrap_or_else(|_| (0, Err(unknown("snapshot worker stopped"))));
         (job.started, steps, job.longest, result)
     } else if refresh.due(now) {
+        refresh.attempts += 1;
         refresh.initial = false;
         refresh.dirty = false;
         match refresh.start(board, path, pass) {
@@ -423,15 +515,50 @@ pub(super) fn refresh_if_due(
     } else {
         return None;
     };
-    refresh.at = now;
-    let status = match &result {
-        Ok(()) => "written".to_owned(),
-        Err(e) => format!("not written: {}", refusal_reason(&e.message)),
-    };
+    let success = result.is_ok();
+    let status = refresh.finished(now, result);
     eprintln!(
         "sd read-stream: snapshot {status} steps={steps} ms={} max_pause_us={}",
         started.elapsed().as_millis(),
         longest.max(pass.elapsed()).as_micros()
     );
-    Some(result.is_ok())
+    Some(success)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_retry_and_age() {
+        let mut r = Refresh::new(Origin::Snapshot);
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        assert_eq!(r.stats(time, Some(15)), "snapshot_age_s=UNKNOWN snapshot_age_tx=UNKNOWN snapshot_attempts=0 snapshot_restart_limits=0");
+        let limit = || Err(SdError::refused(SNAPSHOT_RESTART_LIMIT));
+        for minutes in [1, 2, 4, 8, 15, 15] {
+            r.finished(10, limit());
+            assert!(!r.due(9 + minutes * 60_000));
+            assert!(r.due(10 + minutes * 60_000));
+        }
+        r.finished(
+            20,
+            Ok(Image {
+                modified: Some(time),
+                tx: Some(11),
+            }),
+        );
+        r.applied();
+        assert!(!r.due(19 + REFRESH_EVERY_MS));
+        assert!(r.due(20 + REFRESH_EVERY_MS));
+        r.finished(30, limit());
+        assert!(!r.due(60_029));
+        assert!(r.due(60_030));
+        r.finished(40, Err(unknown("snapshot source busy")));
+        assert!(!r.due(39 + REFRESH_EVERY_MS));
+        assert!(r.due(40 + REFRESH_EVERY_MS));
+        assert_eq!(
+            r.stats(time + Duration::from_secs(27), Some(15)),
+            "snapshot_age_s=27 snapshot_age_tx=4 snapshot_attempts=0 snapshot_restart_limits=7"
+        );
+    }
 }

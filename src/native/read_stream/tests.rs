@@ -3346,6 +3346,9 @@ fn slow_snapshot_does_not_pause_reads() {
     resume.send(()).unwrap();
     assert!(finish_refresh(&f.board, &path, &mut refresh, 2));
     assert!(refresh.due(2 + snapshot::REFRESH_EVERY_MS));
+    assert!(refresh
+        .stats(SystemTime::now(), Some(tx + 3))
+        .contains("snapshot_age_tx=3 snapshot_attempts=1 snapshot_restart_limits=0"));
     f.board = f.config.resume(&path).unwrap();
     assert_eq!(f.board.applied_source_tx(), Some(tx));
     let (session, open) = Session::open(
@@ -3384,6 +3387,11 @@ fn snapshot_restart_limit_preserves_previous_image() {
         resume.send(()).unwrap();
     }
     assert!(!finish_refresh(&f.board, &path, &mut refresh, now));
+    assert!(!refresh.due(now + 59_999));
+    assert!(refresh.due(now + 60_000));
+    assert!(refresh
+        .stats(SystemTime::now(), None)
+        .contains("snapshot_attempts=1 snapshot_restart_limits=1"));
     assert_eq!(fs::read(path).unwrap(), kept);
     no_temps(&dir, "restart limit");
 }

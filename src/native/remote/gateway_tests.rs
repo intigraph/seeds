@@ -597,11 +597,18 @@ fn lost_message_response_resolves_original_binding_without_replaying_update() {
             json!({"window":{"type":"uri","value":old},"p":{"type":"uri","value":p},"o":value})
         })
         .collect();
+    let binding =
+        json!({"results":{"bindings":[{"window":{"type":"uri","value":old}}]}}).to_string();
     let body = json!({"results":{"bindings":facts}}).to_string();
-    for outcome in ["present", "absent", "unreadable"] {
+    let binding: &str = Box::leak(binding.into_boxed_str());
+    let body: &str = Box::leak(body.into_boxed_str());
+    for outcome in ["present", "absent", "unreadable", "dangling"] {
         let mut replies = vec![(200, "ok"), (502, "lost")];
         match outcome {
-            "present" => replies.extend([(200, Box::leak(body.clone().into_boxed_str()) as &str)]),
+            "present" | "dangling" => {
+                replies.push((200, binding));
+                replies.push((200, if outcome == "present" { body } else { binding }));
+            }
             "absent" => replies.push((200, r#"{"results":{"bindings":[]}}"#)),
             _ => replies.push((408, "unreadable")),
         }
@@ -630,8 +637,11 @@ fn lost_message_response_resolves_original_binding_without_replaying_update() {
             1
         );
         assert!(requests[2].contains("message-bindings"));
-        if outcome == "present" {
-            assert!(requests[2].contains("OPTIONAL"));
+        assert!(requests[2].contains(&format!("GRAPH <{new}>")));
+        if matches!(outcome, "present" | "dangling") {
+            assert_eq!(requests.len(), 4);
+            assert!(requests[3].contains("message-bindings"));
+            assert!(requests[3].contains(&format!("GRAPH <{old}>")));
         }
     }
 }

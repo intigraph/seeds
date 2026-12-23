@@ -1465,7 +1465,8 @@ pub enum HaulCommand {
     /// Close the haul and record the job result
     Finish {
         id: String,
-        #[arg(long, required_unless_present = "force")]
+        /// Starting job name, required unless a lead supplies --force
+        #[arg(long)]
         job: Option<String>,
         #[arg(long,value_parser=["done","handed-off"])]
         state: String,

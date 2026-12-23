@@ -58,6 +58,9 @@ pub(super) fn run(
             force,
             actuals_file,
         } => {
+            if job.is_none() && force.is_none() {
+                return Err(SdError::usage("haul finish requires --job or --force"));
+            }
             let raw = actuals_file.as_deref().map(read_actuals).transpose()?;
             let state = match state.as_str() {
                 "done" => haul::State::Done,

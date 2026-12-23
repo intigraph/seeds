@@ -158,6 +158,31 @@ fn write_operation(req: ureq::Request) -> ureq::Request {
     )
 }
 
+/// Keep the metric label outside the provenance snapshot. Match Quipu's
+/// clean_agent, omitting empty results so the server falls back to the agent.
+fn with_agent_class(req: ureq::Request) -> ureq::Request {
+    if req.header("X-Quipu-Agent").is_none() {
+        return req;
+    }
+    let Ok(value) = std::env::var("QUIPU_AGENT_CLASS") else {
+        return req;
+    };
+    let class: String = value
+        .split(['/', ' ', '\t', '\n', '\r'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(32)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if class.is_empty() {
+        req
+    } else {
+        req.set("X-Quipu-Agent-Class", &class)
+    }
+}
+
 /// Set this process's provenance headers on a request.
 pub fn apply(req: ureq::Request) -> ureq::Request {
     let mut req = write_operation(req);
@@ -165,7 +190,7 @@ pub fn apply(req: ureq::Request) -> ureq::Request {
     for (name, value) in headers() {
         req = req.set(name, value);
     }
-    req
+    with_agent_class(req)
 }
 
 /// Read attribution is separate from writer provenance. An absent caller is
@@ -261,7 +286,7 @@ pub fn apply_read(mut req: ureq::Request, operation: &str) -> ureq::Request {
     ) {
         req = req.set(name, &value);
     }
-    req
+    with_agent_class(req)
 }
 
 /// Add the read declarations and the declared agent to an already signed read
@@ -276,7 +301,7 @@ pub fn apply_signed_read(mut req: ureq::Request, operation: &str) -> ureq::Reque
     ) {
         req = req.set(name, &value);
     }
-    req
+    with_agent_class(req)
 }
 
 /// The machine's hostname: the kernel's on Linux, else `hostname(1)`.
@@ -420,6 +445,54 @@ mod tests {
         assert_eq!(h["X-Quipu-Agent"].len(), MAX_LEN);
         let h = signed_read(&[("QUIPU_AGENT", "  ian\u{7f}  ")]);
         assert_eq!(h["X-Quipu-Agent"], "ian");
+    }
+
+    #[test]
+    fn agent_class_is_only_a_metric_label() {
+        const CHILD: &str = "SEEDS_EXPECTED_CLASS";
+        if let Ok(expected) = std::env::var(CHILD) {
+            let expected = (!expected.is_empty()).then_some(expected.as_str());
+            let read = || ureq::get("http://example.test/query");
+            let write = || ureq::post("http://example.test/update");
+            for request in [
+                apply_read(read(), "query"),
+                apply_signed_read(read(), "query"),
+                apply(write()),
+            ] {
+                assert_eq!(request.header("X-Quipu-Agent"), Some("worker-42"));
+                assert_eq!(request.header("X-Quipu-Agent-Class"), expected);
+            }
+            assert_eq!(apply_signed(write()).header("X-Quipu-Agent-Class"), None);
+            assert!(!headers()
+                .iter()
+                .any(|(name, _)| *name == "X-Quipu-Agent-Class"));
+            return;
+        }
+
+        for (value, expected) in [
+            (None, ""),
+            (Some("  \t"), ""),
+            (Some("!!!/ignored"), ""),
+            (Some("Worker-Re!view_2.0/version"), "worker-review_2.0"),
+            (
+                Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789"),
+                "abcdefghijklmnopqrstuvwxyz123456",
+            ),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "native::provenance::tests::agent_class_is_only_a_metric_label",
+                ])
+                .env_clear()
+                .env(CHILD, expected)
+                .env("QUIPU_AGENT", "worker-42");
+            if let Some(value) = value {
+                child.env("QUIPU_AGENT_CLASS", value);
+            }
+            assert!(child.status().unwrap().success(), "{value:?}");
+        }
     }
 
     #[test]

@@ -1266,7 +1266,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
     let mut parked_total: u64 = 0;
     let mut stats_at: u64 = 0;
     let mut refusals = refusals::Refusals::default();
-    let mut refresh = snapshot::Refresh::new(0);
+    let mut refresh = snapshot::Refresh::startup(origin, c.snapshot.as_deref(), &board);
     loop {
         let (now, changed) = clock.sample();
         if changed {
@@ -1293,7 +1293,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                         if let Ok(outcome) = board.apply_frame(&event, &data, now) {
                             if let Some(path) = &c.snapshot {
                                 if snapshot::ends_lineage(&outcome) {
-                                    snapshot::discard(path);
+                                    refresh.end_lineage(path);
                                 }
                             }
                             refresh.applied();
@@ -1399,11 +1399,12 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
             eprintln!("sd read-stream: {}", refusals.counters());
             eprint!("{}", refusals.freshness.histograms());
             eprintln!(
-                "sd read-stream: challenges scheduled={} on_demand={} parked_reads={} as_of_fallbacks={} (since start) {}",
+                "sd read-stream: challenges scheduled={} on_demand={} parked_reads={} as_of_fallbacks={} (since start) {} {}",
                 live.scheduled_sent,
                 live.on_demand_sent,
                 parked_total,
                 query_scope::AS_OF_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed),
+                refresh.stats(SystemTime::now(), board.applied_source_tx()),
                 memory_line(&fs::read_to_string("/proc/self/status").unwrap_or_default())
             );
         }

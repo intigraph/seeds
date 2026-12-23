@@ -306,6 +306,11 @@ pub trait Backend {
     fn project_graph(&self) -> Option<&str> {
         None
     }
+    /// Whether blocker discovery requires an explicit graph because the
+    /// backend cannot enumerate the entire store.
+    fn blocker_requires_graph(&self) -> bool {
+        false
+    }
     /// A bounded read of a declared external blocker condition. Implementations
     /// must distinguish ASK false from an unreadable or invalid response.
     fn blocker_query(

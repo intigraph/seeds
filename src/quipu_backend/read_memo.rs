@@ -26,6 +26,7 @@ const MAX_ENTRIES: usize = 200_000;
 #[derive(Default)]
 pub(super) struct Memo {
     head: Option<i64>,
+    ready: Option<Vec<String>>,
     facts: HashMap<(i64, String), Option<Arc<Vec<Fact>>>>,
     rows: HashMap<String, Arc<QueryResult>>,
     status: HashMap<(String, String), Arc<BTreeSet<String>>>,
@@ -33,7 +34,7 @@ pub(super) struct Memo {
 
 impl Memo {
     fn len(&self) -> usize {
-        self.facts.len() + self.rows.len() + self.status.len()
+        self.facts.len() + self.rows.len() + self.status.len() + usize::from(self.ready.is_some())
     }
 
     fn has_room(&self) -> bool {
@@ -62,6 +63,16 @@ impl Memo {
     pub(super) fn put_facts(&mut self, g: i64, iri: &str, facts: Option<Arc<Vec<Fact>>>) {
         if self.has_room() {
             self.facts.insert((g, iri.to_string()), facts);
+        }
+    }
+
+    pub(super) fn ready(&self) -> Option<Vec<String>> {
+        self.ready.clone()
+    }
+
+    pub(super) fn put_ready(&mut self, ids: &[String]) {
+        if self.has_room() {
+            self.ready = Some(ids.to_vec());
         }
     }
 

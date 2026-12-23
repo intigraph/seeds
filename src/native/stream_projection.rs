@@ -26,7 +26,7 @@ pub struct StreamBoard {
     /// to copy it to and from an image file page by page (the online backup
     /// API). The image never passes through one buffer: SQLite refuses any
     /// single allocation over about 2 GiB, which a full board exceeds.
-    image: rusqlite::Connection,
+    image: ImageSource,
     applier: Applier,
     manifest: Manifest,
     bootstrapped: bool,
@@ -98,19 +98,17 @@ impl StreamBoard {
     /// The copy is page by page (the online backup API), never one buffer,
     /// so an image of any size can be written.
     pub fn snapshot(&self, path: &Path) -> Result<()> {
+        let source = self.image_source()?;
+        let mut file = ImageSource::destination(path)?;
+        let connection = source.connection()?;
+        copy(&connection, &mut file)
+    }
+
+    pub(super) fn image_source(&self) -> Result<ImageSource> {
         if !self.bootstrapped {
             return Err(SdError::refused("replica bootstrap is incomplete"));
         }
-        let mut file = rusqlite::Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(image_error)?;
-        // No journal or sync of its own: the file is new and private, and
-        // the caller syncs it before publishing it.
-        file.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;")
-            .map_err(image_error)?;
-        copy(&self.image, &mut file)
+        Ok(self.image.clone())
     }
 
     /// The committed source transaction this replica holds, if any.
@@ -194,7 +192,7 @@ impl StreamBoard {
         backend.set_read_memo(true);
         Self {
             backend,
-            image,
+            image: ImageSource(std::sync::Arc::new(std::sync::Mutex::new(image))),
             applier,
             manifest,
             bootstrapped,
@@ -482,4 +480,94 @@ fn copy(from: &rusqlite::Connection, to: &mut rusqlite::Connection) -> Result<()
 /// The same failure a store error is (`quipu: sqlite error: ...`).
 fn image_error(e: rusqlite::Error) -> SdError {
     quipu::Error::from(e).into()
+}
+
+/// Owns only the backup connection. SQLite serializes access to the shared
+/// in-memory pager for one step at a time. Its online backup updates copied
+/// pages on commit, or restarts the copy when the source changes.
+#[derive(Clone)]
+pub(super) struct ImageSource(std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>);
+
+#[cfg(unix)]
+pub(super) const SNAPSHOT_RESTART_LIMIT: &str = "snapshot restart limit reached";
+
+impl ImageSource {
+    fn destination(path: &Path) -> Result<rusqlite::Connection> {
+        let file = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(image_error)?;
+        // The new private file is synced by the caller after the copy.
+        file.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;")
+            .map_err(image_error)?;
+        Ok(file)
+    }
+
+    fn connection(&self) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>> {
+        self.0
+            .lock()
+            .map_err(|_| SdError::refused("snapshot connection unavailable"))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn write_steps(
+        &self,
+        path: &Path,
+        mut before_step: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        use rusqlite::backup::{Backup, StepResult};
+        let mut file = Self::destination(path)?;
+        let source = self.connection()?;
+        let backup = Backup::new(&source, &mut file).map_err(image_error)?;
+        let mut budget = None;
+        let mut busy = 0;
+        let mut copied = 0;
+        let mut restarts = 0;
+        loop {
+            before_step()?;
+            // Start small to measure the source, then cap all work including
+            // invisible restarts at three passes over its original size.
+            const PAGES: i32 = 64;
+            let pages = if budget.is_none() { 1 } else { PAGES };
+            match backup.step(pages).map_err(image_error)? {
+                StepResult::Done => return Ok(()),
+                StepResult::More => {
+                    let progress = backup.progress();
+                    let done = progress.pagecount - progress.remaining;
+                    if done < copied + pages {
+                        restarts += 1;
+                    }
+                    copied = done;
+                    let left = budget.get_or_insert_with(|| 3 * i64::from(progress.pagecount));
+                    *left -= i64::from(pages);
+                    if restarts > 2 || *left <= 0 {
+                        return Err(SdError::refused(SNAPSHOT_RESTART_LIMIT));
+                    }
+                    busy = 0;
+                    // Let a queued reader acquire the shared pager before
+                    // the next batch, even when the writer stays runnable.
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+                StepResult::Busy | StepResult::Locked if busy < 100 => {
+                    busy += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                _ => return Err(SdError::refused("snapshot source busy")),
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl ImageSource {
+    pub(super) fn pad_for_measurement(&self) {
+        let conn = self.connection().unwrap();
+        conn.execute_batch("CREATE TABLE padding(data BLOB);")
+            .unwrap();
+        for _ in 0..3365 {
+            conn.execute("INSERT INTO padding VALUES(zeroblob(1048576))", [])
+                .unwrap();
+        }
+    }
 }

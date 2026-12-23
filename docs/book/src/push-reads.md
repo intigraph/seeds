@@ -64,15 +64,46 @@ length. Measured on a synthetic cut of real seed facts:
 | 200,000 facts | 12 s | — |
 | 1,000,000 facts | 88–98 s | 0.43 s (540 MB image, written in 1.3 s) |
 
-With `snapshot` set, the reader writes its committed replica to that file once
-the bootstrap completes. While it runs, it rewrites the file at most every 15
-minutes, and only after it has applied frames. Each write goes to a new private
-file with a unique temporary name, created exclusively, synced and then renamed
-over the old one. A failed write removes only that temporary file; no other
-file next to the image is ever removed. A failed write is logged
-(`snapshot not written`) and never stops the reader: it keeps serving, the
-previous image stays, and the next write waits a full interval. A restart opens that
-image and resumes the signed stream from the image's own cursor. It replays the
+With `snapshot` set, the reader starts serving after bootstrap and schedules
+the first image on a worker. After a successful write, the reader waits 15 minutes
+and requires newly applied frames before refreshing. Only one write runs at a time.
+The worker copies the shared in-memory database with SQLite online backup,
+starting with one page and taking up to 64 pages per step. Reads and updates
+can contend with one step for SQLite's lock. The worker also flushes the
+private temporary file and renames it over the previous image.
+
+A commit during the copy can restart SQLite's backup. Each completed image
+contains the facts and cursor of one committed state. After two restarts,
+a third restart or exhaustion of a three-pass page budget abandons the
+attempt. A busy source also has a retry limit. Sustained updates can therefore
+leave the image older than 15 minutes. A failed attempt logs `snapshot not
+written`, removes its own temporary file and keeps the previous image.
+After a restart limit the reader retries after 1, 2, 4, 8 and then 15 minutes
+until a write succeeds and resets the delay. Other failures wait 15 minutes.
+
+The periodic statistics report `snapshot_age_s` since the image was modified
+and `snapshot_age_tx` behind the reader's applied source transaction.
+Unavailable ages show `UNKNOWN`. The counters `snapshot_attempts` and
+`snapshot_restart_limits` cover the current reader process.
+
+Shutdown cancels the worker without joining it. Ending the lineage cancels
+publication and removes the previous image too.
+
+Each attempt needs disk space for a second image alongside the first.
+Memory includes a worker stack and the destination's SQLite page cache.
+The worker shares the replica and never allocates a second full image in RAM.
+The completion log gives backup calls (`steps`), elapsed time (`ms`) and
+the longest gap between loop passes during the write (`max_pause_us`).
+That gap includes other loop work and scheduling delays.
+
+In one Linux run of the ignored `snapshot_peak_memory` test, a small signed
+replica padded with SQLite pages produced a 3.29 GiB image in 19.8 s.
+The test completed 2,522 uncached board reads with a longest loop gap of
+197 ms. Peak process RSS was 3.58 GiB, 3.1 MiB above the pre-write RSS.
+This measures the copy cost. Allow separately for real board queries, stream
+buffers and filesystem cache when sizing a reader with a 10 GiB limit.
+
+A restart opens the image and resumes the signed stream from the image's own cursor. It replays the
 cut only when there is no usable image. Reads stay refused until a fresh signed
 proof arrives, just as after a bootstrap. The startup log line
 `sd read-stream: replay_load source=snapshot|bootstrap ms=… source_tx=…`

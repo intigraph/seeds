@@ -238,6 +238,10 @@ pub mod term {
     pub fn child_of() -> String {
         schema("isPartOf")
     }
+    /// Ordered membership points from a member to its haul.
+    pub fn in_haul() -> String {
+        seeds("inHaul")
+    }
     /// `prov:wasDerivedFrom`: a `discovered-from` dependency.
     pub fn discovered_from() -> String {
         format!("{PROV}wasDerivedFrom")
@@ -356,6 +360,7 @@ pub fn ready_query(graph_iri: &str) -> String {
          \x20 ?item a schema:Action ; schema:identifier ?id .\n\
          \x20 FILTER NOT EXISTS {{ ?item seeds:issueType \"ops\" }}\n\
          \x20 FILTER NOT EXISTS {{ ?item seeds:issueType \"ask\" }}\n\
+         \x20 FILTER NOT EXISTS {{ ?item seeds:issueType \"haul\" }}\n\
          \x20 FILTER NOT EXISTS {{ ?item schema:keywords \"{DEPLOY_OPERATION}\" }}\n\
          \x20 FILTER NOT EXISTS {{ ?item quechua:blockedOn ?blocker . FILTER EXISTS {{ ?blocker seeds:status ?bs . FILTER(?bs != \"closed\" && ?bs != \"tombstone\") }} }}\n\
          }} }}"

@@ -32,8 +32,9 @@ pub(super) fn clean(value: &Json, tx: u64, total: usize, identifier: bool) -> Re
 
 impl RemoteBackend {
     pub(super) fn certified_hidden_work(&self) -> Result<bool> {
+        let haul_kind = term::issue_type();
         let query = format!(
-            "ASK {{ GRAPH <{}> {{ {{ ?s <{}> \"ops\" }} UNION {{ ?s <{}> \"ask\" }} }} }}",
+            "ASK {{ GRAPH <{}> {{ {{ ?s <{}> \"ops\" }} UNION {{ ?s <{}> \"ask\" }} UNION {{ ?s <{haul_kind}> \"haul\" }} }} }}",
             self.graph,
             term::issue_type(),
             term::issue_type()

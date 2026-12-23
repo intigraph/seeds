@@ -1574,6 +1574,7 @@ fn hidden_kind_counts_match_model_without_listing_hidden_bodies() {
         ("ops", "selected", "deferred", Some("2027-01-01T00:00:00Z")),
         ("ask", "selected", "open", None),
         ("task", "selected", "open", None),
+        ("haul", "selected", "open", None),
     ] {
         let (s, _) = engine::create(
             &mut remote,
@@ -1612,6 +1613,12 @@ fn hidden_kind_counts_match_model_without_listing_hidden_bodies() {
         Some("2026-11-01T00:00:00Z"),
     )
     .unwrap();
+    assert_eq!(
+        engine::count(&remote, &Default::default(), None)
+            .unwrap()
+            .total,
+        1
+    );
     let mut requests = Vec::new();
     for labels in [vec![], vec!["selected".into()], vec!["absent".into()]] {
         let filter = Filter {
@@ -1651,7 +1658,7 @@ fn hidden_kind_counts_match_model_without_listing_hidden_bodies() {
             None
         )
         .unwrap(),
-        4
+        5
     );
     assert_eq!(
         engine::hidden_kind_count(
@@ -1660,16 +1667,16 @@ fn hidden_kind_counts_match_model_without_listing_hidden_bodies() {
             None
         )
         .unwrap(),
-        3
+        4
     );
     let lapsed = engine::HiddenKindReq::Ready(ReadyReq::default(), "2027-01-02T00:00:00Z".into());
     assert_eq!(
         engine::hidden_kind_count(&remote, &lapsed, None).unwrap(),
-        5
+        6
     );
     assert_eq!(
         engine::hidden_kind_count(&Whole(&mut remote), &lapsed, None).unwrap(),
-        5
+        6
     );
 }
 

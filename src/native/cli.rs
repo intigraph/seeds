@@ -1483,7 +1483,7 @@ pub enum DepCommand {
         /// down: what it depends on; up: what depends on it
         #[arg(long, default_value = "down", value_parser = ["down", "up"])]
         direction: String,
-        /// Only edges of this type (blocks, related, parent-child, discovered-from)
+        /// Only edges of this type (blocks, related, parent-child, discovered-from, in-haul)
         #[arg(short = 't', long = "type")]
         dep_type: Option<String>,
     },

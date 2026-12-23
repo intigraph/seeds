@@ -262,7 +262,7 @@ fn seed(v: &Value) -> Result<Seed> {
         let target = required(d, "depends_on_id")?;
         let kind = required(d, "type")?;
         match kind {
-            "blocks" | "related" | "discovered-from" => {
+            "blocks" | "related" | "discovered-from" | "in-haul" => {
                 s.add_dep(target, kind);
             }
             "relates-to" => {

@@ -97,6 +97,7 @@ These are vocabulary names, not hosts anyone contacts.
 | estimate | `schema:timeRequired` | `xsd:duration` of the minutes, canonical (`PT30M`, `PT1H30M`, `P1D`) |
 | close reason | `schema:result` | string |
 | outcome | `quechua:outcome` | `"done"` (the default), `abandoned`, `superseded` or `failed`, only when closed |
+| `in-haul` membership | `seeds:inHaul` | the haul IRI, independent of parentage and readiness |
 | `blocks` dependency | `quechua:blockedOn` | the blocker's item IRI |
 | `parent-child`, `related`, `discovered-from` | `schema:isPartOf`, `dcterms:relation`, `prov:wasDerivedFrom` | item IRI |
 | notes, design, acceptance criteria, agent context, external ref | `seeds:notes`, `seeds:design`, `seeds:acceptanceCriteria`, `seeds:agentContext`, `seeds:externalRef` | string (an external ref need not be a URL) |

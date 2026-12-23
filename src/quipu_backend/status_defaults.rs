@@ -77,7 +77,7 @@ impl QuipuBackend {
                 && match class {
                     Some(id) => fact.value == Value::Ref(id),
                     None => {
-                        matches!(&fact.value, Value::Str(kind) if matches!(kind.as_str(), "ask" | "ops"))
+                        matches!(&fact.value, Value::Str(kind) if matches!(kind.as_str(), "ask" | "ops" | "haul"))
                     }
                 }
             {

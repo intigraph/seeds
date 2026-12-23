@@ -327,7 +327,7 @@ impl RemoteBackend {
                UNION {{ ?s <{identifier}> ?ident .
                    FILTER(isLiteral(?ident) && sameTerm(?ident, STR(?ident))) }}
                UNION {{ ?s <{}> ?hidden FILTER(sameTerm(?hidden, "closed") || sameTerm(?hidden, "deferred") || sameTerm(?hidden, "tombstone")) }}
-               UNION {{ ?s <{}> ?kind FILTER(sameTerm(?kind, "ops") || sameTerm(?kind, "ask")) }}"#,
+               UNION {{ ?s <{}> ?kind FILTER(sameTerm(?kind, "ops") || sameTerm(?kind, "ask") || sameTerm(?kind, "haul")) }}"#,
             term::status(),
             term::issue_type()
         );
@@ -594,9 +594,10 @@ impl RemoteBackend {
             term::child_of(),
             term::related_to(),
             term::discovered_from(),
+            term::in_haul(),
         ];
         let eph = vocab::ephemeral_graph(&self.graph);
-        // About 400 bound branches per read (four edges, one or two graphs),
+        // About 400 bound branches per read (five edges, one or two graphs),
         // far under quipu's structural cap; each branch is an indexed lookup
         // on a bound target, and grouped() still refuses a truncated answer.
         // At 8 targets per read `sd list --all` made ~11,000 count reads for
@@ -780,7 +781,7 @@ impl RemoteBackend {
         }
         if hidden_kinds {
             fields += &string_field(&term::issue_type(), "kind", "task");
-            fields += " FILTER(?kind IN (\"ask\", \"ops\"))";
+            fields += " FILTER(?kind IN (\"ask\", \"ops\", \"haul\"))";
         } else if let Some(kind) = &f.issue_type {
             fields += &string_field(&term::issue_type(), "kind", "task");
             fields += &format!(
@@ -789,7 +790,7 @@ impl RemoteBackend {
             );
         }
         if f.issue_type.is_none() && !hidden_kinds {
-            for kind in ["ops", "ask"] {
+            for kind in ["ops", "ask", "haul"] {
                 fields += &format!(
                     " FILTER NOT EXISTS {{ ?s <{}> {} }}",
                     term::issue_type(),
@@ -1083,8 +1084,9 @@ impl RemoteBackend {
     }
 
     pub(super) fn stats_summary(&self, ctx: &Ctx, req: StatsReq) -> Result<Stats> {
+        let haul_kind = term::issue_type();
         let work = format!(
-            " FILTER NOT EXISTS {{ ?s <{}> \"ops\" }} FILTER NOT EXISTS {{ ?s <{}> \"ask\" }}{}",
+            " FILTER NOT EXISTS {{ ?s <{}> \"ops\" }} FILTER NOT EXISTS {{ ?s <{}> \"ask\" }} FILTER NOT EXISTS {{ ?s <{haul_kind}> \"haul\" }}{}",
             term::issue_type(),
             term::issue_type(),
             icebox_excluded()
@@ -1228,8 +1230,9 @@ impl RemoteBackend {
             }
             stats.ready = self.aggregate_number(&ready)?;
         }
+        let haul_kind = term::issue_type();
         let work_child = format!(
-            " FILTER NOT EXISTS {{ ?child <{}> \"ops\" }} FILTER NOT EXISTS {{ ?child <{}> \"ask\" }}",
+            " FILTER NOT EXISTS {{ ?child <{}> \"ops\" }} FILTER NOT EXISTS {{ ?child <{}> \"ask\" }} FILTER NOT EXISTS {{ ?child <{haul_kind}> \"haul\" }}",
             term::issue_type(), term::issue_type()
         );
         let fields = format!("?s <{}> \"epic\" . {active} FILTER(?status != \"closed\") FILTER EXISTS {{ ?child <{}> ?s ; <{}> \"closed\" . ?s a <{}> . {work_child} }} FILTER NOT EXISTS {{ ?child <{}> ?s . {work_child} FILTER NOT EXISTS {{ ?child <{}> \"closed\" }} FILTER NOT EXISTS {{ ?child <{}> \"tombstone\" }} }}", term::issue_type(), term::child_of(), term::status(), term::work_item(),term::child_of(), term::status(),term::status());

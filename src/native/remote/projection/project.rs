@@ -215,8 +215,9 @@ impl RemoteBackend {
                 )?;
                 ask_answer(&self.graph, &text)
             };
+            let haul_kind = term::issue_type();
             if ask(format!(
-                "{{ ?s <{}> \"ops\" }} UNION {{ ?s <{}> \"ask\" }} UNION {{ ?s <{}> \"{}\" }}",
+                "{{ ?s <{}> \"ops\" }} UNION {{ ?s <{}> \"ask\" }} UNION {{ ?s <{haul_kind}> \"haul\" }} UNION {{ ?s <{}> \"{}\" }}",
                 term::issue_type(),
                 term::issue_type(),
                 term::lane(),

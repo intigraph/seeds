@@ -392,7 +392,7 @@ pub fn names_directive(title: &str, description: Option<&str>) -> bool {
 /// Machine records (ops, ask) and ephemeral seeds are exempt: they serve
 /// the work they record, not a directive of their own.
 pub fn wants_directive_hint(issue_type: Option<&str>, ephemeral: bool) -> bool {
-    !ephemeral && !matches!(issue_type.unwrap_or("task"), "ops" | "ask")
+    !ephemeral && !matches!(issue_type.unwrap_or("task"), "ops" | "ask" | "haul")
 }
 
 /// The stderr lines for a seed that names no directive. A failed lookup is

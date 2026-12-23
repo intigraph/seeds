@@ -711,10 +711,18 @@ fn existing_keyed(snap: &Snapshot, id: &str, run: Option<&str>) -> Result<Option
     Ok(Some(existing.clone()))
 }
 
+fn editable_dep_type(raw: &str) -> Result<String> {
+    let kind = model::parse_dep_type(raw)?;
+    if kind == "in-haul" {
+        return Err(SdError::usage("use sd haul to edit ordered membership"));
+    }
+    Ok(kind)
+}
+
 /// br's `--deps` element: `id` means `blocks`, `type:id` names the type.
 fn parse_dep_spec(spec: &str) -> Result<(String, String)> {
     match spec.split_once(':') {
-        Some((t, id)) => Ok((model::parse_dep_type(t)?, id.trim().to_string())),
+        Some((t, id)) => Ok((editable_dep_type(t)?, id.trim().to_string())),
         None => Ok(("blocks".into(), spec.trim().to_string())),
     }
 }
@@ -1168,7 +1176,7 @@ pub struct Page {
     /// True when `total > issues.len()`.
     pub has_more: bool,
     /// For each seed on the page, how many seeds declare any dependency on it
-    /// (br's `dependent_count`: blocks, parent-child, related, discovered-from).
+    /// (br's `dependent_count`: blocks, parent-child, related, discovered-from, in-haul).
     pub dependent_counts: BTreeMap<String, usize>,
     /// The directive tiebreak used label and parent evidence only, because
     /// typed operator Directive links were UNKNOWN. Ready only.
@@ -5011,7 +5019,7 @@ pub fn dep_add_many(
     targets: &[String],
     dep_type: &str,
 ) -> Result<Vec<DepChange>> {
-    let dep_type = model::parse_dep_type(dep_type)?;
+    let dep_type = editable_dep_type(dep_type)?;
     if targets.is_empty() {
         return Err(SdError::usage("dependency target required"));
     }
@@ -5192,7 +5200,7 @@ pub fn dep_remove(
     depends_on: &str,
     dep_type: &str,
 ) -> Result<DepChange> {
-    let dep_type = model::parse_dep_type(dep_type)?;
+    let dep_type = editable_dep_type(dep_type)?;
     // Removing an edge needs only the dependent: the write is guarded by its
     // revision and cannot create a cycle. A whole-board read here exceeded the
     // server's join budget on a large board (aegis-9lq).

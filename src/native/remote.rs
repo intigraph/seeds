@@ -3791,8 +3791,9 @@ impl Backend for RemoteBackend {
             let subjects = subjects.into_iter().collect::<Vec<_>>();
             let mut ids = BTreeSet::new();
             for chunk in subjects.chunks(10) {
+                let haul_kind = term::issue_type();
                 let branches = chunk.iter().map(|s| format!(
-                    "{{ GRAPH <{}> {{ <{s}> <{}> \"open\" ; a <{}> ; <{}> ?id . FILTER NOT EXISTS {{ <{s}> <{}> \"ops\" }} FILTER NOT EXISTS {{ <{s}> <{}> \"ask\" }} FILTER NOT EXISTS {{ <{s}> <{}> \"{}\" }} FILTER NOT EXISTS {{ <{s}> <{}> ?blocker . ?blocker <{}> ?bs . <{s}> a <{}> . FILTER(?bs != \"closed\" && ?bs != \"tombstone\") }} }} }}",
+                    "{{ GRAPH <{}> {{ <{s}> <{}> \"open\" ; a <{}> ; <{}> ?id . FILTER NOT EXISTS {{ <{s}> <{}> \"ops\" }} FILTER NOT EXISTS {{ <{s}> <{}> \"ask\" }} FILTER NOT EXISTS {{ <{s}> <{haul_kind}> \"haul\" }} FILTER NOT EXISTS {{ <{s}> <{}> \"{}\" }} FILTER NOT EXISTS {{ <{s}> <{}> ?blocker . ?blocker <{}> ?bs . <{s}> a <{}> . FILTER(?bs != \"closed\" && ?bs != \"tombstone\") }} }} }}",
                     self.graph, term::status(), term::work_item(), term::identifier(), term::issue_type(), term::issue_type(),
                     term::label(), vocab::DEPLOY_OPERATION, term::blocked_on(), term::status(), term::work_item()
                 )).collect::<Vec<_>>().join(" UNION ");

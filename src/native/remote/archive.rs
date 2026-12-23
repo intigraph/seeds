@@ -85,12 +85,13 @@ pub struct Moved {
     pub tx: u64,
 }
 
-const DEPENDENCY_EDGES: fn() -> [String; 4] = || {
+const DEPENDENCY_EDGES: fn() -> [String; 5] = || {
     [
         term::blocked_on(),
         term::child_of(),
         term::related_to(),
         term::discovered_from(),
+        term::in_haul(),
     ]
 };
 

@@ -720,7 +720,7 @@ pub trait Backend {
     }
 
     /// The current state of every seed that declares a dependency of any type
-    /// (blocks, parent-child, related, discovered-from) on one of `ids`, so
+    /// (blocks, parent-child, related, discovered-from, in-haul) on one of `ids`, so
     /// [`Snapshot::dependents`] answers for those ids from the result. A
     /// superset again; comments are not guaranteed. The default is the whole
     /// snapshot.

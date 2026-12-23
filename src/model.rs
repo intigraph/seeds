@@ -27,10 +27,16 @@ pub const STATUSES: &[&str] = &[
 pub const TOMBSTONE: &str = "tombstone";
 /// Types a seed can have (br's set).
 pub const TYPES: &[&str] = &[
-    "task", "bug", "feature", "epic", "chore", "docs", "question", "ops", "ask",
+    "task", "bug", "feature", "epic", "chore", "docs", "question", "ops", "ask", "haul",
 ];
-/// Dependency types `dep add --type` accepts. Only `blocks` affects `ready`.
-pub const DEP_TYPES: &[&str] = &["blocks", "related", "parent-child", "discovered-from"];
+/// Dependency types `dep list --type` accepts. Only `blocks` affects `ready`.
+pub const DEP_TYPES: &[&str] = &[
+    "blocks",
+    "related",
+    "parent-child",
+    "discovered-from",
+    "in-haul",
+];
 /// The default priority, as in br.
 pub const DEFAULT_PRIORITY: u8 = 2;
 
@@ -350,6 +356,8 @@ pub struct Seed {
     pub parent: Option<String>,
     /// `discovered-from` dependencies.
     pub discovered_from: BTreeSet<String>,
+    /// Bound hauls this member belongs to, including completed hauls.
+    pub in_haul: BTreeSet<String>,
     /// The shuttle workflow run that created or drives this seed, as the
     /// run's IRI (`urn:shuttle:run:<id>`). The run's definition is reachable
     /// from the run through camayoc's `aegis:runOf`. See
@@ -458,7 +466,7 @@ pub type Fact = (String, Obj);
 impl Seed {
     /// Whether this seed belongs in crew work queues and board totals.
     pub fn is_board_work(&self) -> bool {
-        !matches!(self.issue_type.as_str(), "ops" | "ask")
+        !matches!(self.issue_type.as_str(), "ops" | "ask" | "haul")
     }
 
     /// Whether `sd delete` tombstoned this seed.
@@ -549,6 +557,9 @@ impl Seed {
         if let Some(p) = &self.parent {
             f.push((term::child_of(), Obj::Iri(vocab::item_iri(p))));
         }
+        for d in &self.in_haul {
+            f.push((term::in_haul(), Obj::Iri(vocab::item_iri(d))));
+        }
         for d in &self.discovered_from {
             f.push((term::discovered_from(), Obj::Iri(vocab::item_iri(d))));
         }
@@ -627,6 +638,7 @@ impl Seed {
                 related: one("y"),
                 parent: some("p"),
                 discovered_from: one("y"),
+                in_haul: one("z"),
                 workflow_run: some("urn:w"),
                 ..Seed::default()
             }
@@ -753,6 +765,7 @@ impl Seed {
             related: ids(term::related_to()),
             parent: ids(term::child_of()).into_iter().next(),
             discovered_from: ids(term::discovered_from()),
+            in_haul: ids(term::in_haul()),
             workflow_run: by.get(term::workflow_run().as_str()).and_then(|v| {
                 v.iter().find_map(|o| match o {
                     Obj::Iri(iri) => Some(iri.clone()),
@@ -817,6 +830,7 @@ impl Seed {
     /// Every dependency this seed declares, as (depends-on id, type).
     pub fn dependencies(&self) -> Vec<(String, &'static str)> {
         let mut out: Vec<(String, &'static str)> = Vec::new();
+        out.extend(self.in_haul.iter().map(|d| (d.clone(), "in-haul")));
         out.extend(self.blocked_on.iter().map(|d| (d.clone(), "blocks")));
         out.extend(self.parent.iter().map(|d| (d.clone(), "parent-child")));
         out.extend(self.related.iter().map(|d| (d.clone(), "related")));
@@ -930,6 +944,7 @@ impl Seed {
             "blocks" => self.blocked_on.contains(target),
             "related" => self.related.contains(target),
             "parent-child" => self.parent.as_deref() == Some(target),
+            "in-haul" => self.in_haul.contains(target),
             "discovered-from" => self.discovered_from.contains(target),
             _ => false,
         }
@@ -948,6 +963,9 @@ impl Seed {
                 self.related.insert(target.to_string());
             }
             "parent-child" => self.parent = Some(target.to_string()),
+            "in-haul" => {
+                self.in_haul.insert(target.to_string());
+            }
             _ => {
                 self.discovered_from.insert(target.to_string());
             }
@@ -968,6 +986,9 @@ impl Seed {
                 self.related.remove(target);
             }
             "parent-child" => self.parent = None,
+            "in-haul" => {
+                self.in_haul.remove(target);
+            }
             _ => {
                 self.discovered_from.remove(target);
             }

@@ -250,6 +250,10 @@ seeds:SeedShape a sh:NodeShape ;
         sh:message "seeds: a discovered-from seed is an item IRI" ;
     ] ;
     sh:property [
+        sh:path seeds:inHaul ;
+        sh:nodeKind sh:IRI ;
+    ] ;
+    sh:property [
         sh:path seeds:workflowRun ;
         sh:maxCount 1 ;
         sh:nodeKind sh:IRI ;

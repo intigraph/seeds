@@ -1,12 +1,13 @@
 //! One item query for current reads and exact pinned views.
 use super::*;
 
-pub(super) fn dependency_edges() -> [String; 4] {
+pub(super) fn dependency_edges() -> [String; 5] {
     [
         term::blocked_on(),
         term::child_of(),
         term::related_to(),
         term::discovered_from(),
+        term::in_haul(),
     ]
 }
 

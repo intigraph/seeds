@@ -425,7 +425,7 @@ fn forced_handoff_is_audited_and_releases_members() {
 
 #[test]
 fn racing_start_checks_revision_without_board_reads() {
-    struct Race(QuipuBackend);
+    struct Race(QuipuBackend, Option<String>);
     impl Backend for Race {
         fn snapshot(&self, _: Option<u64>) -> Result<Snapshot> {
             panic!("whole board")
@@ -447,7 +447,18 @@ fn racing_start_checks_revision_without_board_reads() {
                 actor: "another".into(),
                 ..ctx.clone()
             };
-            haul::start(&mut self.0, &winner, &batch.seeds[0].seed.id, "first").unwrap();
+            if let Some(member) = &self.1 {
+                engine::close(
+                    &mut self.0,
+                    &winner,
+                    std::slice::from_ref(member),
+                    Some("finished"),
+                    false,
+                )
+                .unwrap();
+            } else {
+                haul::start(&mut self.0, &winner, &batch.seeds[0].seed.id, "first").unwrap();
+            }
             self.0.commit(batch, ctx)
         }
     }
@@ -455,7 +466,7 @@ fn racing_start_checks_revision_without_board_reads() {
     let id = haul::create(&mut b, &c, "group", &ids, &[], plan())
         .unwrap()
         .id;
-    let mut race = Race(b);
+    let mut race = Race(b, None);
     assert_eq!(
         haul::start(&mut race, &c, &id, "second").unwrap_err().kind,
         seeds::error::ErrorKind::Conflict
@@ -475,6 +486,15 @@ fn racing_start_checks_revision_without_board_reads() {
         &[],
     )
     .unwrap();
+    let next = haul::create(&mut race.0, &c, "next", &ids, &[], plan())
+        .unwrap()
+        .id;
+    race.1 = Some(ids[0].clone());
+    assert_eq!(
+        haul::start(&mut race, &c, &next, "third").unwrap_err().kind,
+        seeds::error::ErrorKind::Conflict
+    );
+    assert_eq!(haul::show(&race, &next).unwrap().state, State::Ready);
 }
 
 #[test]

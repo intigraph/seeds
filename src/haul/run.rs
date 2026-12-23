@@ -119,6 +119,14 @@ fn record(
     b.commit(
         &WriteBatch {
             seeds: vec![revise(seed, ctx)],
+            read_revisions: if state == State::Running {
+                entries
+                    .iter()
+                    .map(|(s, _)| (s.id.clone(), s.revision))
+                    .collect()
+            } else {
+                Vec::new()
+            },
             source: "seeds:haul".into(),
             ..Default::default()
         },

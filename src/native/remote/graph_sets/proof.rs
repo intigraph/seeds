@@ -18,6 +18,7 @@ impl Mode {
             .map(|f| Comment::from_facts(f).ok_or_else(|| invalid("expected comment facts")))
             .collect::<Result<_>>()?;
         let batch = WriteBatch {
+            read_revisions: vec![],
             seeds: expected_seeds
                 .iter()
                 .cloned()

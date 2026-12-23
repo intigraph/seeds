@@ -4023,6 +4023,9 @@ impl RemoteBackend {
         let mut delete = [String::new(), String::new()];
         let mut insert = [String::new(), String::new()];
         let mut guards = [String::new(), String::new()];
+        for (id, expected) in &batch.read_revisions {
+            guards[0].push_str(&format!("<{}> <{rev}> {expected} . ", vocab::item_iri(id)));
+        }
         let mut absent = String::new();
         let mut unions: Vec<String> = Vec::new();
         let mut var = 0usize;

@@ -8,6 +8,7 @@
 //! acceptance test ("a Quipu timeout leaves the hint UNKNOWN and the create
 //! proceeds with a warning"); see `docs/book/src/duplicate-intake.md`.
 use super::cli::DupesCommand;
+use super::create_spans;
 use crate::backend::{Backend, Ctx, SeedQuery};
 use crate::engine::CreateReq;
 use crate::error::{Result, SdError};
@@ -64,6 +65,76 @@ fn create_hint_subject(req: &CreateReq) -> bool {
         )
 }
 
+pub(super) fn spawn_read<T: Send + 'static>(
+    read: impl FnOnce() -> Result<T> + Send + 'static,
+) -> crate::backend::DuplicateJob<T> {
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        (read(), start.elapsed())
+    })
+}
+
+// Keep worker failure separate from an advisory lookup error.
+fn join_read<T>(phase: &'static str, job: crate::backend::DuplicateJob<T>) -> Result<Result<T>> {
+    let (result, elapsed) = job
+        .join()
+        .map_err(|_| SdError::failed(format!("{phase} thread panicked; no create sent")))?;
+    create_spans::record(phase, elapsed);
+    Ok(result)
+}
+
+struct Reads {
+    active: crate::model::Snapshot,
+    closed: Option<Result<Option<crate::model::Snapshot>>>,
+    resolution: Result<Option<Vec<quipu::resolution::EntityCandidate>>>,
+}
+
+fn duplicate_reads(
+    b: &dyn Backend,
+    query: &SeedQuery,
+    cutoff: Option<&str>,
+    req: &CreateReq,
+) -> Result<Reads> {
+    let closed = cutoff.map(|date| (date, crate::intake::HINT_CLOSED_CAP));
+    let description = req.description.as_deref();
+    let jobs = b.spawn_duplicate_reads(closed, &req.title, description);
+    let active = create_spans::phase("dupes_active", || b.snapshot_where_brief(query));
+    if let Some(jobs) = jobs {
+        // Drain both jobs even on failure, then apply the original error order.
+        let window = jobs
+            .closed
+            .map(|job| join_read("dupes_closed", job))
+            .transpose();
+        let resolution = join_read("dupes_resolve", jobs.resolve);
+        let active = active?;
+        let window = window?;
+        if window.is_some() != closed.is_some() {
+            return Err(SdError::failed(
+                "incomplete duplicate lookup; no create sent",
+            ));
+        }
+        return Ok(Reads {
+            active,
+            closed: window,
+            resolution: resolution?,
+        });
+    }
+    let active = active?;
+    let closed = closed.map(|(date, cap)| {
+        create_spans::phase("dupes_closed", || {
+            b.snapshot_closed_since_capped(Some(date), cap)
+        })
+    });
+    let resolution = create_spans::phase("dupes_resolve", || {
+        b.creation_resolution(&req.title, description)
+    });
+    Ok(Reads {
+        active,
+        closed,
+        resolution,
+    })
+}
+
 pub(super) fn admit(
     b: &dyn Backend,
     req: &mut CreateReq,
@@ -77,7 +148,6 @@ pub(super) fn admit(
     };
     // Bodies are never read here: they were 90% of the open seeds' bytes
     // (~5 MB on every create, aegis-10m).
-    let mut snap = super::create_spans::phase("dupes_active", || b.snapshot_where_brief(&query))?;
     // Hint mode also reads seeds closed inside the window, bounded in the
     // query (never every closed seed); the window is re-applied below.
     // Re-hints have already passed the live-work check. Ineligible creates
@@ -86,14 +156,20 @@ pub(super) fn admit(
     let now = hint
         .filter(|_| subject)
         .and_then(|h| crate::engine::epoch_of(h.now));
+    let cutoff = now
+        .map(|now| crate::engine::format_instant(now - crate::intake::HINT_CLOSED_DAYS * 86_400));
+    let Reads {
+        active: mut snap,
+        closed,
+        resolution,
+    } = create_spans::phase("dupes_group", || {
+        duplicate_reads(b, &query, cutoff.as_ref().map(|date| &date[..10]), req)
+    })?;
     // The closed half is best effort (aegis-n0wc): over the cap, or on a
     // failed read, it is skipped and the hint is UNKNOWN, never a refusal.
     let mut closed_unknown = None;
-    if let Some(now) = now {
-        let cutoff = crate::engine::format_instant(now - crate::intake::HINT_CLOSED_DAYS * 86_400);
-        match super::create_spans::phase("dupes_closed", || {
-            b.snapshot_closed_since_capped(Some(&cutoff[..10]), crate::intake::HINT_CLOSED_CAP)
-        }) {
+    if let Some(result) = closed {
+        match result {
             Ok(Some(closed)) => {
                 for (id, seed) in closed.seeds {
                     snap.seeds.entry(id).or_insert(seed);
@@ -136,9 +212,6 @@ pub(super) fn admit(
     // and the create proceeds with a warning (aegis-8dda.12); without hint
     // mode (quick and bulk creates) it still refuses.
     let mut unknown = None;
-    let resolution = super::create_spans::phase("dupes_resolve", || {
-        b.creation_resolution(&req.title, req.description.as_deref())
-    });
     let remote = match resolution {
         Ok(remote) => remote.unwrap_or_default(),
         Err(e) if hint.is_some() => {
@@ -498,6 +571,7 @@ pub(super) fn decode_resolution(body: &str) -> Result<Vec<quipu::resolution::Ent
 
 #[cfg(test)]
 mod tests {
+    mod concurrency;
 
     #[test]
     fn a_failed_or_panicked_directive_hint_thread_is_unknown_never_an_error() {

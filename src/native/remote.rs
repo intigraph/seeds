@@ -409,6 +409,8 @@ pub struct RemoteBackend {
     /// kept for the commit that follows it in the same command (see
     /// [`ItemRead`]). A commit takes it; it is never read twice.
     last_items: std::cell::RefCell<Option<ItemRead>>,
+    // A command can read again after commit, e.g. close --suggest-next.
+    command_writes: Option<BTreeSet<String>>,
     sent_receipt: Option<(String, crate::message::Message)>,
     /// Refuse, unsent, a write request larger than this many bytes.
     /// Scoped to one search call; never a cached readiness observation.
@@ -998,6 +1000,7 @@ impl RemoteBackend {
             ephemeral_registered: false,
             ephemeral_seen: std::cell::Cell::new(false),
             last_items: std::cell::RefCell::new(None),
+            command_writes: None,
             sent_receipt: None,
             require_substring: std::cell::Cell::new(false),
             search_deadline: std::cell::Cell::new(None),
@@ -1034,6 +1037,7 @@ impl RemoteBackend {
             ephemeral_registered: self.ephemeral_registered,
             ephemeral_seen: self.ephemeral_seen.clone(),
             last_items: Default::default(),
+            command_writes: None,
             sent_receipt: None,
             require_substring: self.require_substring.clone(),
             search_deadline: self.search_deadline.clone(),
@@ -3987,6 +3991,25 @@ impl Backend for RemoteBackend {
 }
 
 impl RemoteBackend {
+    pub(super) fn with_write_tracking<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.command_writes = Some(BTreeSet::new());
+        let result = run(self);
+        let ids = self.command_writes.take().unwrap_or_default();
+        match result {
+            Err(e) if e.kind == ErrorKind::Busy && !ids.is_empty() => {
+                let ids: Vec<_> = ids.into_iter().collect();
+                Err(SdError::new(ErrorKind::Indeterminate, format!(
+                    "a read could not start after a write was sent. Check {} before doing anything; do not simply retry.",
+                    ids.join(", ")
+                )).with_details(json!({"item_ids": ids, "outcome": "UNKNOWN"})))
+            }
+            other => other,
+        }
+    }
+
     fn commit_inner(
         &mut self,
         batch: &WriteBatch,
@@ -4223,6 +4246,7 @@ impl RemoteBackend {
             .map(|w| w.seed.id.clone())
             .chain(batch.delete_seeds.iter().map(|(id, _)| id.clone()))
             .chain(batch.comments.iter().map(|c| c.seed.clone()))
+            .chain(batch.delete_comments.iter().map(|(id, _)| id.clone()))
             .collect();
         let write_iri = format!(
             "urn:seeds:write:{}",
@@ -4289,9 +4313,45 @@ impl RemoteBackend {
         }
         #[cfg(unix)]
         if let Some(mode) = &self.graph_sets {
-            return mode.commit(self, batch, &update, &form, &write_record);
+            let tx = mode.commit(self, batch, &update, &form, &write_record)?;
+            if let Some(ids) = &mut self.command_writes {
+                ids.extend(written);
+            }
+            return Ok(tx);
         }
-        let sent = self.send("/update", "application/x-www-form-urlencoded", &form, true);
+        let sent = match self.send("/update", "application/x-www-form-urlencoded", &form, true) {
+            Err((false, e)) => return Err(e),
+            Err((true, e)) => Err(e),
+            Ok(body) => Ok(body),
+        };
+        if let Some(ids) = &mut self.command_writes {
+            ids.extend(written.iter().cloned());
+        }
+        let unknown = |message| {
+            SdError::new(ErrorKind::Indeterminate, message).with_details(json!({
+                "schema": "seed-write-outcome/v1", "operation_id": write_iri,
+                "provenance_graph": self.write_record_graph(),
+                "item_ids": written, "outcome": "UNKNOWN",
+            }))
+        };
+        let confirm = || {
+            self.unconfirmed(batch, &write_record).map_err(|read| {
+                let reason = match &sent {
+                    Err(e) => format!("the server's response was lost ({}) and ", e.message),
+                    Ok(_) => String::new(),
+                };
+                let failure = if read.kind == ErrorKind::Busy {
+                    "could not start".to_owned()
+                } else {
+                    format!("failed ({})", read.message)
+                };
+                unknown(format!(
+                    "the write's outcome is UNKNOWN: {reason}the read-back {failure}. Check {} \
+                     before doing anything; do not simply retry.",
+                    written.join(", ")
+                ))
+            })
+        };
         if sent.is_ok() && !insert[1].is_empty() {
             // The server took a write inserting into the ephemeral graph. If
             // its guard did not match, the graph may still be empty, and the
@@ -4313,9 +4373,7 @@ impl RemoteBackend {
                     // A byte-identical replay may legitimately be a no-op.
                     // Matching comment fields alone cannot prove that: another
                     // actor may have won the index with the same fields.
-                    if !batch.comments.is_empty()
-                        && self.unconfirmed(batch, &write_record)?.is_empty()
-                    {
+                    if !batch.comments.is_empty() && confirm()?.is_empty() {
                         return Ok(tx.unwrap_or(0));
                     }
                     return Err(SdError::conflict(self.lost_race(batch)));
@@ -4323,58 +4381,25 @@ impl RemoteBackend {
                 return Ok(tx.unwrap_or(0));
             }
         }
-        if let Err((ambiguous, e)) = sent {
-            if !ambiguous {
-                return Err(e);
+        let missing = confirm()?;
+        if let Err(e) = &sent {
+            if missing.is_empty() {
+                eprintln!(
+                    "sd: the server's response was lost ({}); a read-back shows the write landed",
+                    e.message
+                );
+                return Ok(0);
             }
-            // The request may have landed. Look before saying anything else,
-            // and never invite a blind retry: a retried create mints a
-            // second seed.
-            return match self.unconfirmed(batch, &write_record) {
-                Ok(missing) if missing.is_empty() => {
-                    eprintln!(
-                        "sd: the server's response was lost ({}); a read-back shows the write \
-                         landed",
-                        e.message
-                    );
-                    Ok(0)
-                }
-                Ok(missing) => Err(SdError::new(
-                    ErrorKind::Indeterminate,
-                    format!(
-                        "the write's outcome is UNKNOWN: the server's response was lost ({}) and \
-                         a read-back does not yet show it for {}. It may still land. Check with \
-                         `sd show` / `sd comments list` on those ids before doing anything; do \
-                         not simply retry.",
-                        e.message,
-                        missing.join(", ")
-                    ),
-                )
-                .with_details(serde_json::json!({
-                    "schema": "seed-write-outcome/v1", "operation_id": write_iri,
-                    "provenance_graph": provenance_graph(&self.graph),
-                    "item_ids": written, "outcome": "UNKNOWN",
-                }))),
-                Err(read) => Err(SdError::new(
-                    ErrorKind::Indeterminate,
-                    format!(
-                        "the write's outcome is UNKNOWN: the server's response was lost ({}) and \
-                         the read-back failed too ({}). Check {} before doing anything; do not \
-                         simply retry.",
-                        e.message,
-                        read.message,
-                        written.join(", ")
-                    ),
-                )
-                .with_details(serde_json::json!({
-                    "schema": "seed-write-outcome/v1", "operation_id": write_iri,
-                    "provenance_graph": provenance_graph(&self.graph),
-                    "item_ids": written, "outcome": "UNKNOWN",
-                }))),
-            };
+            return Err(unknown(format!(
+                "the write's outcome is UNKNOWN: the server's response was lost ({}) and \
+                 a read-back does not yet show it for {}. It may still land. Check with \
+                 `sd show` / `sd comments list` on those ids before doing anything; do \
+                 not simply retry.",
+                e.message,
+                missing.join(", ")
+            )));
         }
 
-        let missing = self.unconfirmed(batch, &write_record)?;
         if !missing.is_empty() {
             return Err(SdError::conflict(self.lost_race(batch)));
         }
@@ -5273,6 +5298,12 @@ mod tests {
     fn scripted_server(
         reply: impl Fn(usize) -> (&'static str, String, String) + Send + 'static,
     ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        scripted_requests(move |n, _| reply(n))
+    }
+
+    fn scripted_requests(
+        reply: impl Fn(usize, &str) -> (&'static str, String, String) + Send + 'static,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -5299,7 +5330,10 @@ mod tests {
                 let (status, headers, body) = if first.contains("/health") {
                     ("200 OK", String::new(), r#"{"status":"ok"}"#.to_string())
                 } else {
-                    reply(seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+                    reply(
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                        &first,
+                    )
                 };
                 let mut stream = reader.into_inner();
                 let _ = write!(
@@ -5320,6 +5354,97 @@ mod tests {
             format!("Retry-After: {retry_after}\r\n"),
             r#"{"error":"busy"}"#.to_string(),
         )
+    }
+
+    #[test]
+    fn busy_read_during_create_distinguishes_sent_write_from_preflight() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        for (before, counts) in [(false, false), (false, true), (true, false)] {
+            let updates = Arc::new(AtomicUsize::new(0));
+            let seen = updates.clone();
+            let (base, _) = scripted_requests(move |_, request| {
+                if request.starts_with("POST /update ") {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    if counts {
+                        (
+                            "200 OK",
+                            String::new(),
+                            r#"{"asserted":0,"retracted":0}"#.into(),
+                        )
+                    } else {
+                        ("204 No Content", String::new(), String::new())
+                    }
+                } else if before || seen.load(Ordering::SeqCst) > 0 {
+                    shed("0")
+                } else {
+                    (
+                        "200 OK",
+                        String::new(),
+                        r#"{"boolean":false,"results":{"bindings":[]}}"#.into(),
+                    )
+                }
+            });
+            let mut remote = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
+            let error = crate::engine::create(
+                &mut remote,
+                &ctx83l(),
+                &crate::engine::CreateReq {
+                    title: "busy read".into(),
+                    intake_comment: counts.then(|| "note".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                updates.load(Ordering::SeqCst),
+                usize::from(!before),
+                "{error:?}"
+            );
+            if before {
+                assert_eq!(error.kind.exit_code(), 9);
+            } else {
+                assert_eq!(error.kind.exit_code(), 8, "{error:?}");
+                let details = error.details.unwrap();
+                assert_eq!(details["outcome"], "UNKNOWN");
+                let id = details["item_ids"][0].as_str().unwrap();
+                assert!(id.starts_with("f-") && error.message.contains(id));
+            }
+        }
+    }
+
+    #[test]
+    fn busy_read_after_counted_commit_is_scoped_to_one_command() {
+        let (base, _) = scripted_requests(|_, request| {
+            if request.starts_with("POST /update ") {
+                (
+                    "200 OK",
+                    String::new(),
+                    r#"{"asserted":1,"retracted":0}"#.into(),
+                )
+            } else {
+                (
+                    "200 OK",
+                    String::new(),
+                    r#"{"boolean":false,"results":{"bindings":[]}}"#.into(),
+                )
+            }
+        });
+        let mut remote = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
+        let busy = || Err::<(), _>(SdError::new(ErrorKind::Busy, "busy"));
+        let mut id = String::new();
+        let error = remote
+            .with_write_tracking(|b| {
+                id = seed_with_comments(b, "follow-up", 0);
+                busy()
+            })
+            .unwrap_err();
+        assert_eq!(error.kind.exit_code(), 8);
+        assert_eq!(error.details.unwrap()["item_ids"], json!([id]));
+        let error = remote.with_write_tracking(|_| busy()).unwrap_err();
+        assert_eq!(error.kind.exit_code(), 9);
     }
 
     #[test]

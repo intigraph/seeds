@@ -27,9 +27,8 @@ pub enum ErrorKind {
     /// The configured quipu server could not be reached. seeds never falls
     /// back to a local store when this happens.
     Unreachable,
-    /// A write whose outcome is unknown: the server's response was lost and
-    /// a read-back could not confirm the write. It may yet land. Check before
-    /// doing anything else; a blind retry can duplicate it.
+    /// A write was sent and a follow-up read could not confirm the outcome.
+    /// Check before doing anything else; a blind retry can duplicate it.
     Indeterminate,
     /// A read could not start yet: a local dependency is starting (the
     /// push-read reader replaying its bootstrap, `details.code`
@@ -88,7 +87,7 @@ impl ErrorKind {
             ErrorKind::Refused => "well-formed but refused: shapes, a dependency cycle, closing with open blockers, a write over the request limit (never sent)",
             ErrorKind::Config => "the configuration is contradictory or unreadable",
             ErrorKind::Unreachable => "the configured quipu server could not be reached; sd never falls back to a local store",
-            ErrorKind::Indeterminate => "a write's outcome is unknown (response lost, read-back unconfirmed); check before anything else",
+            ErrorKind::Indeterminate => "a write was sent but its outcome or a follow-up read is unconfirmed; check the named ids before retrying",
             ErrorKind::Busy => "a read could not start yet: a local dependency is starting (details.code reader_starting) or quipu shed it (details.code read_not_started); nothing was read or written, retry after error.details.retry_after_ms",
             ErrorKind::NotBuilt => "a capability that exists in the design but not in this build",
             ErrorKind::Elsewhere => "a br verb whose capability lives in another tool of the stack; the message says where",

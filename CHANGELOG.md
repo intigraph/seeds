@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.46.0] - 2026-12-23
+
+### Fixed
+
+- *(remote)* Scope split board snapshots and message reads to their owners (#560) ([11f2a06](https://github.com/scbrown/seeds/commit/11f2a06a44c3f9d833197e0d8165f952083ec532))
+- *(history)* Distinguish owner and epoch refusals on split reads (#562) ([242c716](https://github.com/scbrown/seeds/commit/242c716ea07c2062677273449b07ef854883f902))
+- *(reader)* Keep replay moving when the challenge queue fills (#563) ([fab5d0c](https://github.com/scbrown/seeds/commit/fab5d0c2a3ac391d2a79c84fe48b653af2fe59df))
+
 ## [0.45.1] - 2026-12-23
 
 ### Fixed

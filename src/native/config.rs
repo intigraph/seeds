@@ -189,6 +189,8 @@ pub struct QuipuSection {
     pub token_file: Option<String>,
     /// User-level bearer file for /query and /resolve reads.
     pub read_token_file: Option<String>,
+    /// Use owner-qualified whole-board snapshots on a split project.
+    pub owner_snapshots: Option<bool>,
     /// Hosts the token may be sent to when the server URL came from a
     /// PROJECT file (user-level config only). A URL you set yourself (flag,
     /// environment, user file) is trusted without this.
@@ -296,6 +298,7 @@ pub struct Resolved {
     pub token_file: Option<PathBuf>,
     /// User-level read bearer file, never a write credential.
     pub read_token_file: Option<PathBuf>,
+    pub owner_snapshots: bool,
     /// Explicit command-scoped credential selection; ambient tokens cannot override it.
     pub selected_credential: Option<super::credentials::Selected>,
     /// The signing key file, session and introducer, if configured.
@@ -650,6 +653,7 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolved> {
             || p.quipu.ca_sha256.is_some()
             || p.quipu.token_file.is_some()
             || p.quipu.read_token_file.is_some()
+            || p.quipu.owner_snapshots.is_some()
             || p.quipu.trusted_hosts.is_some()
             || p.quipu.allow_plain_http_hosts.is_some()
             || p.quipu.signing_key_file.is_some()
@@ -661,7 +665,7 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolved> {
             || p.quipu.actor_principal_mode.is_some()
         {
             return Err(config_error(format!(
-                "{} sets [quipu] ca_file, ca_sha256, token_file, read_token_file, trusted_hosts, allow_plain_http_hosts, signing_* or identity policy; only your \
+                "{} sets [quipu] ca_file, ca_sha256, token_file, read_token_file, owner_snapshots, trusted_hosts, allow_plain_http_hosts, signing_* or identity policy; only your \
                  user config \
 (~/.config/seeds/config.toml) or SEEDS_QUIPU_TOKEN_FILE may, because a \
                  cloned repository could otherwise send your token to a server it chose",
@@ -924,6 +928,10 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolved> {
         token: inputs.env_token.clone(),
         token_file,
         read_token_file,
+        owner_snapshots: user
+            .as_ref()
+            .and_then(|u| u.quipu.owner_snapshots)
+            .unwrap_or(false),
         signing,
         require_identity: user
             .as_ref()
@@ -1513,6 +1521,16 @@ mod tests {
         let mut i = sb.inputs();
         i.flag_graph = Some("https://seeds.local/project/ok-1".into());
         assert!(resolve(&i).is_ok());
+    }
+
+    #[test]
+    fn owner_snapshots_require_user_opt_in() {
+        let sb = Sandbox::new("owner-snapshots");
+        assert!(!resolve(&sb.inputs()).unwrap().owner_snapshots);
+        sb.user_toml("[quipu]\nowner_snapshots = true\n");
+        assert!(resolve(&sb.inputs()).unwrap().owner_snapshots);
+        sb.project_toml("[quipu]\nowner_snapshots = false\n");
+        assert_eq!(resolve(&sb.inputs()).unwrap_err().kind, ErrorKind::Config);
     }
 
     #[test]

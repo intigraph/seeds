@@ -75,11 +75,21 @@ everything.
 `Authorization: Bearer <token>` when a token is configured (`SEEDS_QUIPU_TOKEN`
 or `[quipu] token_file`). Reads send no bearer by default. To read routed
 graphs with a named bearer, set `[quipu] read_token_file` in your user config
-or `SEEDS_QUIPU_READ_TOKEN_FILE` to a file containing the read token. Only
-`/query` and `/resolve` use it; they retain unsigned read provenance and omit
+or `SEEDS_QUIPU_READ_TOKEN_FILE` to a file containing the read token.
+The `/query` and `/resolve` requests retain unsigned read provenance and omit
 the signed attestation even when a signing key is configured. Write credentials
 and signed writes are unchanged. `sd config` reports only whether the read
 credential is configured, never its value.
+
+For a split project on Unix, set `owner_snapshots = true` under `[quipu]`
+in a dedicated user config. The default is off. This setting applies to
+all remote boards using that config. Whole-board reads use the same owner
+head as `--at owner-head` and skip central board projections. The read
+bearer needs access to the graph-set cut, the qualified transaction log
+and the project family. An unavailable owner or unverified cut fails the
+read. For version history, also select the matching `SEEDS_GRAPH_SET_PROFILE`.
+Use the returned owner’s `store_id` and `log_epoch` with the version’s
+`tx` as `local_tx` when passing a JSON coordinate to `--at`.
 
 Routed graphs currently reject the complete substring contract. Full-text
 search reports that limitation and refuses a snapshot fallback; configuring

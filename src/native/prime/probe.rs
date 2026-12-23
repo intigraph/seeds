@@ -75,7 +75,12 @@ fn read(cli: &Cli, scope: &mut Value) -> Result<()> {
                 &cfg.allow_plain_http_hosts,
                 cfg.ca_file.as_deref(),
                 cfg.ca_sha256.as_deref(),
-            )?;
+            )?
+            .with_read_token(
+                super::super::read_token(&cfg, url, cfg.location_from_project)?,
+                &cfg.allow_plain_http_hosts,
+            )?
+            .with_owner_snapshots(cfg.owner_snapshots)?;
             scope["reachable"] = json!(true);
             scope["replica"] = remote.replica().map_or(Value::Null, |r| r.to_json());
             board(&remote, &ctx, cli.legacy_tx(), scope)

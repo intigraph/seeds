@@ -36,7 +36,7 @@ impl RemoteBackend {
     // transport and server failures remain errors, never capability absence.
     fn projection_read(&self, body: Json) -> Result<Option<Json>> {
         #[cfg(unix)]
-        if self.graph_sets.is_some() {
+        if self.graph_sets.is_some() || self.owner_snapshots {
             return Ok(None);
         }
 

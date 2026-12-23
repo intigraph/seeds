@@ -104,6 +104,14 @@ the `QUIPU_*` overrides, e.g. `QUIPU_AGENT=nightly-sync QUIPU_HARNESS=cron`.
 A field that cannot be filled is omitted. Values keep only printable ASCII,
 at most 128 characters, so no header can be injected.
 
+On reads and writes that send `X-Quipu-Agent`, set `QUIPU_AGENT_CLASS` to
+group requests in Quipu metrics, for example `worker-review`. Seeds sends
+the class as `X-Quipu-Agent-Class` and leaves the agent and recorded author
+unchanged. Seeds takes the text before the first slash, space, tab or line
+break, lowercases it, and keeps the first 32 ASCII letters, digits, dots,
+underscores or hyphens. If unset, blank or empty after filtering, the header
+is omitted. Seeds never infers a class from the agent name.
+
 A configured URL that cannot be reached is **exit 7**, "cannot reach quipu at
 …". seeds **never** falls back to a local store when a configured server is
 down, because the two would then hold different ledgers.

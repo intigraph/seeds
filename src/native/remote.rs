@@ -1251,6 +1251,21 @@ impl RemoteBackend {
         self
     }
 
+    pub(super) fn pin_haul_reads(&mut self, at: Option<u64>) -> Result<()> {
+        if self.read_pin.get().is_none() {
+            if let Some(tx) = match at {
+                Some(tx) => Some(tx),
+                None => self.watermark()?,
+            } {
+                self.pin_reads(tx);
+            }
+        }
+        self.read_pin
+            .get()
+            .ok_or_else(|| SdError::refused("ready --hauls requires a pinned snapshot"))?;
+        Ok(())
+    }
+
     /// Answer every read query as of transaction `at`, so a pinned read
     /// (`--at`) can use the scoped reads ([`Backend::read_pin`]) instead of a
     /// whole-graph snapshot. A pinned backend is for reads only: a write

@@ -2587,6 +2587,38 @@ pub const READY_SORTS: &[&str] = &["priority,rank", "hybrid", "priority", "oldes
 /// date, as of `at`. Unlimited unless `limit` is given; the page says when it
 /// was cut.
 pub fn ready(b: &dyn Backend, ctx: &Ctx, req: &ReadyReq, at: Option<u64>) -> Result<Page> {
+    ready_inner(b, ctx, req, at, None)
+}
+
+/// Ordered member rows keyed by the haul ids on this page.
+pub type BoundMembers = BTreeMap<String, Vec<Seed>>;
+
+/// Replace active members at their head's position before filtering or paging.
+pub fn ready_hauls(
+    b: &dyn Backend,
+    ctx: &Ctx,
+    req: &ReadyReq,
+    at: Option<u64>,
+) -> Result<(Page, BoundMembers)> {
+    if !scoped(b, at.or(b.read_pin())) {
+        return Err(SdError::refused(
+            "ready --hauls needs scoped reads at one snapshot",
+        ));
+    }
+    let mut bound = BoundMembers::new();
+    let page = ready_inner(b, ctx, req, at, Some(&mut bound))?;
+    let visible: BTreeSet<_> = page.issues.iter().map(|s| &s.id).collect();
+    bound.retain(|id, _| visible.contains(id));
+    Ok((page, bound))
+}
+
+fn ready_inner(
+    b: &dyn Backend,
+    ctx: &Ctx,
+    req: &ReadyReq,
+    at: Option<u64>,
+    bound: Option<&mut BoundMembers>,
+) -> Result<Page> {
     let sort = req.sort.as_deref().unwrap_or("priority,rank");
     if !READY_SORTS.contains(&sort) {
         return Err(SdError::usage(format!(
@@ -2607,9 +2639,14 @@ pub fn ready(b: &dyn Backend, ctx: &Ctx, req: &ReadyReq, at: Option<u64>) -> Res
         (Some(_), true) => filter.parent.take(),
         _ => None,
     };
-    let f = filter.compile()?;
+    let requested = filter.compile()?;
+    let f = if bound.is_some() {
+        Filter::default().compile()?
+    } else {
+        filter.compile()?
+    };
     // A descendant scope walks the whole parent tree: it keeps the snapshot.
-    let scoped = scoped(b, at) && scope.is_none();
+    let scoped = bound.is_some() || (scoped(b, at) && scope.is_none());
     let query = SeedQuery {
         issue_type: f.issue_type.clone(),
         assignee: f.assignee.clone(),
@@ -2660,6 +2697,22 @@ pub fn ready(b: &dyn Backend, ctx: &Ctx, req: &ReadyReq, at: Option<u64>) -> Res
     };
     let under = match &scope {
         Some(p) => {
+            if bound.is_some() {
+                // Only the ancestors of candidates can affect a recursive filter.
+                let mut todo = BTreeSet::from([p.clone()]);
+                todo.extend(snap.seeds.values().filter_map(|s| s.parent.clone()));
+                todo.retain(|id| !snap.seeds.contains_key(id));
+                while !todo.is_empty() {
+                    let parents = b.snapshot_seeds(&todo.into_iter().collect::<Vec<_>>())?;
+                    todo = parents
+                        .seeds
+                        .values()
+                        .filter_map(|s| s.parent.clone())
+                        .collect();
+                    merge_snapshots(&mut snap, parents);
+                    todo.retain(|id| !snap.seeds.contains_key(id));
+                }
+            }
             snap.get(p)?;
             Some(descendants(&snap, p))
         }
@@ -2696,7 +2749,7 @@ pub fn ready(b: &dyn Backend, ctx: &Ctx, req: &ReadyReq, at: Option<u64>) -> Res
             s.lane.as_deref() != Some(model::ICEBOX) || f.lane.as_deref() == Some(model::ICEBOX)
         })
         .filter(|s| req.include_deferred || !is_deferred(s, &ctx.now))
-        .filter(|s| under.as_ref().is_none_or(|u| u.contains(&s.id)))
+        .filter(|s| bound.is_some() || under.as_ref().is_none_or(|u| u.contains(&s.id)))
         .filter(|s| f.matches(s))
         .filter(|s| crate::blockers::currently_done(b, s, at))
         .cloned()
@@ -2735,6 +2788,37 @@ pub fn ready(b: &dyn Backend, ctx: &Ctx, req: &ReadyReq, at: Option<u64>) -> Res
                 )
             });
         }
+    }
+    if let Some(bound) = bound {
+        seeds = crate::haul::ready::bind(
+            b,
+            &seeds,
+            |s| {
+                !s.ephemeral
+                    && s.lane.as_deref() != Some(model::ICEBOX)
+                    && !s.labels.contains(vocab::DEPLOY_OPERATION)
+                    && !is_deferred(s, &ctx.now)
+                    && s.status != "deferred"
+                    && (s.issue_type != "haul"
+                        || (s.blocked_on.is_empty() && crate::blockers::currently_done(b, s, at)))
+            },
+            bound,
+        )?;
+        let mut member_filter = filter;
+        member_filter.issue_type = None;
+        member_filter.priority = None;
+        let member_filter = member_filter.compile()?;
+        let within = |s: &Seed| under.as_ref().is_none_or(|u| u.contains(&s.id));
+        seeds.retain(|s| match bound.get(&s.id) {
+            None => within(s) && requested.matches(s),
+            Some(members) => {
+                requested.issue_type.as_deref().is_none_or(|t| t == "haul")
+                    && requested.priority.is_none_or(|p| p == s.priority)
+                    && members
+                        .iter()
+                        .all(|m| within(m) && member_filter.matches(m))
+            }
+        });
     }
     let limit = req.limit.unwrap_or(0);
     let counts = if scoped {

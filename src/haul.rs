@@ -1,4 +1,5 @@
 //! Manual bound hauls. All token quantities in the plan are in thousands.
+pub(crate) mod ready;
 mod run;
 use run::optional;
 pub use run::{finish, start, Actuals, Finish, Reason, MAX_ACTUALS};
@@ -230,13 +231,19 @@ fn load(b: &dyn Backend, id: &str) -> Result<(Seed, Vec<Entry>)> {
     if seed.issue_type != "haul" {
         return Err(SdError::refused(format!("{id} is not a haul")));
     }
+    let deps = b.snapshot_dependents(&[id.into()])?;
+    Ok((
+        seed,
+        ordered_entries(
+            id,
+            deps.seeds.into_values().filter(|s| s.in_haul.contains(id)),
+        )?,
+    ))
+}
+
+fn ordered_entries(id: &str, members: impl IntoIterator<Item = Seed>) -> Result<Vec<Entry>> {
     let mut ordered = Vec::new();
-    for member in b
-        .snapshot_dependents(&[id.into()])?
-        .seeds
-        .into_values()
-        .filter(|s| s.in_haul.contains(id))
-    {
+    for member in members {
         let Slot(_, position, k, defaulted) = slot(&member, id)?;
         ordered.push((position, (member, (!defaulted).then_some(k))));
     }
@@ -248,7 +255,7 @@ fn load(b: &dyn Backend, id: &str) -> Result<(Seed, Vec<Entry>)> {
     {
         return Err(SdError::conflict("missing or duplicate haul position"));
     }
-    Ok((seed, ordered.into_iter().map(|(_, m)| m).collect()))
+    Ok(ordered.into_iter().map(|(_, m)| m).collect())
 }
 
 type Entry = (Seed, Option<u32>);

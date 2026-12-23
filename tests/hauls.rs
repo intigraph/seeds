@@ -566,3 +566,35 @@ fn actuals_are_bounded_and_part_of_finish_identity() {
     .is_err());
     haul::create(&mut b, &c, "next", &ids, &[], plan()).unwrap();
 }
+
+#[test]
+fn ready_hauls_active_and_historical_membership() {
+    let (mut b, c, ids) = members(&["a", "a", "a"]);
+    let group = haul::create(&mut b, &c, "Group", &ids[..2], &[], plan()).unwrap();
+    let read = |b: &QuipuBackend| engine::ready_hauls(b, &c, &Default::default(), None).unwrap();
+    assert_eq!(read(&b).0.total, 2);
+    haul::start(&mut b, &c, &group.id, "worker").unwrap();
+    let (page, bound) = read(&b);
+    assert!(bound.is_empty());
+    assert_eq!(page.total, 1);
+    assert_eq!(page.issues[0].id, ids[2]);
+    haul::finish(
+        &mut b,
+        &c,
+        &group.id,
+        Finish {
+            job: Some("worker"),
+            ..done()
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(read(&b).0.total, 3);
+    let next = haul::create(&mut b, &c, "Next", &ids[..2], &[], plan()).unwrap();
+    assert!(read(&b).1.contains_key(&next.id));
+    engine::dep_add(&mut b, &c, &ids[0], &ids[2], "blocks").unwrap();
+    let (page, bound) = read(&b);
+    assert_eq!(page.total, 1);
+    assert!(bound.is_empty());
+    assert_eq!(page.issues[0].id, ids[2]);
+}

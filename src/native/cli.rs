@@ -582,8 +582,8 @@ pub struct ImportArgs {
     #[arg(required_unless_present = "from")]
     pub dir: Option<String>,
     /// External task manager (pendant import is unchanged when omitted).
-    #[arg(long, value_parser = ["github"])]
-    pub from: Option<String>,
+    #[arg(long, value_enum)]
+    pub from: Option<super::transfer::Provider>,
     #[command(flatten)]
     pub transfer: super::transfer::Args,
     /// Where the two disagree, take this side: pendant or store

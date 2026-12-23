@@ -1,5 +1,5 @@
 //! GitHub issue mapping; dependencies use a visible portable body section.
-use super::{http::Client, required, Adapter, Config, Item, Note, Remote};
+use super::super::{decode_origin, http::Client, required, Adapter, Config, Item, Note, Remote};
 use crate::error::{Result, SdError};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -61,7 +61,7 @@ impl Github {
             .as_u64()
             .ok_or_else(|| SdError::refused("GitHub issue number missing"))?
             .to_string();
-        let origin = super::decode_origin(
+        let origin = decode_origin(
             value["body"].as_str().unwrap_or_default(),
             "<!-- seeds-origin:",
             " -->",
@@ -141,7 +141,7 @@ impl Github {
             .iter()
             .map(|c| {
                 let body = required(c, "body")?;
-                if let Some(metadata) = super::decode_origin(&body, "<!-- seeds-note:", " -->") {
+                if let Some(metadata) = decode_origin(&body, "<!-- seeds-note:", " -->") {
                     let mut note: Note = serde_json::from_str(&metadata)
                         .map_err(|_| SdError::refused("malformed Seeds comment provenance"))?;
                     let visible = body

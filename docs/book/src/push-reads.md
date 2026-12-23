@@ -69,7 +69,9 @@ the first image on a worker. After a successful write, the reader waits 15 minut
 and requires newly applied frames before refreshing. Only one write runs at a time.
 The worker copies the shared in-memory database with SQLite online backup,
 starting with one page and taking up to 64 pages per step. Reads and updates
-can contend with one step for SQLite's lock. The worker also flushes the
+can contend with one step for SQLite's lock. While the reader answers a read,
+the worker waits four times as long as its last step took, up to 20 ms, before
+the next one. The worker also flushes the
 private temporary file and renames it over the previous image.
 
 A commit during the copy can restart SQLite's backup. Each completed image
@@ -95,6 +97,19 @@ The worker shares the replica and never allocates a second full image in RAM.
 The completion log gives backup calls (`steps`), elapsed time (`ms`) and
 the longest gap between loop passes during the write (`max_pause_us`).
 That gap includes other loop work and scheduling delays.
+
+Every 10 minutes the reader also logs two `loop_gap` lines, one for passes
+with an image write running (`image_write=true`) and one for all others.
+Each covers the time since the previous report:
+
+- `max_us` is the longest gap between passes. A read that arrives during it
+  waits that long, because one thread applies frames and answers reads.
+- `max_answering_us` is the part of that gap spent rendering and sending
+  replies. When the two are close, a slow read caused the gap.
+- `answers` and `answering_us` are the count and total time of all replies.
+  Their ratio is the mean cost of a read, which compares the two lines fairly:
+  the longest gap grows with the time observed, and writes run for a small
+  part of it.
 
 In one Linux run of the ignored `snapshot_peak_memory` test, a small signed
 replica padded with SQLite pages produced a 3.29 GiB image in 19.8 s.

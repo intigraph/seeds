@@ -224,8 +224,8 @@ st haul handoff --reason context   # break-glass, from inside the job
 - the plan does not fit the window (it says by how much).
 
 File overlap checking is deferred. A future warning will flag when
-another open haul touches the same files. This serves the 2026-12-17 directive that no two
-  workers take overlapping tasks.
+another open haul touches the same files. This serves the 2026-12-17
+directive that no two workers take overlapping tasks.
 
 ## Ranking and dispatch
 

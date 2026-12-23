@@ -15,7 +15,7 @@ impl QuipuBackend {
     }
 
     /// For footer counts the issue type index replaces the WorkItem index.
-    /// Both hidden kinds share a status filter and a single graph read.
+    /// All hidden kinds share a status filter and a single graph read.
     pub(super) fn indexed_subjects(
         &self,
         graph: &str,

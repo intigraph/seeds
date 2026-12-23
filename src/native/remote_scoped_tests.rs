@@ -1574,7 +1574,7 @@ fn hidden_kind_counts_match_model_without_listing_hidden_bodies() {
         ("ops", "selected", "deferred", Some("2027-01-01T00:00:00Z")),
         ("ask", "selected", "open", None),
         ("task", "selected", "open", None),
-        ("haul", "selected", "open", None),
+        ("task", "selected", "open", None),
     ] {
         let (s, _) = engine::create(
             &mut remote,
@@ -1582,7 +1582,7 @@ fn hidden_kind_counts_match_model_without_listing_hidden_bodies() {
             &CreateReq {
                 title: "Count fixture".into(),
                 issue_type: Some(kind.into()),
-                labels: vec![label.into()],
+                labels: vec![label.into(), "repo:example/project".into()],
                 default: (kind == "ask").then(|| "Continue".into()),
                 expires_at: (kind == "ask").then(|| "2027-01-01T00:00:00Z".into()),
                 status: (status != "closed").then(|| status.into()),
@@ -1603,6 +1603,16 @@ fn hidden_kind_counts_match_model_without_listing_hidden_bodies() {
         }
         created.push(s.id);
     }
+    let group = crate::haul::create(
+        &mut remote,
+        &c,
+        "Count group",
+        &created[7..],
+        &[],
+        crate::haul::Config::default().plan(),
+    )
+    .unwrap();
+    assert_eq!(crate::haul::show(&remote, &group.id).unwrap(), group);
     engine::dep_add(&mut remote, &c, &created[6], &created[7], "blocks").unwrap();
     crate::blockers::engine::gate(
         &mut remote,
@@ -1617,7 +1627,7 @@ fn hidden_kind_counts_match_model_without_listing_hidden_bodies() {
         engine::count(&remote, &Default::default(), None)
             .unwrap()
             .total,
-        1
+        2
     );
     let mut requests = Vec::new();
     for labels in [vec![], vec!["selected".into()], vec!["absent".into()]] {

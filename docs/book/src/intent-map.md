@@ -63,6 +63,9 @@ The CLI verbs cover what agents type directly: `create`, `show`, `list`,
 `comments add|list`, each with `--json` in the `bd` output shape. See
 [Reference](reference.md).
 
+[`sd haul`](verbs/haul.md) groups seeds for one context window. Its ordered
+membership is independent of both readiness and epic parentage.
+
 ## Where each intent stands
 
 | # | intent | status |

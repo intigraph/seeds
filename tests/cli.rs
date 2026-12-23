@@ -4857,7 +4857,9 @@ fn haul_commands_share_plan_and_preserve_order() {
             .unwrap()
             .to_owned()
     };
+    assert!(!sb.run(&["create", "empty", "-t", "haul"]).status.success());
     let a = make("first", "1");
+    assert!(!sb.run(&["update", &a, "-t", "haul"]).status.success());
     let b = make("second", "2");
     let c = make("third", "3");
     std::fs::write(

@@ -166,6 +166,11 @@ fn new_seed(
         ephemeral: req.ephemeral,
         ..Seed::default()
     };
+    if seed.issue_type == "haul" {
+        return Err(SdError::usage(
+            "use sd haul create to supply members and a plan",
+        ));
+    }
     if let Some(id) = &seed.unblocks {
         snap.get(id)?;
     }
@@ -3417,6 +3422,9 @@ pub fn update(
             s.workflow_run = non_empty(Some(r.trim())).map(|r| vocab::run_iri(&r));
         }
         if let Some(t) = &issue_type {
+            if (s.issue_type == "haul") != (t == "haul") {
+                return Err(SdError::usage("cannot convert to or from a haul"));
+            }
             s.issue_type = t.clone();
         }
         if let Some(id) = &req.unblocks {

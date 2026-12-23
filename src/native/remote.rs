@@ -1018,6 +1018,8 @@ impl RemoteBackend {
         Self {
             #[cfg(unix)]
             graph_sets: None,
+            #[cfg(unix)]
+            owner_pin: self.owner_pin.clone(),
             base: self.base.clone(),
             graph: self.graph.clone(),
             token: None,

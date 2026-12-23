@@ -1266,7 +1266,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
     let mut parked_total: u64 = 0;
     let mut stats_at: u64 = 0;
     let mut refusals = refusals::Refusals::default();
-    let mut refresh = snapshot::Refresh::new(0);
+    let mut refresh = snapshot::Refresh::new(origin);
     loop {
         let (now, changed) = clock.sample();
         if changed {
@@ -1293,7 +1293,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                         if let Ok(outcome) = board.apply_frame(&event, &data, now) {
                             if let Some(path) = &c.snapshot {
                                 if snapshot::ends_lineage(&outcome) {
-                                    snapshot::discard(path);
+                                    refresh.end_lineage(path);
                                 }
                             }
                             refresh.applied();

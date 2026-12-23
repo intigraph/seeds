@@ -16,10 +16,10 @@
 //! cut, and a stream that ends the lineage (rebootstrap, revoke, epoch end)
 //! deletes the image, so a restart never resumes a lineage the source ended.
 use super::*;
+use std::sync::{Arc, Mutex};
 
 /// A snapshot is refreshed at most this often, and only after frames were
-/// applied, so a restart replays at most this much of the stream. The write
-/// runs on the apply loop (measured 1.3 s for a 540 MB image).
+/// applied. The first copy after bootstrap is scheduled immediately.
 pub(super) const REFRESH_EVERY_MS: u64 = 15 * 60 * 1000;
 
 /// What `--write-snapshot` wrote.
@@ -55,14 +55,6 @@ impl Config {
             }
         }
         let board = self.bootstrap()?;
-        if let Some(path) = &self.snapshot {
-            if let Err(e) = write(&board, path) {
-                eprintln!(
-                    "sd read-stream: snapshot not written: {}",
-                    refusal_reason(&e.message)
-                );
-            }
-        }
         Ok((board, Origin::Bootstrap))
     }
 
@@ -209,19 +201,6 @@ fn path_exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-/// Write the committed replica to `path` atomically: a new private file next
-/// to it, synced, then renamed over the old image.
-pub(super) fn write(board: &StreamBoard, path: &Path) -> Result<()> {
-    let (temp, file) = create_temp(path, None)?;
-    let written = board.snapshot(&temp).and_then(|()| io(file.sync_all()));
-    drop(file);
-    let result = written.and_then(|()| io(fs::rename(&temp, path)));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
-}
-
 /// A temporary file next to `path`, unique to this process and call (never
 /// derived from the caller's name alone), created exclusively without
 /// following a symlink, and never `active`. Only the file this returns may be
@@ -274,63 +253,185 @@ pub(super) fn ends_lineage(outcome: &quipu::applier::Outcome) -> bool {
     )
 }
 
-/// The serving loop's periodic image write, when one is due. Returns whether
-/// an image was written, or `None` when none was due. A failed write is
-/// logged and is never an error: the reader keeps serving, the previous
-/// image stays in place, and the next attempt waits a full interval.
-pub(super) fn refresh_if_due(
-    board: &StreamBoard,
-    path: &Path,
-    refresh: &mut Refresh,
-    now: u64,
-) -> Option<bool> {
-    if !refresh.due(now) {
-        return None;
+/// Cancellation and rename share a gate. Neither copying nor syncing holds it,
+/// so dropping the loop never joins a worker or waits for the image to flush.
+#[derive(Default)]
+struct Gate(Mutex<bool>);
+
+impl Gate {
+    fn cancel(&self) {
+        *self.0.lock().unwrap() = true;
     }
-    let started = Instant::now();
-    let written = match write(board, path) {
-        Ok(()) => {
-            eprintln!(
-                "sd read-stream: snapshot written ms={}",
-                started.elapsed().as_millis()
-            );
-            true
+
+    fn check(&self) -> Result<std::sync::MutexGuard<'_, bool>> {
+        let guard = self.0.lock().unwrap();
+        if *guard {
+            return Err(unknown("snapshot cancelled"));
         }
-        Err(e) => {
-            eprintln!(
-                "sd read-stream: snapshot not written: {}",
-                refusal_reason(&e.message)
-            );
-            false
-        }
-    };
-    // A failed write retries at the next interval, not every pass.
-    refresh.written(now);
-    Some(written)
+        Ok(guard)
+    }
 }
 
-/// The periodic refresh: due when frames were applied since the last image
-/// and the interval has passed.
+struct Temporary {
+    path: PathBuf,
+    published: bool,
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct Running {
+    gate: Arc<Gate>,
+    worker: thread::JoinHandle<(usize, Result<()>)>,
+    started: Instant,
+    longest: Duration,
+    previous: Instant,
+}
+
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        if let Some(job) = &self.running {
+            job.gate.cancel();
+        }
+    }
+}
+
 pub(super) struct Refresh {
     at: u64,
     dirty: bool,
+    initial: bool,
+    ended: bool,
+    running: Option<Running>,
+    #[cfg(test)]
+    pub(super) step_hook: Option<Box<dyn Fn(usize) + Send>>,
 }
 
 impl Refresh {
-    pub(super) fn new(now: u64) -> Self {
+    pub(super) fn new(origin: Origin) -> Self {
         Self {
-            at: now,
+            initial: matches!(origin, Origin::Bootstrap),
+            at: 0,
             dirty: false,
+            ended: false,
+            running: None,
+            #[cfg(test)]
+            step_hook: None,
         }
     }
     pub(super) fn applied(&mut self) {
         self.dirty = true;
     }
     pub(super) fn due(&self, now: u64) -> bool {
-        self.dirty && now.saturating_sub(self.at) >= REFRESH_EVERY_MS
+        !self.ended
+            && self.running.is_none()
+            && (self.initial || (self.dirty && now.saturating_sub(self.at) >= REFRESH_EVERY_MS))
     }
-    pub(super) fn written(&mut self, now: u64) {
-        self.at = now;
-        self.dirty = false;
+    pub(super) fn end_lineage(&mut self, path: &Path) {
+        self.ended = true;
+        if let Some(job) = &self.running {
+            job.gate.cancel();
+        }
+        discard(path);
     }
+
+    fn start(&mut self, board: &StreamBoard, path: &Path, started: Instant) -> Result<()> {
+        let source = board.image_source()?;
+        let path = path.to_owned();
+        let gate = Arc::new(Gate::default());
+        let cancel = gate.clone();
+        #[cfg(test)]
+        let hook = self.step_hook.take();
+        let worker = io(thread::Builder::new()
+            .name("snapshot".into())
+            .spawn(move || {
+                let mut steps = 0;
+                let result = (|| {
+                    let (temp, file) = create_temp(&path, None)?;
+                    let mut temp = Temporary {
+                        path: temp,
+                        published: false,
+                    };
+                    source.write_steps(&temp.path, || {
+                        #[cfg(test)]
+                        if let Some(hook) = &hook {
+                            hook(steps);
+                        }
+                        drop(cancel.check()?);
+                        steps += 1;
+                        Ok(())
+                    })?;
+                    drop(cancel.check()?);
+                    io(file.sync_all())?;
+                    drop(file);
+                    let _publish = cancel.check()?;
+                    io(fs::rename(&temp.path, &path))?;
+                    temp.published = true;
+                    Ok(())
+                })();
+                (steps, result)
+            }))?;
+        self.running = Some(Running {
+            gate,
+            worker,
+            started,
+            previous: started,
+            longest: Duration::ZERO,
+        });
+        Ok(())
+    }
+}
+
+/// Called once per pass. Only reap finished workers. Keep frames arriving
+/// during a write dirty for the next interval, including after failure.
+pub(super) fn refresh_if_due(
+    board: &StreamBoard,
+    path: &Path,
+    refresh: &mut Refresh,
+    now: u64,
+) -> Option<bool> {
+    let pass = Instant::now();
+    if let Some(job) = &mut refresh.running {
+        job.longest = job.longest.max(pass.duration_since(job.previous));
+        job.previous = pass;
+    }
+    let (started, steps, longest, result) = if refresh
+        .running
+        .as_ref()
+        .is_some_and(|job| job.worker.is_finished())
+    {
+        let job = refresh.running.take().unwrap();
+        let (steps, result) = job
+            .worker
+            .join()
+            .unwrap_or_else(|_| (0, Err(unknown("snapshot worker stopped"))));
+        (job.started, steps, job.longest, result)
+    } else if refresh.due(now) {
+        refresh.initial = false;
+        refresh.dirty = false;
+        match refresh.start(board, path, pass) {
+            Ok(()) => {
+                refresh.running.as_mut().unwrap().longest = pass.elapsed();
+                return None;
+            }
+            Err(e) => (pass, 0, Duration::ZERO, Err(e)),
+        }
+    } else {
+        return None;
+    };
+    refresh.at = now;
+    let status = match &result {
+        Ok(()) => "written".to_owned(),
+        Err(e) => format!("not written: {}", refusal_reason(&e.message)),
+    };
+    eprintln!(
+        "sd read-stream: snapshot {status} steps={steps} ms={} max_pause_us={}",
+        started.elapsed().as_millis(),
+        longest.max(pass.elapsed()).as_micros()
+    );
+    Some(result.is_ok())
 }

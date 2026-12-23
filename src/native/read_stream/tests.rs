@@ -389,13 +389,15 @@ fn large_signed_replica_read_latency() {
         ("ready", "text", "renewed"),
         ("ready", "json", "invalidated"),
         ("ready", "json", "repeated"),
+        ("ready", "json", "preselected"),
+        ("ready", "json", "repeated"),
     ] {
         // Make ready the first read after a real incremental transaction.
-        if state == "invalidated" {
+        if matches!(state, "invalidated" | "preselected") {
             let change = Datum {
                 entity: parent,
                 attribute: label,
-                value: QValue::Str("qualification-update".into()),
+                value: QValue::Str(format!("qualification-{state}")),
                 valid_from: context().now,
                 valid_to: None,
                 op: Op::Assert,
@@ -406,9 +408,23 @@ fn large_signed_replica_read_latency() {
                 .unwrap();
         }
         // The periodic probe runs across proof renewals even on a quiet board.
-        if matches!(state, "renewed" | "invalidated") {
+        if matches!(state, "renewed" | "invalidated" | "preselected") {
             now += super::CHALLENGE_INTERVAL_MS;
             f.prove(u8::try_from(f.challenge_calls + 1).unwrap(), now - 1);
+        }
+        // The open and blocker queries are outside the selection spans.
+        // Isolate them after a second write without warming entity facts.
+        if state == "preselected" {
+            let (ids, _, _) = f
+                .board
+                .read(now, 5000, |backend, _| {
+                    let started = Instant::now();
+                    let ids = backend.ready_ids(None)?;
+                    eprintln!("ready ids only: {} ms", started.elapsed().as_millis());
+                    Ok(ids)
+                })
+                .unwrap();
+            assert_eq!(ids, f.source.ready_ids(None).unwrap());
         }
         let args = ["sd", "--format", format, command, "--limit", "5"];
         let mut request = f.request(&args);

@@ -22,6 +22,7 @@ struct Fixture {
     board: StreamBoard,
     source: QuipuBackend,
     session: Session,
+    identity: Arc<SigningIdentity>,
     challenge_calls: u64,
     id: String,
 }
@@ -115,8 +116,13 @@ impl Fixture {
         let config = Config::load(&config_path, &cfg).unwrap();
         let mut board = config.bootstrap().unwrap();
         let req = board.stream_request().unwrap();
-        let (session, open) =
-            Session::open(source.store(), &req, "fixture-session".into(), identity).unwrap();
+        let (session, open) = Session::open(
+            source.store(),
+            &req,
+            "fixture-session".into(),
+            identity.clone(),
+        )
+        .unwrap();
         board.apply_frame(open.event, &open.data, 1).unwrap();
         Self {
             _dir: dir,
@@ -126,6 +132,7 @@ impl Fixture {
             board,
             source,
             session,
+            identity,
             challenge_calls: 0,
             id,
         }
@@ -2118,6 +2125,14 @@ fn a_restart_resumes_the_snapshot_and_falls_back_to_the_pinned_bootstrap() {
     fx.config.snapshot = Some(path.clone());
     let start = |c: &Config| {
         let (board, origin) = c.startup_board().unwrap();
+        if let (snapshot::Origin::Bootstrap, Some(path)) = (&origin, &c.snapshot) {
+            assert!(finish_refresh(
+                &board,
+                path,
+                &mut snapshot::Refresh::new(snapshot::Origin::Bootstrap),
+                0
+            ));
+        }
         (board.applied_source_tx(), origin)
     };
     let pinned = fx.board.applied_source_tx();
@@ -2423,8 +2438,18 @@ fn a_failed_offline_write_publishes_nothing_and_removes_only_its_temp() {
     intact("success");
     let board = live.bootstrap().unwrap();
     let serving = dir.join("serving.snapshot");
-    snapshot::write(&board, &serving).unwrap();
-    snapshot::write(&board, &serving).unwrap();
+    assert!(finish_refresh(
+        &board,
+        &serving,
+        &mut snapshot::Refresh::new(snapshot::Origin::Bootstrap),
+        0
+    ));
+    assert!(finish_refresh(
+        &board,
+        &serving,
+        &mut snapshot::Refresh::new(snapshot::Origin::Bootstrap),
+        0
+    ));
     intact("serving write");
 }
 
@@ -2542,7 +2567,7 @@ fn a_snapshot_path_must_be_absolute_in_a_private_directory() {
 
 #[test]
 fn snapshot_refresh_waits_for_applied_frames_and_the_interval() {
-    let mut refresh = snapshot::Refresh::new(0);
+    let mut refresh = snapshot::Refresh::new(snapshot::Origin::Snapshot);
     assert!(
         !refresh.due(snapshot::REFRESH_EVERY_MS * 2),
         "nothing applied"
@@ -2550,7 +2575,13 @@ fn snapshot_refresh_waits_for_applied_frames_and_the_interval() {
     refresh.applied();
     assert!(!refresh.due(snapshot::REFRESH_EVERY_MS - 1));
     assert!(refresh.due(snapshot::REFRESH_EVERY_MS));
-    refresh.written(snapshot::REFRESH_EVERY_MS);
+    let f = Fixture::new();
+    assert!(finish_refresh(
+        &f.board,
+        &f._dir.path().join("image"),
+        &mut refresh,
+        snapshot::REFRESH_EVERY_MS
+    ));
     assert!(
         !refresh.due(snapshot::REFRESH_EVERY_MS * 3),
         "clean after a write"
@@ -2568,7 +2599,7 @@ fn a_failed_snapshot_write_is_not_fatal_to_the_serving_loop_or_startup() {
     let path = dir.join("replica.snapshot");
     fs::create_dir(&path).unwrap();
     let kept = sentinel(&path.join("kept"));
-    let mut refresh = snapshot::Refresh::new(0);
+    let mut refresh = snapshot::Refresh::new(snapshot::Origin::Snapshot);
     assert_eq!(
         snapshot::refresh_if_due(&fx.board, &path, &mut refresh, every),
         None,
@@ -2576,7 +2607,7 @@ fn a_failed_snapshot_write_is_not_fatal_to_the_serving_loop_or_startup() {
     );
     refresh.applied();
     assert_eq!(
-        snapshot::refresh_if_due(&fx.board, &path, &mut refresh, every),
+        Some(finish_refresh(&fx.board, &path, &mut refresh, every)),
         Some(false)
     );
     // The loop goes on: the board still holds its cursor, nothing at the path
@@ -2595,7 +2626,7 @@ fn a_failed_snapshot_write_is_not_fatal_to_the_serving_loop_or_startup() {
     // Once the path is writable again, the next due write lands and resumes.
     fs::remove_dir_all(&path).unwrap();
     assert_eq!(
-        snapshot::refresh_if_due(&fx.board, &path, &mut refresh, every * 2),
+        Some(finish_refresh(&fx.board, &path, &mut refresh, every * 2)),
         Some(true)
     );
     let tx = fx.board.applied_source_tx().unwrap();
@@ -2609,6 +2640,12 @@ fn a_failed_snapshot_write_is_not_fatal_to_the_serving_loop_or_startup() {
     assert!(matches!(origin, snapshot::Origin::Bootstrap));
     assert_eq!(board.applied_source_tx(), Some(tx));
     assert!(fs::symlink_metadata(&blocked).unwrap().is_dir());
+    assert!(!finish_refresh(
+        &board,
+        &blocked,
+        &mut snapshot::Refresh::new(origin),
+        0
+    ));
     no_temps(&dir, "failed startup write");
 }
 
@@ -3224,4 +3261,167 @@ fn a_client_refuses_a_strict_reply_from_a_mismatched_or_legacy_reader() {
             .replacen(quipu::rdf_terms_v2::CONTRACT, "quipu.query/rdf-terms-v3", 1);
     assert!(query_terms::validate(&renamed).is_err());
     query_terms::validate(&strict.result.stdout).unwrap();
+}
+
+fn finish_refresh(
+    board: &StreamBoard,
+    path: &Path,
+    refresh: &mut snapshot::Refresh,
+    now: u64,
+) -> bool {
+    let started = Instant::now();
+    loop {
+        if let Some(result) = snapshot::refresh_if_due(board, path, refresh, now) {
+            return result;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn update_during_copy(f: &mut Fixture, nonce: u8) {
+    engine::update(
+        &mut f.source,
+        &context(),
+        std::slice::from_ref(&f.id),
+        &UpdateReq {
+            title: Some(format!("update {nonce}")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    f.prove(nonce, u64::from(nonce) * 10);
+}
+
+fn pause_steps(
+    refresh: &mut snapshot::Refresh,
+    count: usize,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, waiting) = mpsc::channel();
+    let (resume, gate) = mpsc::channel();
+    refresh.step_hook = Some(Box::new(move |step| {
+        if (1..=count).contains(&step) {
+            entered.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    }));
+    (waiting, resume)
+}
+
+#[test]
+fn slow_snapshot_does_not_pause_reads() {
+    let mut f = Fixture::new();
+    let path = f._dir.path().join("slow.snapshot");
+    f.config.snapshot = Some(path.clone());
+    let (_, origin) = f.config.startup_board().unwrap();
+    assert!(!path.exists());
+    let mut refresh = snapshot::Refresh::new(origin);
+    let (waiting, resume) = pause_steps(&mut refresh, 1);
+    let started = Instant::now();
+    snapshot::refresh_if_due(&f.board, &path, &mut refresh, 0);
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "pause {:?}",
+        started.elapsed()
+    );
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let slow = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(600));
+        resume.send(()).unwrap();
+    });
+    update_during_copy(&mut f, 2);
+    let tx = f.board.applied_source_tx().unwrap();
+    refresh.applied();
+    let mut longest = Duration::ZERO;
+    for _ in 0..5 {
+        let pass = Instant::now();
+        assert!(!refresh.due(snapshot::REFRESH_EVERY_MS));
+        snapshot::refresh_if_due(&f.board, &path, &mut refresh, 1);
+        let (title, _, _) = f
+            .board
+            .read(22, 5000, |b, _| {
+                Ok(b.snapshot(None)?.seeds[&f.id].title.clone())
+            })
+            .unwrap();
+        assert_eq!(title, "update 2");
+        longest = longest.max(pass.elapsed());
+    }
+    assert!(longest < Duration::from_millis(250), "pause {longest:?}");
+    assert!(!path.exists());
+    slow.join().unwrap();
+    assert!(finish_refresh(&f.board, &path, &mut refresh, 2));
+    assert!(refresh.due(2 + snapshot::REFRESH_EVERY_MS));
+    f.board = f.config.resume(&path).unwrap();
+    assert_eq!(f.board.applied_source_tx(), Some(tx));
+    let (session, open) = Session::open(
+        f.source.store(),
+        &f.board.stream_request().unwrap(),
+        "restart".into(),
+        f.identity.clone(),
+    )
+    .unwrap();
+    f.session = session;
+    f.board.apply_frame(open.event, &open.data, 30).unwrap();
+    f.prove(3, 31);
+    let (title, _, _) = f
+        .board
+        .read(33, 5000, |b, _| {
+            Ok(b.snapshot(None)?.seeds[&f.id].title.clone())
+        })
+        .unwrap();
+    assert_eq!(title, "update 2");
+}
+
+#[test]
+fn snapshot_restart_limit_preserves_previous_image() {
+    let mut f = Fixture::new();
+    let dir = staging(&f);
+    let path = dir.join("image");
+    let kept = sentinel(&path);
+    let mut refresh = snapshot::Refresh::new(snapshot::Origin::Snapshot);
+    refresh.applied();
+    let (waiting, resume) = pause_steps(&mut refresh, 3);
+    let now = snapshot::REFRESH_EVERY_MS;
+    snapshot::refresh_if_due(&f.board, &path, &mut refresh, now);
+    for nonce in 2..=4 {
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        update_during_copy(&mut f, nonce);
+        resume.send(()).unwrap();
+    }
+    assert!(!finish_refresh(&f.board, &path, &mut refresh, now));
+    assert_eq!(fs::read(path).unwrap(), kept);
+    no_temps(&dir, "restart limit");
+}
+
+#[test]
+fn snapshot_shutdown_and_lineage_end_cancel_without_waiting() {
+    let f = Fixture::new();
+    let dir = staging(&f);
+    let path = dir.join("image");
+    for end in [false, true] {
+        let kept = sentinel(&path);
+        let mut refresh = snapshot::Refresh::new(snapshot::Origin::Bootstrap);
+        let (waiting, resume) = pause_steps(&mut refresh, 1);
+        snapshot::refresh_if_due(&f.board, &path, &mut refresh, 0);
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let started = Instant::now();
+        if end {
+            refresh.end_lineage(&path);
+            refresh.applied();
+            assert!(!refresh.due(snapshot::REFRESH_EVERY_MS));
+        }
+        drop(refresh);
+        assert!(started.elapsed() < Duration::from_millis(250));
+        resume.send(()).unwrap();
+        while fs::read_dir(&dir).unwrap().count() > usize::from(!end) {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+        if end {
+            assert!(!path.exists());
+        } else {
+            assert_eq!(fs::read(&path).unwrap(), kept);
+        }
+        no_temps(&dir, "cancelled");
+    }
 }

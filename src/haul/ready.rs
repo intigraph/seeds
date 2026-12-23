@@ -52,6 +52,21 @@ pub(crate) fn bind(
                 }
             }
         }
+        // Readiness cannot vouch for members it excludes, and a short list can
+        // still be a valid prefix: compare with the stored edges themselves.
+        let hydrated: BTreeSet<_> = members
+            .iter()
+            .flat_map(|(id, group)| {
+                group
+                    .iter()
+                    .map(|s| (crate::vocab::item_iri(&s.id), (*id).clone()))
+            })
+            .collect();
+        if hydrated != b.haul_member_edges(&ready)? {
+            return Err(SdError::conflict(
+                "haul membership is incomplete or changed during ready read",
+            ));
+        }
         for s in &candidates {
             for id in &s.in_haul {
                 if members.contains_key(id) && deps.get(&s.id)? != s {

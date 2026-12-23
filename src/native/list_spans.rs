@@ -13,7 +13,7 @@ pub(super) use backend_phases::observe as observe_backend;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -272,6 +272,9 @@ impl Backend for Measured<'_> {
     }
     fn snapshot_dependents(&self, ids: &[String]) -> Result<Snapshot> {
         self.span.query(|| self.inner.snapshot_dependents(ids))
+    }
+    fn haul_member_edges(&self, hauls: &[String]) -> Result<BTreeSet<(String, String)>> {
+        self.span.query(|| self.inner.haul_member_edges(hauls))
     }
     fn hidden_kind_count(&self, req: &crate::engine::HiddenKindReq) -> Result<Option<usize>> {
         self.span.query(|| self.inner.hidden_kind_count(req))

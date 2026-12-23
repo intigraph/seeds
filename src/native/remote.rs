@@ -3861,6 +3861,43 @@ impl Backend for RemoteBackend {
         self.snapshot_of(&subjects)
     }
 
+    fn haul_member_edges(&self, hauls: &[String]) -> Result<BTreeSet<(String, String)>> {
+        let mut edges = BTreeSet::new();
+        for chunk in hauls.chunks(SUBJECTS_PER_READ) {
+            let branches: Vec<String> = chunk
+                .iter()
+                .map(|id| {
+                    format!(
+                        "{{ GRAPH <{}> {{ ?s <{}> <{}> }} BIND(\"{}\" AS ?haul) }}",
+                        self.graph,
+                        term::in_haul(),
+                        vocab::item_iri(id),
+                        escape_literal(id)
+                    )
+                })
+                .collect();
+            let (rows, truncated) = self.select_marked(
+                &format!(
+                    "SELECT ?s ?haul WHERE {{ {} }} LIMIT {ROW_CAP}",
+                    branches.join(" UNION ")
+                ),
+                None,
+            )?;
+            if truncated || rows.len() >= ROW_CAP {
+                return Err(SdError::failed(
+                    "quipu truncated haul membership; refusing a partial view",
+                ));
+            }
+            for mut row in rows {
+                match (row.remove("s"), row.remove("haul")) {
+                    (Some(Obj::Iri(s)), Some(Obj::Str(id))) => edges.insert((s, id)),
+                    _ => return Err(SdError::failed("quipu returned a malformed haul member")),
+                };
+            }
+        }
+        Ok(edges)
+    }
+
     fn subjects_of_id(&self, id: &str) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for graph in self.both_graphs() {

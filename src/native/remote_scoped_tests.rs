@@ -1587,6 +1587,30 @@ fn haul_lifecycle_round_trips_on_remote_store() {
         crate::haul::Config::default().plan(),
     )
     .unwrap();
+    let (page, bound) = {
+        let mut pinned = RemoteBackend::connect(
+            &server.base,
+            "https://example.invalid/haul",
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        pinned.pin_haul_reads(None).unwrap();
+        let edges = pinned
+            .haul_member_edges(std::slice::from_ref(&group.id))
+            .unwrap();
+        let expected = ids
+            .iter()
+            .map(|id| (crate::vocab::item_iri(id), group.id.clone()))
+            .collect();
+        assert_eq!(edges, expected);
+        engine::ready_hauls(&pinned, &c, &Default::default(), None).unwrap()
+    };
+    assert_eq!(page.issues.len(), 1);
+    assert_eq!(page.issues[0].id, group.id);
+    let listed: Vec<_> = bound[&group.id].iter().map(|s| s.id.clone()).collect();
+    assert_eq!(listed, ids);
     use crate::haul::{finish, start, Finish, State};
     let running = start(&mut remote, &c, &group.id, "runner").unwrap();
     assert_eq!(crate::haul::show(&remote, &group.id).unwrap(), running);

@@ -612,6 +612,7 @@ fn ready_hauls_refuse_incomplete_or_inconsistent_reads() {
         Unavailable,
         Stale,
         Slot,
+        Unproven,
     }
     struct Scoped<'a> {
         board: &'a QuipuBackend,
@@ -663,6 +664,15 @@ fn ready_hauls_refuse_incomplete_or_inconsistent_reads() {
             }
             Ok(snap)
         }
+        fn haul_member_edges(
+            &self,
+            ids: &[String],
+        ) -> Result<std::collections::BTreeSet<(String, String)>> {
+            if matches!(self.fault, Fault::Unproven) {
+                return Err(SdError::failed("membership proof unavailable"));
+            }
+            self.board.haul_member_edges(ids)
+        }
         fn ready_ids(&self, at: Option<u64>) -> Result<Vec<String>> {
             self.board.ready_ids(at)
         }
@@ -705,7 +715,35 @@ fn ready_hauls_refuse_incomplete_or_inconsistent_reads() {
         Fault::Unavailable,
         Fault::Stale,
         Fault::Slot,
+        Fault::Unproven,
     ] {
         assert!(read(fault).is_err());
+    }
+
+    // A blocked tail is no ready candidate, so only the stored edges can show
+    // that a truncated read left a valid-looking prefix behind.
+    for size in [2, 3] {
+        let (mut b, c, ids) = members(&["a", "a", "a", "a"]);
+        let (outside, tail) = (&ids[size], &ids[size - 1]);
+        let group = haul::create(&mut b, &c, "Group", &ids[..size], &[], plan()).unwrap();
+        engine::dep_add(&mut b, &c, tail, outside, "blocks").unwrap();
+        let read = |fault| {
+            let board = Scoped {
+                board: &b,
+                group: &group.id,
+                tail,
+                fault,
+            };
+            engine::ready_hauls(&board, &c, &Default::default(), None)
+        };
+        let (page, bound) = read(Fault::None).unwrap();
+        assert!(bound.is_empty());
+        let rows: Vec<_> = page.issues.iter().map(|s| &s.id).collect();
+        assert_eq!(rows, ids[size..].iter().collect::<Vec<_>>());
+        let err = read(Fault::Truncated).unwrap_err();
+        assert!(
+            err.to_string().contains("membership is incomplete"),
+            "{size}: {err}"
+        );
     }
 }

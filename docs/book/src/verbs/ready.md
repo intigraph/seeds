@@ -106,6 +106,7 @@ requested assignee, label and parent scope. A haul counts as one row and
 a page never splits its members.
 
 The view needs consistent, indexed reads. Missing references, conflicting
-positions or truncated backend results fail the read. Remote reads require
-a transaction pin. Consumers should recheck the haul and ordered member
-revisions before acting. Listing work never creates or starts a haul.
+positions or truncated backend results fail the read, including when a
+blocked member is the one missing. Remote reads require a transaction pin.
+Consumers should recheck the haul and ordered member revisions before
+acting. Listing work never creates or starts a haul.

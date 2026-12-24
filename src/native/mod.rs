@@ -31,6 +31,7 @@ mod replica;
 mod result;
 mod retained_history_cli;
 mod show;
+mod spend;
 pub mod store;
 pub mod stream_projection;
 #[cfg(test)]
@@ -402,7 +403,7 @@ fn config_pairs(cfg: &Resolved) -> Vec<(&'static str, Json)> {
         p.as_ref()
             .map_or(Json::Null, |p| Json::String(p.display().to_string()))
     };
-    vec![
+    let mut pairs = vec![
         (
             "comments.warn_count",
             serde_json::json!(cfg.comment_warn_count),
@@ -456,7 +457,16 @@ fn config_pairs(cfg: &Resolved) -> Vec<(&'static str, Json)> {
         ),
         ("pendant.dir", path(&cfg.pendant)),
         ("sync.remote", serde_json::json!(cfg.sync_remote)),
-    ]
+    ];
+    // Listed only when on, so an unconfigured project's output is unchanged.
+    if let Some(spend) = &cfg.spend {
+        pairs.extend([
+            ("spend.query", serde_json::json!(spend.query)),
+            ("spend.item_param", serde_json::json!(spend.item_param)),
+            ("spend.timeout_ms", serde_json::json!(spend.timeout_ms)),
+        ]);
+    }
+    pairs
 }
 
 /// `sd config`: read-only over the resolved layers. Writing is not built: a
@@ -1464,6 +1474,7 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
         }
         _ => o?,
     };
+    let o = spend::decorate(cli, cfg, o);
     Ok(with_notes(o, note.into_iter().collect()))
 }
 

@@ -54,6 +54,22 @@ const SEED_KEYS: &[&str] = &[
 ];
 const EDGE_KEYS: &[&str] = &["dependency_type", "id", "priority", "status", "title"];
 const COMMENT_KEYS: &[&str] = &["author", "created_at", "id", "issue_id", "text"];
+/// The `spend` object of a show row when `[spend] query` is set: every key is
+/// always present, and null when it is not known.
+const SPEND_KEYS: &[&str] = &[
+    "attributed_requests",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "detail",
+    "input_tokens",
+    "output_tokens",
+    "query",
+    "reason",
+    "status",
+    "unattributed_requests",
+    "window_end",
+    "window_start",
+];
 /// One `sd dupes` row (aegis-8dda.12). `duplicate_of_title` and
 /// `duplicate_of_status` are null when the target is unreadable, never absent.
 const DUPE_PAIR_KEYS: &[&str] = &[
@@ -411,6 +427,23 @@ fn real_output_conforms_to_the_published_schemas() {
     for row in st.json(&["show", &a, "--all-comments"]).as_array().unwrap() {
         check(row, "issue-details");
     }
+    // `[spend]` adds one object to a show row, and nothing when it is unset.
+    let plain = st.json(&["show", &a]);
+    assert!(plain[0].get("spend").is_none());
+    let config = st.dir.join("cfg/seeds");
+    std::fs::create_dir_all(&config).unwrap();
+    let config = config.join("config.toml");
+    std::fs::write(&config, "[spend]\nquery = \"example_item_spend\"\n").unwrap();
+    let mut shown = st.json(&["show", &a]);
+    check(&shown[0], "issue-details");
+    assert_eq!(keys(&shown[0]["spend"]), set(SPEND_KEYS));
+    assert_eq!(shown[0]["spend"]["status"], "unavailable");
+    assert_eq!(shown[0]["spend"]["reason"], "no_server");
+    shown[0]["spend"]["status"] = "estimated".into();
+    assert!(conforms(&shown[0], &schema("issue-details"), "spend").is_err());
+    shown[0].as_object_mut().unwrap().remove("spend");
+    assert_eq!(shown, plain, "spend changes no other key");
+    std::fs::remove_file(config).unwrap();
     for row in st.json(&["list"])["issues"].as_array().unwrap() {
         check(row, "issue-with-counts");
     }

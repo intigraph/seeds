@@ -2707,3 +2707,82 @@ fn project_migration_interrupted_stage_never_changes_live_routing_or_legacy_byte
         assert!(!d.join(".quipu/project").exists());
     }
 }
+
+#[test]
+fn show_reads_spend_from_a_stored_query_only_when_configured() {
+    let mut env = Env::new("spend");
+    let Some(url) = env.start_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER to a quipu-server binary to run this");
+        return;
+    };
+    let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+    let work = env.dir("work");
+    let remote = [("SEEDS_QUIPU_URL", url.as_str())];
+    let id = env.ok(&work, &["create", "Measured work", "--silent"], &remote);
+    let id = id.trim();
+    let plain_text = env.ok(&work, &["show", id], &remote);
+    let plain_json = env.ok(&work, &["show", id, "--json"], &remote);
+
+    // The query answers only for an IRI the server holds, so numbers prove
+    // that `sd` sent the item's full IRI.
+    let loaded = http_post(
+        port,
+        "/queries",
+        "application/json",
+        &serde_json::json!({
+            "action": "load", "name": "example_item_spend",
+            "description": "A fixed spend answer for any stored item",
+            "params": [{"name": "item", "required": true, "description": "Full item IRI"}],
+            "template": "SELECT ?row_kind ?input_tokens ?output_tokens ?attributed_requests \
+                ?unattributed_requests_in_same_sources ?window_start ?window_end ?status \
+                WHERE { GRAPH ?g { <{item}> a ?type } VALUES (?row_kind ?input_tokens \
+                ?output_tokens ?attributed_requests ?unattributed_requests_in_same_sources \
+                ?window_start ?window_end ?status) { (\"summary\" 120 30 4 1 \
+                \"2026-01-01T00:00:00Z\" \"2026-01-02T00:00:00Z\" \"partial\") } } LIMIT 10",
+        })
+        .to_string(),
+    );
+    assert!(loaded.contains("\"loaded\""), "{loaded}");
+    let config = env.root.join("home/.config/seeds");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[spend]\nquery = \"example_item_spend\"\nitem_param = \"item\"\n",
+    )
+    .unwrap();
+    let text = env.ok(&work, &["show", id], &remote);
+    let line = text
+        .strip_prefix(plain_text.trim_end())
+        .expect("the rest of the output is unchanged")
+        .trim();
+    let mut rows: Value =
+        serde_json::from_str(&env.ok(&work, &["show", id, "--json"], &remote)).unwrap();
+    let spend = rows[0].as_object_mut().unwrap().remove("spend").unwrap();
+    assert_eq!(rows, serde_json::from_str::<Value>(&plain_json).unwrap());
+
+    // Older supported servers do not say whether an answer is whole.
+    let raw = http_post(
+        port,
+        "/ask",
+        "application/json",
+        &serde_json::json!({"name": "example_item_spend",
+            "params": {"item": seeds::vocab::item_iri(id)}})
+        .to_string(),
+    );
+    let raw: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(raw["count"], 1, "{raw}");
+    if raw["truncated"] == false {
+        assert_eq!(
+            line,
+            "Spend: 120 input, 30 output, unknown cache-read, unknown cache-write tokens \
+             (partial; 4 requests attributed, 1 unattributed in the same sources; \
+             window 2026-01-01T00:00:00Z to 2026-01-02T00:00:00Z)"
+        );
+        assert_eq!(spend["status"], "partial");
+        assert_eq!(spend["input_tokens"], 120);
+    } else {
+        assert!(line.starts_with("Spend: unavailable ("), "{line}");
+        assert_eq!(spend["reason"], "incomplete");
+        assert!(spend["input_tokens"].is_null());
+    }
+}

@@ -8,6 +8,10 @@ use ureq::rustls::{
 };
 
 pub(super) fn agent(ca_file: Option<&Path>, pin: Option<&str>) -> Result<ureq::Agent> {
+    Ok(builder(ca_file, pin)?.build())
+}
+
+pub(super) fn builder(ca_file: Option<&Path>, pin: Option<&str>) -> Result<ureq::AgentBuilder> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(120));
@@ -37,7 +41,7 @@ pub(super) fn agent(ca_file: Option<&Path>, pin: Option<&str>) -> Result<ureq::A
     } else if pin.is_some() {
         return Err(SdError::refused("ca_sha256 requires ca_file"));
     }
-    Ok(builder.build())
+    Ok(builder)
 }
 
 #[cfg(test)]

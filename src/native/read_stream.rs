@@ -1445,7 +1445,12 @@ fn serve(cfg: &Resolved, c: &Config, recheck: u64, stopped: impl Fn() -> bool) -
         let mut dropped = false;
         let mut applied = false;
         let mut moved = None;
-        if let Some(stream) = incoming.as_ref() {
+        let mut proved = false;
+        // A running image copy starts over at every commit: leave frames
+        // queued for it, bounded (snapshot::HOLD_MS) and never at a read's
+        // expense.
+        let held = refresh.holds_frames(has_headroom(&board, now) && parked.is_empty());
+        if let Some(stream) = incoming.as_ref().filter(|_| !held) {
             for _ in 0..64 {
                 match stream.try_recv() {
                     Ok(Ok((event, data, received))) => {
@@ -1457,6 +1462,7 @@ fn serve(cfg: &Resolved, c: &Config, recheck: u64, stopped: impl Fn() -> bool) -
                             }
                             refresh.applied();
                             if let quipu::applier::Outcome::ProofAccepted { t_send_ms } = outcome {
+                                proved = true;
                                 if let Some(elapsed) = received.checked_duration_since(clock.origin)
                                 {
                                     refusals.freshness.proof(t_send_ms, spans::millis(elapsed));
@@ -1583,7 +1589,9 @@ fn serve(cfg: &Resolved, c: &Config, recheck: u64, stopped: impl Fn() -> bool) -
         }
         pauses.pass(Instant::now(), refresh.writing());
         if let Some(path) = c.snapshot.as_ref() {
-            snapshot::refresh_if_due(&board, path, &mut refresh, now);
+            if refresh.may_start(proved, has_headroom(&board, now)) {
+                snapshot::refresh_if_due(&board, path, &mut refresh, now);
+            }
         }
         if now.saturating_sub(stats_at) >= STATS_EVERY_MS {
             stats_at = now;

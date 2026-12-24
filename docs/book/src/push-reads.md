@@ -79,11 +79,32 @@ Those pages count towards the reader's cgroup memory limit. Left in the cache,
 an image larger than the room left under `MemoryHigh` stalls the copy while it
 holds the lock, and every read waits with it.
 
-A commit during the copy can restart SQLite's backup. Each completed image
-contains the facts and cursor of one committed state. After two restarts,
+Every commit to the replica during the copy restarts SQLite's backup from
+its first page. The replica is an in-memory database, and such a pager has no
+file to write its committed pages through, so the backup cannot update the
+pages it has already copied (`sqlite3PagerCommitPhaseOne` restarts every
+backup of the pager instead). Each source transaction is two commits on the
+replica: its records, then the coverage frame that follows them. Reads,
+challenges and a proof that does not move the watermark commit nothing. On a
+busy board, a copy that takes longer than the gap between two source
+transactions therefore never finished.
+
+So while a copy runs, the serving loop leaves arriving frames queued in the
+stream instead of applying them: for at most 2 seconds from the start of the
+copy, and only while reads keep their full headroom and none is parked. A
+read is never made to wait for the copy: as soon as the replica's freshness
+bound would leave a read short of headroom, the frames are applied and the
+copy starts over. A due copy starts just after a proof is applied, so the
+hold has the most headroom to give it. Without a proof (the first image after
+bootstrap, or a stale replica) it starts at once and nothing is held. A copy
+that needs longer than the hold can still be restarted by the commits after
+it.
+
+Each completed image contains the facts and cursor of one committed state.
+The image format does not change. After two restarts,
 a third restart or exhaustion of a three-pass page budget abandons the
-attempt. A busy source also has a retry limit. Sustained updates can therefore
-leave the image older than 15 minutes. A failed attempt logs `snapshot not
+attempt. A busy source also has a retry limit. When a copy needs longer than
+the hold, sustained updates can still leave the image older than 15 minutes. A failed attempt logs `snapshot not
 written`, removes its own temporary file and keeps the previous image.
 After a restart limit the reader retries after 1, 2, 4, 8 and then 15 minutes
 until a write succeeds and resets the delay. Other failures wait 15 minutes.

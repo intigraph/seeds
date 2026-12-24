@@ -4123,3 +4123,210 @@ fn snapshot_read_contention() {
 
 #[path = "tests/owner.rs"]
 mod owner;
+
+/// What starts an image copy over: only a commit to the in-memory replica,
+/// which each source transaction makes twice (its records, then the coverage
+/// that moves the watermark). Reads, challenges and a proof that leaves the
+/// watermark where it is commit nothing.
+#[test]
+fn snapshot_restart_causes() {
+    let mut f = Fixture::new();
+    f.prove(2, 20);
+    f.board.image_source().unwrap().pad_for_measurement(4);
+    f.prove(3, 30);
+    let dir = f._dir.path().to_owned();
+    let mut n = 0;
+    let mut restarts = |f: &mut Fixture, act: &mut dyn FnMut(&mut Fixture)| {
+        n += 1;
+        let source = f.board.image_source().unwrap();
+        source.restarted_by(&dir.join(format!("probe{n}")), || act(f))
+    };
+    assert!(!restarts(&mut f, &mut |_| {}));
+    assert!(!restarts(&mut f, &mut |f| {
+        f.board.drop_read_memo();
+        f.board.read(40, 5000, |b, _| b.snapshot(None)).unwrap();
+    }));
+    assert!(!restarts(&mut f, &mut |f| {
+        f.board.challenge([9; 16], 41).unwrap();
+    }));
+    assert!(!restarts(&mut f, &mut |f| f.prove(4, 50)));
+    update_during_copy(&mut f, 5);
+    f.board.challenge([10; 16], 55).unwrap();
+    engine::create(
+        &mut f.source,
+        &context(),
+        &CreateReq {
+            title: "during".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (frames, answered) = f
+        .session
+        .poll(f.source.store(), 100, Some([10; 16]))
+        .unwrap();
+    assert!(answered);
+    let mut causes = vec![];
+    for frame in frames {
+        if restarts(&mut f, &mut |f| {
+            f.board.apply_frame(frame.event, &frame.data, 60).unwrap();
+        }) {
+            causes.push(frame.event);
+        }
+    }
+    assert_eq!(causes, ["quipu.replicate.tx", "quipu.replicate.coverage"]);
+}
+
+/// Image writes beside a board that commits `every_ms` (0: every pass), with
+/// a challenge every scheduled interval, run like the serving loop: frames
+/// held for a running copy when `hold`, else applied at once (the old loop).
+/// Returns how many of `attempts` writes succeeded. Each written image must
+/// hold a transaction the board had while it was copied; the last one is
+/// resumed, and must catch up with the source. Each copy step takes at least
+/// `step_ms`.
+fn image_writes_beside_commits(
+    mib: usize,
+    every_ms: u64,
+    step_ms: u64,
+    attempts: usize,
+    hold: bool,
+) -> usize {
+    let mut f = Fixture::new();
+    f.prove(2, 20);
+    if mib > 0 {
+        f.board.image_source().unwrap().pad_for_measurement(mib);
+    }
+    let dir = staging(&f);
+    let path = dir.join("image");
+    let origin = Instant::now();
+    let clock = || 1_000 + u64::try_from(origin.elapsed().as_millis()).unwrap();
+    let mut queue = std::collections::VecDeque::new();
+    let (mut next_commit, mut next_challenge) = (clock(), clock());
+    let (mut nonce, mut pending) = (0u128, None);
+    let (mut written, mut done, mut commits) = (0, 0, 0u64);
+    let mut copying: Option<(i64, Instant)> = None;
+    // A small board copied slowly, so that every copy spans several commits.
+    let slow = |refresh: &mut snapshot::Refresh| {
+        if step_ms > 0 {
+            refresh.step_hook = Some(Box::new(move |_| {
+                thread::sleep(Duration::from_millis(step_ms));
+            }));
+        }
+    };
+    let mut refresh = snapshot::Refresh::new(snapshot::Origin::Bootstrap);
+    slow(&mut refresh);
+    let mut longest = Duration::ZERO;
+    while done < attempts {
+        let now = clock();
+        if now >= next_commit {
+            commits += 1;
+            engine::update(
+                &mut f.source,
+                &context(),
+                std::slice::from_ref(&f.id),
+                &UpdateReq {
+                    title: Some(format!("commit {commits}")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            next_commit = if every_ms == 0 {
+                now
+            } else {
+                next_commit + every_ms
+            };
+        }
+        if now >= next_challenge && pending.is_none() {
+            nonce += 1;
+            let n = nonce.to_be_bytes();
+            f.board.challenge(n, now).unwrap();
+            pending = Some(n);
+            next_challenge = now + CHALLENGE_INTERVAL_MS;
+        }
+        // The transport receives frames whether or not the loop applies them.
+        let (frames, answered) = f.session.poll(f.source.store(), 100, pending).unwrap();
+        if answered {
+            pending = None;
+        }
+        queue.extend(frames);
+        let mut proved = false;
+        if !(hold && refresh.holds_frames(has_headroom(&f.board, now))) {
+            for frame in queue.drain(..) {
+                let outcome = f.board.apply_frame(frame.event, &frame.data, now).unwrap();
+                proved |= matches!(outcome, quipu::applier::Outcome::ProofAccepted { .. });
+                refresh.applied();
+            }
+        }
+        if !hold || refresh.may_start(proved, has_headroom(&f.board, now)) {
+            match snapshot::refresh_if_due(&f.board, &path, &mut refresh, now) {
+                None if copying.is_none() && refresh.writing() => {
+                    copying = Some((f.board.applied_source_tx().unwrap(), Instant::now()));
+                }
+                None => {}
+                Some(ok) => {
+                    let (from, started) = copying.take().unwrap();
+                    longest = longest.max(started.elapsed());
+                    done += 1;
+                    if ok {
+                        written += 1;
+                        let tx = snapshot::image_tx(&path).unwrap();
+                        assert!(from <= tx && tx <= f.board.applied_source_tx().unwrap());
+                    }
+                    refresh = snapshot::Refresh::new(snapshot::Origin::Bootstrap);
+                    slow(&mut refresh);
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    eprintln!(
+        "board {mib} MiB, a commit every {every_ms} ms, hold={hold}: {written} of {attempts} \
+         written, longest attempt {longest:?}, {commits} commits"
+    );
+    if written > 0 {
+        let source_tx = f.source.store().latest_tx_id().unwrap();
+        f.board = f.config.resume(&path).unwrap();
+        let (session, open) = Session::open(
+            f.source.store(),
+            &f.board.stream_request().unwrap(),
+            "restart".into(),
+            f.identity.clone(),
+        )
+        .unwrap();
+        f.session = session;
+        let now = clock();
+        f.board.apply_frame(open.event, &open.data, now).unwrap();
+        f.prove(200, now + 1);
+        assert!(f.board.applied_source_tx().unwrap() >= source_tx);
+        let (title, _, _) = f
+            .board
+            .read(now + 2, 5000, |b, _| {
+                Ok(b.snapshot(None)?.seeds[&f.id].title.clone())
+            })
+            .unwrap();
+        assert_eq!(title, format!("commit {commits}"));
+    }
+    written
+}
+
+/// A copy is started over by every commit to the in-memory replica. On a
+/// board that commits all the time it finishes only while frames wait for it.
+#[test]
+fn snapshot_writes_on_a_busy_board() {
+    assert!(image_writes_beside_commits(4, 0, 5, 10, true) >= 9);
+    assert!(image_writes_beside_commits(4, 0, 5, 10, false) < 9);
+}
+
+/// The same at 15 and 60 commits a minute on a board of real size. Run it
+/// with --release --ignored --nocapture; SD_TEST_BOARD_MIB sets the size.
+#[test]
+#[ignore = "requires about 2 GiB of RAM and 1 GiB of disk; several minutes"]
+fn snapshot_writes_at_real_size() {
+    let mib = std::env::var("SD_TEST_BOARD_MIB").map_or(1024, |v| v.parse().unwrap());
+    for every_ms in [4_000, 1_000] {
+        let held = image_writes_beside_commits(mib, every_ms, 0, 10, true);
+        let control = image_writes_beside_commits(mib, every_ms, 0, 10, false);
+        assert!(held >= 9, "{held} of 10 written with the hold");
+        assert!(control < 9, "{control} of 10 written without it");
+    }
+}

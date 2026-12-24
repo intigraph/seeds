@@ -24,6 +24,18 @@ pub(super) const REFRESH_EVERY_MS: u64 = 15 * 60 * 1000;
 
 const FIRST_RETRY_MS: u64 = 60_000;
 
+/// The longest time applied frames wait for a running image copy.
+///
+/// The replica is an in-memory database, and SQLite's online backup of one
+/// starts over from its first page at every commit to it: such a pager has no
+/// file to write the committed pages through, so it cannot update the pages
+/// already copied. Every source transaction is two commits here, its records
+/// and the coverage that follows them. On a busy board a copy that takes
+/// longer than the gap between two transactions never finishes. While a copy
+/// runs, the serving loop leaves frames queued instead, for at most this long
+/// and only while reads keep their full headroom, so no read waits for it.
+pub(super) const HOLD_MS: u64 = 2_000;
+
 /// What `--write-snapshot` wrote.
 #[derive(Debug)]
 pub(super) struct Offline {
@@ -363,7 +375,7 @@ struct Image {
 // A backup can restart on a newer transaction, and the reader can advance
 // again before reaping it. Sample the finished file on the worker. Missing
 // telemetry must never prevent publication.
-fn image_tx(path: &Path) -> Option<i64> {
+pub(super) fn image_tx(path: &Path) -> Option<i64> {
     let db =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
@@ -479,6 +491,25 @@ impl Refresh {
     /// An image write is running, or finished and not yet reaped.
     pub(super) fn writing(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// Whether the serving loop leaves frames queued in this pass: a copy is
+    /// running, began less than [`HOLD_MS`] ago, and `fresh` says reads still
+    /// have their full headroom and none is parked. Frames are never held
+    /// while the projection is short of its freshness limit.
+    pub(super) fn holds_frames(&self, fresh: bool) -> bool {
+        fresh
+            && self.running.as_ref().is_some_and(|job| {
+                !job.worker.is_finished() && job.started.elapsed() < Duration::from_millis(HOLD_MS)
+            })
+    }
+
+    /// Whether this pass may call [`refresh_if_due`]. A due copy starts just
+    /// after a proof, when the hold has the most headroom to give it, or at
+    /// once when reads have no headroom to keep (no proof, or a stale one).
+    /// A running copy is always reaped.
+    pub(super) fn may_start(&self, proved: bool, fresh: bool) -> bool {
+        self.running.is_some() || proved || !fresh
     }
     pub(super) fn applied(&mut self) {
         self.dirty = true;

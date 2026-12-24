@@ -730,8 +730,10 @@ fn image_error(e: rusqlite::Error) -> SdError {
 }
 
 /// Owns only the backup connection. SQLite serializes access to the shared
-/// in-memory pager for one step at a time. Its online backup updates copied
-/// pages on commit, or restarts the copy when the source changes.
+/// in-memory pager for one step at a time. Its online backup of an in-memory
+/// database starts over at every commit to it, by any connection: the pager
+/// has no file to write committed pages through, so it cannot update the
+/// pages already copied (the serving loop holds frames for a copy instead).
 #[derive(Clone)]
 pub(super) struct ImageSource(std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>);
 
@@ -816,5 +818,26 @@ impl ImageSource {
             conn.execute("INSERT INTO padding VALUES(zeroblob(1048576))", [])
                 .unwrap();
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl ImageSource {
+    /// Copy part of the image, run `between`, copy one more step, and say
+    /// whether the copy started over.
+    pub(super) fn restarted_by(&self, path: &Path, between: impl FnOnce()) -> bool {
+        use rusqlite::backup::Backup;
+        std::fs::File::create(path).unwrap();
+        let mut file = Self::destination(path).unwrap();
+        let source = self.connection().unwrap();
+        let backup = Backup::new(&source, &mut file).unwrap();
+        backup.step(8).unwrap();
+        let before = backup.progress();
+        let done = before.pagecount - before.remaining;
+        // The store writes through its own connection, not this mutex.
+        between();
+        backup.step(1).unwrap();
+        let after = backup.progress();
+        after.pagecount - after.remaining < done + 1
     }
 }

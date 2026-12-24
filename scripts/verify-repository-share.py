@@ -59,6 +59,7 @@ def wait(tag, revision, attempts=80, pause=time.sleep, run=subprocess.run):
     if not re.fullmatch(r"seeds-ai-v\d+\.\d+\.\d+(?:[.-][A-Za-z0-9.-]+)?", tag) or not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("invalid release identity before lookup")
     stem = "seeds-" + tag + "-repository.pendant.tar.gz"
+    assets = (stem, stem + ".sha256", stem + ".provenance.json")
     last_read = "not attempted"
     for number in range(attempts):
         with tempfile.TemporaryDirectory(prefix="repository-pendant-readback-") as temp:
@@ -87,7 +88,12 @@ def wait(tag, revision, attempts=80, pause=time.sleep, run=subprocess.run):
                 )
                 last_read = "exit=" + str(result.returncode)
                 if result.returncode == 0:
-                    return verify(folder, tag, revision)
+                    # A download can exit 0 with only part of the asset set
+                    # uploaded; that is "not there yet", not a verdict.
+                    missing = [name for name in assets if not (folder / name).is_file()]
+                    if not missing:
+                        return verify(folder, tag, revision)
+                    last_read += "; missing " + ", ".join(missing)
             except subprocess.TimeoutExpired:
                 last_read = "read timeout"
         if number + 1 < attempts:

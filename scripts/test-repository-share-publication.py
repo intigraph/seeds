@@ -226,6 +226,44 @@ class Publication(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(pauses, [30])
 
+    def readback_run(self, sets, calls):
+        """A download that exits 0 and leaves, per attempt, only the named assets."""
+        import shutil
+
+        class Result:
+            returncode = 0
+
+        def run(args, **kwargs):
+            present = sets[len(calls)]
+            calls.append(args)
+            folder = Path(args[args.index("--dir") + 1])
+            for path in (self.archive, self.archive.with_name(self.archive.name + ".sha256"), self.proof_path):
+                if path.name.rsplit(".pendant.", 1)[1] in present:
+                    shutil.copyfile(path, folder / path.name)
+            return Result()
+
+        return run
+
+    def test_partial_asset_set_is_not_there_yet(self):
+        self.prepare()
+        kinds = ("tar.gz", "tar.gz.sha256", "tar.gz.provenance.json")
+        partial = [(), *[(k,) for k in kinds], *[tuple(k for k in kinds if k != gone) for gone in kinds]]
+        for present in partial:
+            calls, pauses = [], []
+            run = self.readback_run([present, present], calls)
+            with self.subTest(present=present), self.assertRaisesRegex(ValueError, "unverified after bounded"):
+                verifier.wait("seeds-ai-v1.2.3", self.revision, attempts=2, pause=pauses.append, run=run)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(pauses, [30])
+
+    def test_partial_asset_set_then_complete_verifies(self):
+        self.prepare()
+        calls, pauses = [], []
+        run = self.readback_run([("tar.gz.sha256",), ("tar.gz", "tar.gz.sha256", "tar.gz.provenance.json")], calls)
+        result = verifier.wait("seeds-ai-v1.2.3", self.revision, attempts=3, pause=pauses.append, run=run)
+        self.assertEqual(result["source_revision"], self.revision)
+        self.assertEqual((len(calls), pauses), (2, [30]))
+
 
 def load_tests(loader, tests, pattern):
     provider_tests = load("repository_embedding_controls", ROOT / "test-repository-share-embedding.py")

@@ -34,6 +34,59 @@ fn context() -> Ctx {
         claims: Claims::default(),
     }
 }
+/// Cut `source` and write its signed manifest and bootstrap, each named with
+/// `prefix`. Returns the packet that pins them.
+fn pinned_packet(
+    dir: &Path,
+    prefix: &str,
+    source: &QuipuBackend,
+    identity: &SigningIdentity,
+    destination: quipu::share_scrub::ShareDestination,
+) -> Value {
+    let mut graphs = vec![GRAPH.to_string(), vocab::ephemeral_graph(GRAPH)];
+    graphs.sort();
+    let cut = asof_share::cut(
+        source.store(),
+        &asof_share::Request {
+            graphs,
+            context_graphs: vec![],
+            tx: None,
+            expected_store_id: source.store().store_id().unwrap(),
+            destination,
+        },
+        dir,
+        &Limits::default(),
+    )
+    .unwrap();
+    let records: Vec<Value> = fs::read_to_string(&cut.spool)
+        .unwrap()
+        .lines()
+        .flat_map(|s| {
+            serde_json::from_str::<Value>(s).unwrap()["records"]
+                .as_array()
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    let signature = quipu::replica_manifest::sign_manifest(&cut.manifest, identity).unwrap();
+    let raw = encode(&cut.manifest).unwrap();
+    let manifest = dir.join(format!("{prefix}manifest.json"));
+    private_write(&manifest, &raw);
+    let bootstrap = dir.join(format!("{prefix}bootstrap.sse"));
+    private_write(
+        &bootstrap,
+        format!(
+            "event: quipu.asof\ndata: {}\n\n",
+            json!({"manifest":cut.manifest,"records":records,"manifest_signature":signature})
+        )
+        .as_bytes(),
+    );
+    json!({"primary_url":"http://127.0.0.1:1","graph":GRAPH,"principal":"fixture-principal", "replication_credential_file":dir.join("replicate-token"), "store_id":cut.manifest.source.store_id,"log_epoch":cut.manifest.source.log_epoch,"scope_digest":cut.manifest.scope_digest,"policy_digest":cut.manifest.policy_digest,"stream_key":identity.public_key_hex(),"manifest":manifest,"manifest_sha256":super::super::attest::sha256_hex(&raw),"bootstrap":bootstrap,"socket":dir.join("read.sock"),"max_freshness_ms":5000})
+}
+fn private_write(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
 impl Fixture {
     fn new() -> Self {
         Self::with_destination(quipu::share_scrub::ShareDestination::Outward)
@@ -58,54 +111,12 @@ impl Fixture {
         .unwrap()
         .0
         .id;
-        let mut graphs = vec![GRAPH.to_string(), vocab::ephemeral_graph(GRAPH)];
-        graphs.sort();
-        let cut = asof_share::cut(
-            source.store(),
-            &asof_share::Request {
-                graphs: graphs.clone(),
-                context_graphs: vec![],
-                tx: None,
-                expected_store_id: source.store().store_id().unwrap(),
-                destination,
-            },
-            dir.path(),
-            &Limits::default(),
-        )
-        .unwrap();
-        let records: Vec<Value> = fs::read_to_string(&cut.spool)
-            .unwrap()
-            .lines()
-            .flat_map(|s| {
-                serde_json::from_str::<Value>(s).unwrap()["records"]
-                    .as_array()
-                    .unwrap()
-                    .clone()
-            })
-            .collect();
         let doc = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
         let key = Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
-        let stream_key = quipu::signing::public_key_hex(&key);
         let identity = Arc::new(SigningIdentity::new(key, "fixture"));
-        let signature = quipu::replica_manifest::sign_manifest(&cut.manifest, &identity).unwrap();
-        let raw = encode(&cut.manifest).unwrap();
-        let manifest = dir.path().join("manifest.json");
-        fs::write(&manifest, &raw).unwrap();
-        let bootstrap = dir.path().join("bootstrap.sse");
-        fs::write(
-            &bootstrap,
-            format!(
-                "event: quipu.asof\ndata: {}\n\n",
-                json!({"manifest":cut.manifest,"records":records,"manifest_signature":signature})
-            ),
-        )
-        .unwrap();
-        let c = json!({"primary_url":"http://127.0.0.1:1","graph":GRAPH,"principal":"fixture-principal", "replication_credential_file":dir.path().join("replicate-token"), "store_id":cut.manifest.source.store_id,"log_epoch":cut.manifest.source.log_epoch,"scope_digest":cut.manifest.scope_digest,"policy_digest":cut.manifest.policy_digest,"stream_key":stream_key,"manifest":manifest,"manifest_sha256":super::super::attest::sha256_hex(&raw),"bootstrap":bootstrap,"socket":dir.path().join("read.sock"),"max_freshness_ms":5000});
+        let c = pinned_packet(dir.path(), "", &source, &identity, destination);
         let config_path = dir.path().join("consumer.json");
-        fs::write(&config_path, encode(&c).unwrap()).unwrap();
-        for path in [&manifest, &bootstrap, &config_path] {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        private_write(&config_path, &encode(&c).unwrap());
         let cfg = super::super::config::resolve(&super::super::config::Inputs {
             cwd: dir.path().into(),
             flag_url: Some("http://127.0.0.1:1".into()),
@@ -1262,6 +1273,84 @@ fn reconnect_backoff_is_jittered_capped_and_resets_after_a_quiet_live_minute() {
         live.reconnect_failed(0, 999);
     }
     assert_eq!(live.backoff, super::RECONNECT_MAX_MS);
+}
+
+#[test]
+fn a_moved_source_is_rechecked_at_a_fixed_slow_interval_until_it_returns() {
+    let mut live = super::Liveness::new();
+    let mut now = 1_000;
+    // Moved on the open stream, then refused again on every recheck.
+    for round in 0..20 {
+        live.source_moved(now, 999, super::MOVED_RECHECK_MS);
+        assert!(!live.connected() && !live.in_flight(now) && !live.on_demand_due(now));
+        let wait = live.next_reconnect - now;
+        assert!((30_000..60_000).contains(&wait), "round {round}: {wait}");
+        now = live.next_reconnect;
+        live.reconnected();
+    }
+    // A recheck that fails for another reason keeps the interval too.
+    live.disconnected(now, 0);
+    assert_eq!(live.next_reconnect - now, super::MOVED_RECHECK_MS / 2);
+    // Back: an ordinary drop reconnects quickly again.
+    live.reconnected();
+    live.source_returned();
+    live.disconnected(now, 0);
+    assert_eq!(live.next_reconnect - now, super::RECONNECT_INITIAL_MS / 2);
+}
+
+#[test]
+fn only_the_source_naming_a_move_counts_as_one() {
+    use super::Moved;
+    let answer = |status: u16, body: &str| {
+        super::moved_by(ureq::Error::Status(
+            status,
+            ureq::Response::new(status, "Status", body).unwrap(),
+        ))
+    };
+    let error = |text: &str| json!({ "error": text }).to_string();
+    for (status, text, moved) in [
+        (
+            400,
+            "a replication graph moved to another owner; this stream no longer covers it",
+            Moved::Graphs,
+        ),
+        (
+            409,
+            "a replication graph moved to another owner; this stream no longer covers it",
+            Moved::Graphs,
+        ),
+        (400, "replication requires one routed owner", Moved::Graphs),
+        (
+            400,
+            "replication source store identity mismatch",
+            Moved::Store,
+        ),
+        (400, "owner history refused: unknown store_id", Moved::Store),
+        (409, "the source log epoch changed", Moved::Epoch),
+        (
+            400,
+            "owner history refused: unknown or stale log_epoch",
+            Moved::Epoch,
+        ),
+    ] {
+        assert_eq!(answer(status, &error(text)), Some(moved), "{text}");
+        assert_eq!(answer(503, &error(text)), None, "only a refusal counts");
+    }
+    for (status, body) in [
+        (400, error("the cursor is not a transaction of this source")),
+        (
+            400,
+            error("owner history refused: local_tx exceeds published owner head"),
+        ),
+        (409, error("owner replication boundary unavailable")),
+        (403, String::new()),
+        (404, error("no open stream session with that id")),
+        (429, error("too many unanswered challenges on this session")),
+        (400, "a replication graph moved to another owner".into()),
+        (409, String::new()),
+    ] {
+        assert_eq!(answer(status, &body), None, "{status} {body}");
+    }
 }
 
 #[test]
@@ -4031,3 +4120,6 @@ fn snapshot_read_contention() {
         report("write", took);
     }
 }
+
+#[path = "tests/owner.rs"]
+mod owner;

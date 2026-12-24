@@ -3,7 +3,7 @@
 use super::{
     cli::{Cli, Command},
     config::{Location, Resolved},
-    stream_projection::StreamBoard,
+    stream_projection::{Moved, SourceKind, StreamBoard},
     Outcome,
 };
 use crate::{
@@ -203,6 +203,10 @@ pub struct Config {
     /// Absent: every start replays the pinned bootstrap.
     #[serde(default)]
     pub snapshot: Option<PathBuf>,
+    /// `store_id` and `log_epoch` are those of a routed graph-set owner, and
+    /// the stream resumes with `owner_cursor`. Absent: the server's own store.
+    #[serde(default)]
+    pub graph_set_owner: bool,
 }
 impl Config {
     pub fn load(path: &Path, cfg: &Resolved) -> Result<Self> {
@@ -255,6 +259,13 @@ impl Config {
             policy_digest: self.policy_digest.clone(),
         }
     }
+    fn source_kind(&self) -> SourceKind {
+        if self.graph_set_owner {
+            SourceKind::Owner
+        } else {
+            SourceKind::Store
+        }
+    }
     fn bootstrap(&self) -> Result<StreamBoard> {
         self.bootstrap_bounded(MAX_BOOTSTRAP)
     }
@@ -264,8 +275,13 @@ impl Config {
             return Err(unknown("bootstrap manifest differs from its operator pin"));
         }
         let manifest = decode(&bytes)?;
-        let mut board =
-            StreamBoard::empty(&self.graph, manifest, &self.binding(), &self.stream_key)?;
+        let mut board = StreamBoard::empty_of(
+            self.source_kind(),
+            &self.graph,
+            manifest,
+            &self.binding(),
+            &self.stream_key,
+        )?;
         // Bounded regular input only; no network cut, symlink, FIFO or import.
         // Streamed: a full-board cut (~2.1M facts, ~0.8 GB measured) is far
         // larger than any in-memory read budget, and Frames bounds every line.
@@ -873,6 +889,9 @@ const _: () = assert!(CHALLENGE_INTERVAL_MS + PROOF_DELIVERY_MS <= MAX_FRESH_MS 
 /// Reconnect backoff after the stream drops: exponential, capped, jittered.
 const RECONNECT_INITIAL_MS: u64 = 1_000;
 const RECONNECT_MAX_MS: u64 = 60_000;
+/// How often a reader whose source moved asks whether it is back (jittered
+/// like a reconnect, never growing and never faster).
+const MOVED_RECHECK_MS: u64 = 60_000;
 /// A quiet stream can also earn a reset by staying live this long.
 const RECONNECT_HEALTHY_MS: u64 = 60_000;
 
@@ -888,6 +907,8 @@ struct Liveness {
     next_challenge: u64,
     next_reconnect: u64,
     backoff: u64,
+    /// The source moved: reconnect at this fixed interval instead.
+    recheck: Option<u64>,
     /// When this stream first applied a frame; None until it proves live.
     live_since: Option<u64>,
     /// A transaction committed since the last challenge reply.
@@ -910,6 +931,7 @@ impl Liveness {
             next_challenge: 0,
             next_reconnect: 0,
             backoff: RECONNECT_INITIAL_MS,
+            recheck: None,
             live_since: None,
             replay_progress: false,
             last_sent: None,
@@ -986,12 +1008,27 @@ impl Liveness {
         !(status == Some(202) || status == Some(429) && progressing)
     }
     /// Wait `[backoff/2, backoff)` (jitter_permille in 0..1000), then double
-    /// the backoff up to the cap.
+    /// the backoff up to the cap. A moved source has a fixed interval.
     fn schedule_reconnect(&mut self, now: u64, jitter_permille: u64) {
-        let half = self.backoff / 2;
-        let wait = half + (self.backoff - half) * jitter_permille.min(999) / 1000;
+        let interval = self.recheck.unwrap_or(self.backoff);
+        let half = interval / 2;
+        let wait = half + (interval - half) * jitter_permille.min(999) / 1000;
         self.next_reconnect = now.saturating_add(wait);
-        self.backoff = self.backoff.saturating_mul(2).min(RECONNECT_MAX_MS);
+        if self.recheck.is_none() {
+            self.backoff = self.backoff.saturating_mul(2).min(RECONNECT_MAX_MS);
+        }
+    }
+    /// The source said it moved, on this stream or after it closed.
+    fn source_moved(&mut self, now: u64, jitter_permille: u64, recheck: u64) {
+        self.open = false;
+        self.live_since = None;
+        self.recheck = Some(recheck);
+        self.schedule_reconnect(now, jitter_permille);
+    }
+    /// The admitted source proved itself again.
+    fn source_returned(&mut self) {
+        self.recheck = None;
+        self.backoff = RECONNECT_INITIAL_MS;
     }
     /// A long-lived stream resets even without new transactions.
     fn disconnected(&mut self, now: u64, jitter_permille: u64) {
@@ -1031,23 +1068,42 @@ fn jitter_permille() -> u64 {
     getrandom::getrandom(&mut b).map_or(500, |()| u64::from(u16::from_le_bytes(b)) % 1000)
 }
 
+/// What a refused replication request proves about the source. Only the
+/// statuses and texts of its own refusals count (the source names a moved
+/// graph, store or epoch with 400 on open and 409 on a challenge); any other
+/// answer, or none, says nothing.
+fn moved_by(error: ureq::Error) -> Option<Moved> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        error: String,
+    }
+    let ureq::Error::Status(400 | 409, response) = error else {
+        return None;
+    };
+    let body = response.into_reader().take(MAX_REQUEST as u64);
+    let refusal: Refusal = serde_json::from_reader(body).ok()?;
+    Moved::named(&refusal.error)
+}
+
+/// A stream frame with its arrival, or what the end of the stream proved.
+type Incoming = std::result::Result<(String, String, Instant), Option<Moved>>;
+
 /// Open the replication stream from the projection's committed cursor; the
-/// returned channel carries envelope frames or the one error that ended it.
+/// returned channel carries envelope frames, then how the stream ended.
 fn open_stream(
     remote: &transport::Transport,
     board: &StreamBoard,
-) -> Result<mpsc::Receiver<Result<(String, String, Instant)>>> {
-    let tail = board.stream_request()?;
-    let body = encode(
-        &json!({"graphs":tail.graphs,"context_graphs":tail.context_graphs,"since":tail.since,"expected_store_id":tail.expected_store_id}),
-    )?;
+) -> Result<mpsc::Receiver<Incoming>> {
+    let body = encode(&board.stream_body()?)?;
     let request = remote.request("/replicate/stream")?;
     let (frames, incoming) = mpsc::sync_channel(64);
     thread::spawn(move || {
+        let mut moved = None;
         let result = (|| -> Result<()> {
-            let response = request
-                .send_bytes(&body)
-                .map_err(|_| unknown("replication stream refused or disconnected"))?;
+            let response = request.send_bytes(&body).map_err(|e| {
+                moved = moved_by(e);
+                unknown("replication stream refused or disconnected")
+            })?;
             if response
                 .header("Content-Type")
                 .is_none_or(|t| !t.starts_with("text/event-stream"))
@@ -1062,8 +1118,8 @@ fn open_stream(
             }
             Err(unknown("stream ended"))
         })();
-        if let Err(error) = result {
-            let _ = frames.send(Err(error));
+        if result.is_err() {
+            let _ = frames.send(Err(moved));
         }
     });
     Ok(incoming)
@@ -1309,6 +1365,13 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
             vec![],
         ));
     }
+    serve(cfg, &c, MOVED_RECHECK_MS, || false)?;
+    Err(unknown("reader stopped"))
+}
+
+/// The resident loop. `stopped` is asked once per pass: a service never stops
+/// itself, so only tests answer true.
+fn serve(cfg: &Resolved, c: &Config, recheck: u64, stopped: impl Fn() -> bool) -> Result<()> {
     // Readers that arrive before the socket is bound are told BUSY, not
     // UNKNOWN; the marker goes when this start succeeds or fails.
     let starting = starting::announce(&c.socket)?;
@@ -1328,7 +1391,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
     // Dedicated replication credential only; no writer key, ordinary bearer,
     // /identity request, enrollment or fallback. Principal/source admission is
     // supplied by the reviewed pinned operator packet, not inferred here.
-    let remote = transport::Transport::new(cfg, &c)?;
+    let remote = transport::Transport::new(cfg, c)?;
     let listener = io(UnixListener::bind(&c.socket))?; // never unlink/adopt an existing socket
     io(fs::set_permissions(
         &c.socket,
@@ -1340,15 +1403,15 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
     // service recovery rather than silently replacing another consumer.
     let mut incoming = Some(open_stream(&remote, &board)?);
     let (challenges, challenge_requests) = mpsc::sync_channel::<(u64, ureq::Request, Vec<u8>)>(1);
-    let (replies, challenge_replies) = mpsc::sync_channel::<(u64, Option<u16>)>(1);
+    let (replies, challenge_replies) = mpsc::sync_channel::<(u64, Option<u16>, Option<Moved>)>(1);
     thread::spawn(move || {
         while let Ok((generation, request, body)) = challenge_requests.recv() {
-            let status = match request.send_bytes(&body) {
-                Ok(r) => Some(r.status()),
-                Err(ureq::Error::Status(code, _)) => Some(code),
-                Err(ureq::Error::Transport(_)) => None,
+            let (status, moved) = match request.send_bytes(&body) {
+                Ok(r) => (Some(r.status()), None),
+                Err(ureq::Error::Transport(_)) => (None, None),
+                Err(e @ ureq::Error::Status(code, _)) => (Some(code), moved_by(e)),
             };
-            if replies.send((generation, status)).is_err() {
+            if replies.send((generation, status, moved)).is_err() {
                 break;
             }
         }
@@ -1362,13 +1425,13 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
     let mut refusals = refusals::Refusals::default();
     let mut refresh = snapshot::Refresh::startup(origin, c.snapshot.as_deref(), &board);
     let mut pauses = pauses::Pauses::new(Instant::now());
-    loop {
+    while !stopped() {
         let (now, changed) = clock.sample();
         if changed {
             board.clock_discontinuity();
             live.clock_jump();
         }
-        if live.reconnect_due(now) {
+        if live.reconnect_due(now) && !board.needs_restart() {
             // Resume from the retained committed cursor; a refusal backs off again.
             match open_stream(&remote, &board) {
                 Ok(stream) => {
@@ -1381,13 +1444,14 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
         let apply_started = (diagnostic_parked > 0).then(Instant::now);
         let mut dropped = false;
         let mut applied = false;
+        let mut moved = None;
         if let Some(stream) = incoming.as_ref() {
             for _ in 0..64 {
                 match stream.try_recv() {
                     Ok(Ok((event, data, received))) => {
                         if let Ok(outcome) = board.apply_frame(&event, &data, now) {
                             if let Some(path) = &c.snapshot {
-                                if snapshot::ends_lineage(&outcome) {
+                                if snapshot::ends_lineage(&outcome) && board.lineage_ended() {
                                     refresh.end_lineage(path);
                                 }
                             }
@@ -1400,12 +1464,25 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                             }
                             live.frame_applied(now, &outcome);
                             applied = true;
+                            if snapshot::ends_lineage(&outcome) && board.moved().is_some() {
+                                moved = board.moved();
+                                break;
+                            }
+                            if board.needs_restart() {
+                                dropped = true;
+                                break;
+                            }
                         } else {
                             dropped = true;
                             break;
                         }
                     }
-                    Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                    Ok(Err(end)) => {
+                        moved = end;
+                        dropped = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
                         dropped = true;
                         break;
                     }
@@ -1423,8 +1500,23 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
         }
         // Replies are tagged with the stream generation that sent them; a late
         // failure of an older stream never disconnects the current one.
-        if let Ok((generation, status)) = challenge_replies.try_recv() {
+        // The source closes the stream it refuses a challenge for, so that
+        // refusal counts even when the closed stream was noticed first.
+        if let Ok((generation, status, refused)) = challenge_replies.try_recv() {
             dropped |= live.challenge_failed(generation, status);
+            moved = moved.or(refused.filter(|_| generation == live.generation()));
+        }
+        if let Some(why) = moved {
+            if live.recheck.is_none() {
+                eprintln!("sd read-stream: source moved ({why:?}); every read is refused");
+            }
+            board.source_moved(why);
+            incoming = None;
+            live.source_moved(now, jitter_permille(), recheck);
+            dropped = true;
+        } else if live.recheck.is_some() && board.moved().is_none() {
+            eprintln!("sd read-stream: the admitted source proved itself again");
+            live.source_returned();
         }
         if !dropped && live.challenge_due(now) {
             match issue_challenge(&mut board, &remote, &challenges, live.generation(), now)? {
@@ -1454,7 +1546,8 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
             while released < RELEASE_PER_PASS
                 && (released == 0 || started.elapsed() < RELEASE_BUDGET)
             {
-                let Some(((mut stream, request), since)) = parked.next(now, live.connected())
+                let Some(((mut stream, request), since)) =
+                    parked.next(now, live.connected() && board.moved().is_none())
                 else {
                     break;
                 };
@@ -1468,7 +1561,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                         &mut stream,
                         request,
                         &mut board,
-                        &c,
+                        c,
                         cfg,
                         &mut clock,
                         since,
@@ -1543,6 +1636,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                         // (rate-limited inside Liveness).
                         let mut wait = false;
                         if !has_headroom(&board, accepted)
+                            && board.moved().is_none()
                             && !parked.full()
                             && park_ms(&request, cfg) > 0
                         {
@@ -1578,7 +1672,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                                     &mut stream,
                                     request,
                                     &mut board,
-                                    &c,
+                                    c,
                                     cfg,
                                     &mut clock,
                                     accepted,
@@ -1596,6 +1690,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
             Err(_) => return Err(unknown("local listener failed")),
         }
     }
+    Ok(())
 }
 
 /// How often the reader logs its challenge counters (challenges/h metric)

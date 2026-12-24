@@ -2708,27 +2708,6 @@ fn project_migration_interrupted_stage_never_changes_live_routing_or_legacy_byte
     }
 }
 
-/// `POST <path>` with a JSON body on the port: the status line and the body.
-fn http_post(port: u16, path: &str, body: &Value) -> (String, Value) {
-    use std::io::{Read, Write};
-    let body = body.to_string();
-    let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    write!(
-        c,
-        "POST {path} HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
-    let mut out = String::new();
-    c.read_to_string(&mut out).unwrap();
-    let (head, body) = out.split_once("\r\n\r\n").unwrap();
-    (
-        head.lines().next().unwrap().to_string(),
-        serde_json::from_str(body).unwrap(),
-    )
-}
-
 #[test]
 fn show_reads_spend_from_a_stored_query_only_when_configured() {
     let mut env = Env::new("spend");
@@ -2746,9 +2725,10 @@ fn show_reads_spend_from_a_stored_query_only_when_configured() {
 
     // The query answers only for an IRI the server holds, so numbers prove
     // that `sd` sent the item's full IRI.
-    let (status, _) = http_post(
+    let loaded = http_post(
         port,
         "/queries",
+        "application/json",
         &serde_json::json!({
             "action": "load", "name": "example_item_spend",
             "description": "A fixed spend answer for any stored item",
@@ -2759,9 +2739,10 @@ fn show_reads_spend_from_a_stored_query_only_when_configured() {
                 ?output_tokens ?attributed_requests ?unattributed_requests_in_same_sources \
                 ?window_start ?window_end ?status) { (\"summary\" 120 30 4 1 \
                 \"2026-01-01T00:00:00Z\" \"2026-01-02T00:00:00Z\" \"partial\") } } LIMIT 10",
-        }),
+        })
+        .to_string(),
     );
-    assert!(status.contains(" 200 "), "{status}");
+    assert!(loaded.contains("\"loaded\""), "{loaded}");
     let config = env.root.join("home/.config/seeds");
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(
@@ -2780,12 +2761,15 @@ fn show_reads_spend_from_a_stored_query_only_when_configured() {
     assert_eq!(rows, serde_json::from_str::<Value>(&plain_json).unwrap());
 
     // Older supported servers do not say whether an answer is whole.
-    let (_, raw) = http_post(
+    let raw = http_post(
         port,
         "/ask",
+        "application/json",
         &serde_json::json!({"name": "example_item_spend",
-            "params": {"item": seeds::vocab::item_iri(id)}}),
+            "params": {"item": seeds::vocab::item_iri(id)}})
+        .to_string(),
     );
+    let raw: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(raw["count"], 1, "{raw}");
     if raw["truncated"] == false {
         assert_eq!(

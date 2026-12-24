@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.49.0] - 2026-12-24
+
+### Added
+
+- *(show)* Opt-in Spend line from a Quipu stored query (#581) ([be36aee](https://github.com/scbrown/seeds/commit/be36aee8e39f319344216f6a1e09b5a586200ef0))
+
 ## [0.48.0] - 2026-12-24
 
 ### Added

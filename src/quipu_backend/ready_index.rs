@@ -1,4 +1,5 @@
 //! Candidate selection for a single-writer board projection.
+use super::status_defaults::{StatusIndex, StatusTerms};
 use super::*;
 use std::collections::HashSet;
 
@@ -6,6 +7,9 @@ impl QuipuBackend {
     /// Mirror ready_ids_current on the verified local head. Only candidate
     /// IDs survive a read. Gates, time-dependent filters and ranking still
     /// run on every request, before pagination.
+    ///
+    /// The same scan also reads the issue type and leaves a [`StatusIndex`] for
+    /// the deferred, blocked and footer selections of this transaction head.
     pub(super) fn replica_ready_ids(&self) -> Result<Vec<String>> {
         if let Some(ids) = self.memo().and_then(|memo| memo.ready()) {
             return Ok(ids);
@@ -22,14 +26,29 @@ impl QuipuBackend {
         };
         let label = store.lookup(&term::label())?;
         let edge = store.lookup(&term::blocked_on())?;
+        let issue_type = store.lookup(&term::issue_type())?;
+        let head = store.transaction_head()?;
         let facts = {
             let _phase = self.phase(ReadPhase::SelectionQuery);
             let mut attrs = vec![ty, status, identifier];
             attrs.extend(label);
             attrs.extend(edge);
+            attrs.extend(issue_type);
             store.current_facts_for_attributes_in_graph(&attrs, graph)?
         };
         let _phase = self.phase(ReadPhase::SelectionDecode);
+        // One statement reads one cut; an unmoved head names which one.
+        if store.transaction_head()? == head {
+            let terms = StatusTerms {
+                item: Some((ty, action)),
+                issue_type,
+                status: Some(status),
+            };
+            let index = std::sync::Arc::new(StatusIndex::from_facts(&facts, &terms));
+            if let Some(mut memo) = self.memo() {
+                memo.put_index(head, &self.graph_iri, index);
+            }
+        }
         let mut actions = HashSet::new();
         let mut open = HashSet::new();
         let mut blocking = HashSet::new();

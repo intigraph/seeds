@@ -1,5 +1,90 @@
 //! Current local status presence, without a correlated absence scan per seed.
 use super::*;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+/// The interned terms a [`StatusIndex`] is decoded with. An absent term is one
+/// the store never interned, so no fact can carry it.
+pub(super) struct StatusTerms {
+    /// `rdf:type` and the WorkItem class.
+    pub(super) item: Option<(i64, i64)>,
+    pub(super) issue_type: Option<i64>,
+    pub(super) status: Option<i64>,
+}
+
+/// Which entities of ONE graph carry which status, decoded from one attribute
+/// scan. It answers every status selection a ready read makes: deferred,
+/// blocked and the hidden-kind footer. It holds stored facts only, so whether
+/// a deferral or gate has lapsed is still decided per request.
+#[derive(Default)]
+pub(super) struct StatusIndex {
+    items: HashSet<i64>,
+    hidden: HashSet<i64>,
+    /// Entities with a plain literal status; the others read as `open`.
+    explicit: HashSet<i64>,
+    /// An entity with several statuses is under each of them (a superset).
+    by_status: BTreeMap<String, HashSet<i64>>,
+}
+
+impl StatusIndex {
+    pub(super) fn from_facts(facts: &[quipu::types::Fact], terms: &StatusTerms) -> Self {
+        let mut index = Self::default();
+        for fact in facts {
+            if terms
+                .item
+                .is_some_and(|(ty, class)| fact.attribute == ty && fact.value == Value::Ref(class))
+            {
+                index.items.insert(fact.entity);
+            }
+            if Some(fact.attribute) == terms.issue_type
+                && matches!(&fact.value, Value::Str(kind) if matches!(kind.as_str(), "ask" | "ops" | "haul"))
+            {
+                index.hidden.insert(fact.entity);
+            }
+            if Some(fact.attribute) == terms.status {
+                if let Value::Str(value) = &fact.value {
+                    index.explicit.insert(fact.entity);
+                    if let Some(entities) = index.by_status.get_mut(value) {
+                        entities.insert(fact.entity);
+                    } else {
+                        index
+                            .by_status
+                            .insert(value.clone(), HashSet::from([fact.entity]));
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    /// Entities matching the status part of `q`, among WorkItems or, for the
+    /// footer, among the hidden kinds.
+    fn select(&self, q: &crate::backend::SeedQuery, hidden_only: bool) -> BTreeSet<i64> {
+        let accepts = |value: &str| {
+            q.statuses.as_ref().is_none_or(|wanted| {
+                wanted.contains(value)
+                    || (q.other_statuses && !crate::model::STATUSES.contains(&value))
+            })
+        };
+        let members = if hidden_only {
+            &self.hidden
+        } else {
+            &self.items
+        };
+        let mut selected: BTreeSet<i64> = self
+            .by_status
+            .iter()
+            .filter(|(value, _)| accepts(value))
+            .flat_map(|(_, entities)| entities)
+            .copied()
+            .filter(|entity| members.contains(entity))
+            .collect();
+        if accepts("open") {
+            selected.extend(members.difference(&self.explicit));
+        }
+        selected
+    }
+}
 
 impl QuipuBackend {
     /// Status-only current selections need no SPARQL join. Read the type and
@@ -29,7 +114,10 @@ impl QuipuBackend {
         if let Some(hit) = self.memo().and_then(|m| m.status(&key)) {
             return Ok(hit.as_ref().clone());
         }
-        let subjects = self.status_subjects_store(graph, q, hidden_only)?;
+        let subjects = match self.shared_status_index(graph)? {
+            Some(index) => self.resolve_subjects(index.select(q, hidden_only))?,
+            None => self.status_subjects_store(graph, q, hidden_only)?,
+        };
         if let Some(mut m) = self.memo() {
             m.put_status(key, std::sync::Arc::new(subjects.clone()));
         }
@@ -46,59 +134,83 @@ impl QuipuBackend {
         let Some(g) = self.store.lookup(graph)? else {
             return Ok(BTreeSet::new());
         };
-        let (attribute, class) = if hidden_only {
-            (self.store.lookup(&term::issue_type())?, None)
-        } else {
-            let Some(class) = self.store.lookup(&term::work_item())? else {
-                return Ok(BTreeSet::new());
-            };
-            (self.store.lookup(vocab::RDF_TYPE)?, Some(class))
+        let mut terms = StatusTerms {
+            item: None,
+            issue_type: None,
+            status: self.store.lookup(&term::status())?,
         };
-        let Some(ty) = attribute else {
+        let member = if hidden_only {
+            terms.issue_type = self.store.lookup(&term::issue_type())?;
+            terms.issue_type
+        } else {
+            terms.item = self
+                .store
+                .lookup(vocab::RDF_TYPE)?
+                .zip(self.store.lookup(&term::work_item())?);
+            terms.item.map(|(ty, _)| ty)
+        };
+        let Some(member) = member else {
             return Ok(BTreeSet::new());
         };
-        let status = self.store.lookup(&term::status())?;
-        let mut attributes = vec![ty];
-        attributes.extend(status);
-        let mut items = BTreeSet::new();
-        let mut explicit = BTreeSet::new();
-        let mut matches = BTreeSet::new();
-        let accepts = |value: &str| {
-            q.statuses.as_ref().is_none_or(|wanted| {
-                wanted.contains(value)
-                    || (q.other_statuses && !crate::model::STATUSES.contains(&value))
-            })
-        };
-        for fact in self
+        let mut attributes = vec![member];
+        attributes.extend(terms.status);
+        let facts = self
             .store
-            .current_facts_for_attributes_in_graph(&attributes, g)?
-        {
-            if fact.attribute == ty
-                && match class {
-                    Some(id) => fact.value == Value::Ref(id),
-                    None => {
-                        matches!(&fact.value, Value::Str(kind) if matches!(kind.as_str(), "ask" | "ops" | "haul"))
-                    }
-                }
-            {
-                items.insert(fact.entity);
-            }
-            if Some(fact.attribute) == status {
-                if let Value::Str(value) = &fact.value {
-                    explicit.insert(fact.entity);
-                    if accepts(value) {
-                        matches.insert(fact.entity);
-                    }
-                }
-            }
-        }
+            .current_facts_for_attributes_in_graph(&attributes, g)?;
+        self.resolve_subjects(StatusIndex::from_facts(&facts, &terms).select(q, hidden_only))
+    }
+
+    fn resolve_subjects(&self, entities: BTreeSet<i64>) -> Result<BTreeSet<String>> {
         let mut subjects = BTreeSet::new();
-        for entity in items {
-            if matches.contains(&entity) || (!explicit.contains(&entity) && accepts("open")) {
-                subjects.insert(self.store.resolve(entity)?);
-            }
+        for entity in entities {
+            subjects.insert(self.store.resolve(entity)?);
         }
         Ok(subjects)
+    }
+
+    /// The status index a ready read already paid for at this exact transaction
+    /// head, or `None`: then the caller scans for itself, as it always did. The
+    /// project graph's index comes with the ready candidates; the ephemeral
+    /// graph is read once beside it. A moved head never answers from the old cut.
+    fn shared_status_index(&self, graph: &str) -> Result<Option<Arc<StatusIndex>>> {
+        let Some(head) = self.memo().and_then(|m| m.index_head()) else {
+            return Ok(None);
+        };
+        if self.store.transaction_head()? != head {
+            return Ok(None);
+        }
+        if let Some(index) = self.memo().and_then(|m| m.index(graph)) {
+            return Ok(Some(index));
+        }
+        let index = match self.store.lookup(graph)? {
+            None => StatusIndex::default(),
+            Some(g) => {
+                let _phase = self.phase(ReadPhase::SelectionQuery);
+                let terms = StatusTerms {
+                    item: self
+                        .store
+                        .lookup(vocab::RDF_TYPE)?
+                        .zip(self.store.lookup(&term::work_item())?),
+                    issue_type: self.store.lookup(&term::issue_type())?,
+                    status: self.store.lookup(&term::status())?,
+                };
+                let mut attributes: Vec<i64> = terms.item.iter().map(|(ty, _)| *ty).collect();
+                attributes.extend(terms.issue_type);
+                attributes.extend(terms.status);
+                let facts = self
+                    .store
+                    .current_facts_for_attributes_in_graph(&attributes, g)?;
+                StatusIndex::from_facts(&facts, &terms)
+            }
+        };
+        if self.store.transaction_head()? != head {
+            return Ok(None);
+        }
+        let index = Arc::new(index);
+        if let Some(mut memo) = self.memo() {
+            memo.put_index(head, graph, index.clone());
+        }
+        Ok(Some(index))
     }
 
     /// Whether a WorkItem lacks a plain status literal, which reads as `open`.

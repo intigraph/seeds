@@ -887,6 +887,8 @@ impl Seed {
             vocab::seeds("observedDeferralWriteCountSince"),
             crate::blockers::ledger_predicate(),
             crate::blockers::edge_predicate(),
+            crate::waits::state_predicate(),
+            crate::waits::edge_predicate(),
         ]
         .into_iter()
         .chain(

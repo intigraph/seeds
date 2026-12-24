@@ -41,6 +41,7 @@ On merge, the integration records the merge commit SHA and closes the seed
 or moves it to `awaiting_acceptance` (◷) for post-merge verification.
 For a parent, [guard closure on the complete set of closed children](../storage.md).
 Verification can close the seed on success or return it to `open` on failure.
+[`sd waits`](../waits.md) records which CI run an `in_review` seed waits on.
 Both states stay visible in `sd list`, keep dependents blocked and stay out
 of `sd ready`.
 

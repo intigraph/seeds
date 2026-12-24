@@ -3814,7 +3814,11 @@ fn check_lane_caps(b: &dyn Backend, snap: &Snapshot, writes: &[SeedWrite]) -> Re
                 .filter_map(|s| s.assignee.as_deref())
                 .collect();
             for owner in owners {
-                let mine = |s: &&&Seed| s.assignee.as_deref() == Some(owner);
+                // Work in review waits on someone or something else: it holds
+                // its lane slot, but not its owner's WIP.
+                let mine = |s: &&&Seed| {
+                    s.assignee.as_deref() == Some(owner) && !model::is_review_status(&s.status)
+                };
                 let theirs: Vec<&Seed> = members.iter().filter(mine).copied().collect();
                 let total = theirs.len() + in_lane.iter().filter(mine).count();
                 if total > cap {
@@ -4040,7 +4044,7 @@ const ASK_LABELS: [&str; 5] = [
 ];
 const ASK_DEFER_REFUSAL: &str = "Stiwi bsf8: ASK-class items must stay visible and cannot be deferred; use Brief's Later choice, recorded by Stiwi, not by an agent";
 
-fn is_ask(seed: &Seed) -> bool {
+pub(crate) fn is_ask(seed: &Seed) -> bool {
     seed.title.starts_with("ASK Stiwi")
         || ASK_LABELS.iter().any(|label| seed.labels.contains(*label))
 }
@@ -4548,7 +4552,7 @@ fn parse_date(d: &str) -> Option<i64> {
 
 /// Seconds since the epoch of `YYYY-MM-DDTHH:MM:SS` (anything after is ignored:
 /// seeds' instants are UTC).
-fn parse_instant(t: &str) -> Option<i64> {
+pub(crate) fn parse_instant(t: &str) -> Option<i64> {
     let b = t.as_bytes();
     if b.len() < 19 || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
         return None;
@@ -4681,6 +4685,7 @@ pub fn delete(
         }
         let mut s = before.clone();
         s.status = model::TOMBSTONE.into();
+        crate::waits::withdraw(&mut s, &ctx.now);
         // A tombstone is not a close, even for a seed that was closed first:
         // drop the close fields (history keeps them, and --at reads them).
         s.closed_at = None;
@@ -4794,7 +4799,7 @@ fn claim(snap: &Snapshot, s: &mut Seed, actor: &str) -> Result<()> {
 
 /// Retire a resume marker without discarding its evidence or condition.
 /// This runs on the transaction snapshot, never on a separate caller read.
-fn clear_deferral(s: &mut Seed) {
+pub(crate) fn clear_deferral(s: &mut Seed) {
     s.defer_until = None;
     let Some(notes) = &s.notes else { return };
     let mut out = String::with_capacity(notes.len());
@@ -4875,6 +4880,9 @@ fn set_status_as(
         s.outcome = None;
     }
     s.status = status.to_string();
+    if status != "in_review" {
+        crate::waits::withdraw(s, now);
+    }
 }
 
 /// An admission remains live independently of its tracker's lifecycle.

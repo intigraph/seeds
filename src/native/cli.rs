@@ -340,6 +340,11 @@ pub enum Command {
         #[command(subcommand)]
         command: BlockersCommand,
     },
+    /// Typed waits: the CI run an in-review seed waits on, and its settlement
+    Waits {
+        #[command(subcommand)]
+        command: WaitsCommand,
+    },
     /// Manage comments
     Comments {
         #[command(subcommand)]
@@ -1592,6 +1597,54 @@ pub enum DepCommand {
     },
 }
 
+/// `sd waits` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum WaitsCommand {
+    /// Wait on a pending CI run; an open or in-progress seed moves to in_review
+    Start {
+        /// The seed
+        issue: String,
+        /// The CI run's IRI
+        #[arg(long)]
+        resource: String,
+        /// The pull request's IRI
+        #[arg(long)]
+        pr: String,
+        /// The pull request head the run tests (40 hex)
+        #[arg(long)]
+        head: String,
+        /// The graph describing the run and pull request
+        #[arg(long = "resource-graph")]
+        resource_graph: String,
+        /// The workflow run that will report the result (default: the seed's)
+        #[arg(long)]
+        workflow_run: Option<String>,
+    },
+    /// Settle a wait from the run's result and a signed workflow transition
+    Settle {
+        /// The seed
+        issue: String,
+        /// The CI run's IRI
+        #[arg(long)]
+        resource: String,
+        /// The signed transition's IRI
+        #[arg(long)]
+        event: String,
+        /// The graph holding the transition
+        #[arg(long)]
+        event_graph: String,
+        /// The graph registering signer keys
+        #[arg(long)]
+        identity_graph: String,
+    },
+    /// List waiting seeds, oldest wait first
+    List {
+        /// Only the seeds waiting on this resource
+        #[arg(long)]
+        resource: Option<String>,
+    },
+}
+
 /// The persistent unlock reader and receipt contract.
 #[derive(Debug, Subcommand)]
 pub enum BlockersCommand {
@@ -1910,6 +1963,7 @@ impl Command {
                     | BlockersCommand::Ungate { .. }
                     | BlockersCommand::Migrate { execute: true, .. }
             ),
+            Command::Waits { command } => !matches!(command, WaitsCommand::List { .. }),
             Command::Epic { command } => {
                 matches!(command, EpicCommand::CloseEligible { dry_run: false, .. })
             }
@@ -2047,6 +2101,11 @@ impl Command {
                 BlockersCommand::Ack { .. } => "blockers ack",
                 BlockersCommand::Gate { .. } => "blockers gate",
                 BlockersCommand::Ungate { .. } => "blockers ungate",
+            },
+            Command::Waits { command } => match command {
+                WaitsCommand::Start { .. } => "waits start",
+                WaitsCommand::Settle { .. } => "waits settle",
+                WaitsCommand::List { .. } => "waits list",
             },
             Command::Comments { command } => match command {
                 CommentsCommand::Add { .. } => "comments add",

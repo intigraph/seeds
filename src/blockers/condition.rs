@@ -42,7 +42,7 @@ pub fn observe(backend: &dyn Backend, blocker: &Blocker, at: Option<u64>) -> Sta
 // triples. The extra row detects overflow before issuing any data probes.
 const MAX_NAMED_GRAPHS: usize = 16;
 
-fn bindings(response: &serde_json::Value) -> Result<&[serde_json::Value]> {
+pub(crate) fn bindings(response: &serde_json::Value) -> Result<&[serde_json::Value]> {
     if response.get("error").is_some() || cut_short(response) {
         return Err(SdError::refused("blocker lookup is incomplete"));
     }

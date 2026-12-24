@@ -92,6 +92,14 @@ groomer settle it later". On a graph store that is a typed hint edge
 There is no merge: `sd dupes resolve --duplicate` is an ordinary close with
 outcome `superseded`. See [hint mode](duplicate-intake.md#hint-mode).
 
+## Waiting on a resource
+
+The intent is "this is finished on our side; tell me what it waits for, and move
+it when that happens". On a graph store the thing waited for is a node, so the
+wait is an edge to it (`seeds:waitsOn`), not a label or a comment. An event
+about the node finds its waiters through the edge. There is no new status:
+`in_review` already means an open pull request. See [waiting on CI](waits.md).
+
 ## Recipient mailbox view
 
 The inbox intent is "show a bounded unread page and tell me how much remains",

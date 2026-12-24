@@ -55,6 +55,7 @@ pub mod sync;
 pub mod sync_batch;
 pub mod validate;
 pub mod vocab;
+pub mod waits;
 
 #[cfg(feature = "native")]
 pub mod native;

@@ -202,6 +202,10 @@ pub fn target(name: &str) -> Option<Json> {
                     json!({"type":"object","required":["status","blockers"],"properties":{"status":{"type":"string"},"blockers":{"type":"array"}}}),
                 ),
                 (
+                    "waits",
+                    json!({"type":"object","required":["status","active","settled"],"properties":{"status":{"type":"string"},"active":{"type":"array"},"settled":{"type":"array"}}}),
+                ),
+                (
                     "dependencies",
                     json!({"type": "array", "items": edge.clone()}),
                 ),

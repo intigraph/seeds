@@ -29,6 +29,7 @@ use std::{
 
 pub(super) mod debug_phases;
 mod freshness_metrics;
+mod pauses;
 mod query_scope;
 mod query_terms;
 mod refusals;
@@ -1360,6 +1361,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
     let mut stats_at: u64 = 0;
     let mut refusals = refusals::Refusals::default();
     let mut refresh = snapshot::Refresh::startup(origin, c.snapshot.as_deref(), &board);
+    let mut pauses = pauses::Pauses::new(Instant::now());
     loop {
         let (now, changed) = clock.sample();
         if changed {
@@ -1461,17 +1463,19 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                 }
                 released += 1;
                 let waited = now.saturating_sub(since);
-                answer(
-                    &mut stream,
-                    request,
-                    &mut board,
-                    &c,
-                    cfg,
-                    &mut clock,
-                    since,
-                    waited,
-                    &mut refusals,
-                );
+                pauses.answering(|| {
+                    answer(
+                        &mut stream,
+                        request,
+                        &mut board,
+                        &c,
+                        cfg,
+                        &mut clock,
+                        since,
+                        waited,
+                        &mut refusals,
+                    )
+                });
             }
             // A long park outlives one proof: keep asking, inside the
             // Liveness rate limit, so a proof delayed behind a write burst is
@@ -1484,6 +1488,7 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                 }
             }
         }
+        pauses.pass(Instant::now(), refresh.writing());
         if let Some(path) = c.snapshot.as_ref() {
             snapshot::refresh_if_due(&board, path, &mut refresh, now);
         }
@@ -1500,6 +1505,9 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                 refresh.stats(SystemTime::now(), board.applied_source_tx()),
                 memory_line(&fs::read_to_string("/proc/self/status").unwrap_or_default())
             );
+            for line in pauses.report() {
+                eprintln!("{line}");
+            }
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -1565,17 +1573,19 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
                             let park = park_ms(&request, cfg);
                             parked.park((stream, request), accepted, accepted.saturating_add(park));
                         } else {
-                            answer(
-                                &mut stream,
-                                request,
-                                &mut board,
-                                &c,
-                                cfg,
-                                &mut clock,
-                                accepted,
-                                0,
-                                &mut refusals,
-                            );
+                            pauses.answering(|| {
+                                answer(
+                                    &mut stream,
+                                    request,
+                                    &mut board,
+                                    &c,
+                                    cfg,
+                                    &mut clock,
+                                    accepted,
+                                    0,
+                                    &mut refusals,
+                                )
+                            });
                         }
                     }
                 }

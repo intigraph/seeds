@@ -561,11 +561,11 @@ impl ImageSource {
 
 #[cfg(all(test, unix))]
 impl ImageSource {
-    pub(super) fn pad_for_measurement(&self) {
+    pub(super) fn pad_for_measurement(&self, mib: usize) {
         let conn = self.connection().unwrap();
         conn.execute_batch("CREATE TABLE padding(data BLOB);")
             .unwrap();
-        for _ in 0..3365 {
+        for _ in 0..mib {
             conn.execute("INSERT INTO padding VALUES(zeroblob(1048576))", [])
                 .unwrap();
         }

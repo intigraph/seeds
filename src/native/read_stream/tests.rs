@@ -3937,7 +3937,7 @@ fn snapshot_shutdown_and_lineage_end_cancel_without_waiting() {
 fn snapshot_peak_memory() {
     let mut f = Fixture::new();
     let path = f._dir.path().join("scale.snapshot");
-    f.board.image_source().unwrap().pad_for_measurement();
+    f.board.image_source().unwrap().pad_for_measurement(3365);
     f.prove(2, 20);
     let memory = || {
         let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -3971,4 +3971,63 @@ fn snapshot_peak_memory() {
         "bytes={} reads={reads} longest_read={longest:?}",
         fs::metadata(path).unwrap().len()
     );
+}
+
+/// Whether an image write slows the reads beside it. Compares cold `ready`
+/// reads without and with one. Run it alone, with --release --ignored
+/// --nocapture and TMPDIR on a disk, inside a memory limit like the service's:
+/// systemd-run --user --scope -p MemoryHigh=1500M -p MemoryMax=1900M.
+/// The slowdown it looks for needs the image not to fit in that limit.
+#[test]
+#[ignore = "requires about 2 GiB of RAM and 2 GiB of disk; prints a comparison"]
+fn snapshot_read_contention() {
+    let mut f = Fixture::new();
+    for chunk in 0..6u8 {
+        let items: Vec<_> = (0..250)
+            .map(|i| engine::BulkItem {
+                req: CreateReq {
+                    title: format!("seed {chunk} {i}"),
+                    description: Some("body text ".repeat(30)),
+                    ..Default::default()
+                },
+                notes: None,
+                design: None,
+            })
+            .collect();
+        engine::create_many(&mut f.source, &context(), &items, false).unwrap();
+        f.prove(2 + chunk, 20 + u64::from(chunk));
+    }
+    f.board.image_source().unwrap().pad_for_measurement(1024);
+    f.prove(9, 40);
+    let path = f._dir.path().join("contention.snapshot");
+    let read = |f: &mut Fixture| {
+        f.board.drop_read_memo();
+        let request = f.request(&["sd", "--json", "ready"]);
+        let started = Instant::now();
+        render(&mut f.board, &f.config, &f.cfg, request, 42).unwrap();
+        started.elapsed()
+    };
+    let report = |name: &str, mut took: Vec<Duration>| {
+        took.sort();
+        let mean = took.iter().sum::<Duration>() / u32::try_from(took.len()).unwrap();
+        eprintln!(
+            "{name}: reads={} mean={mean:?} median={:?} longest={:?}",
+            took.len(),
+            took[took.len() / 2],
+            took[took.len() - 1]
+        );
+    };
+    read(&mut f);
+    for _ in 0..3 {
+        report("no write", (0..15).map(|_| read(&mut f)).collect());
+        let mut refresh = snapshot::Refresh::new(snapshot::Origin::Bootstrap);
+        let mut took = vec![];
+        while snapshot::refresh_if_due(&f.board, &path, &mut refresh, 0).is_none() {
+            let one = read(&mut f);
+            took.push(one);
+            // As the serving loop does, leave time between reads.
+            thread::sleep(one);
+        }
+        report("write", took);
+    }
 }

@@ -308,6 +308,38 @@ impl Gate {
     }
 }
 
+/// Copy steps (up to 256 KiB each) between two releases of the image's pages.
+const RELEASE_STEPS: usize = 64;
+
+/// Write the image's dirty pages to disk and drop them from the page cache.
+/// They count towards the reader's own memory limit, and an image is as large
+/// as the replica: left to pile up they reach the limit, and then the kernel
+/// stalls the copy while it holds the pager lock that every read needs. Call
+/// it between steps, when the worker does not hold that lock.
+/// Best effort: the final sync is what makes the image durable.
+fn release_pages(file: &fs::File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is open for the whole block and neither call touches
+        // this process's memory. A zero length means to the end of the file.
+        unsafe {
+            libc::sync_file_range(
+                fd,
+                0,
+                0,
+                libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                    | libc::SYNC_FILE_RANGE_WRITE
+                    | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+            );
+            libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+}
+
 struct Temporary {
     path: PathBuf,
     published: bool,
@@ -443,6 +475,10 @@ impl Refresh {
         }
     }
 
+    /// An image write is running, or finished and not yet reaped.
+    pub(super) fn writing(&self) -> bool {
+        self.running.is_some()
+    }
     pub(super) fn applied(&mut self) {
         self.dirty = true;
     }
@@ -484,6 +520,9 @@ impl Refresh {
                         }
                         drop(cancel.check()?);
                         steps += 1;
+                        if steps % RELEASE_STEPS == 0 {
+                            release_pages(&file);
+                        }
                         Ok(())
                     })?;
                     drop(cancel.check()?);
@@ -562,6 +601,43 @@ pub(super) fn refresh_if_due(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn released_pages_leave_the_cache_and_keep_their_content() {
+        use std::os::fd::AsRawFd;
+        const LEN: usize = 4 << 20;
+        // Not the default temporary directory: a tmpfs never drops its pages.
+        let mut file = tempfile::tempfile_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let cached = |file: &fs::File| {
+            let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+            let mut seen = vec![0u8; LEN.div_ceil(page)];
+            // SAFETY: a private read-only mapping of LEN bytes the file has,
+            // unmapped here, with one result byte per page.
+            unsafe {
+                let map = libc::mmap(
+                    std::ptr::null_mut(),
+                    LEN,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                );
+                assert_ne!(map, libc::MAP_FAILED);
+                assert_eq!(libc::mincore(map, LEN, seen.as_mut_ptr().cast()), 0);
+                libc::munmap(map, LEN);
+            }
+            seen.iter().filter(|p| **p & 1 == 1).count() * page
+        };
+        file.write_all(&vec![7; LEN]).unwrap();
+        assert!(cached(&file) > LEN / 2);
+        release_pages(&file);
+        assert!(cached(&file) < LEN / 4, "{} bytes left", cached(&file));
+        let mut back = vec![];
+        std::io::Seek::rewind(&mut file).unwrap();
+        file.read_to_end(&mut back).unwrap();
+        assert!(back == vec![7; LEN]);
+    }
 
     #[test]
     fn snapshot_retry_and_age() {

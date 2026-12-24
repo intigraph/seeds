@@ -4518,9 +4518,14 @@ fn snapshot_writes_at_real_size() {
         let refreshed = image_writes_beside_commits(mib, every_ms, 0, 10, Writes::Refresh);
         let control = image_writes_beside_commits(mib, every_ms, 0, 10, Writes::Copy);
         assert_eq!(refreshed.written, 10, "refreshes written");
-        assert!(control.written < 9, "{} copies written", control.written);
+        // On a fast disk a copy can finish inside a 4 s gap between
+        // commits; at a commit a second it cannot.
+        if every_ms <= 1_000 {
+            assert!(control.written < 9, "{} copies written", control.written);
+        }
         eprintln!(
-            "read p99: none {} us, refresh {} us, copy {} us",
+            "{} of 10 copies written; read p99: none {} us, refresh {} us, copy {} us",
+            control.written,
             base.read_us(0.99),
             refreshed.read_us(0.99),
             control.read_us(0.99)

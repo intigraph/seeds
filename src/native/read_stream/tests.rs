@@ -55,7 +55,10 @@ fn pinned_packet(
             destination,
         },
         dir,
-        &Limits::default(),
+        &Limits {
+            disk_floor_bytes: 1 << 26,
+            ..Limits::default()
+        },
     )
     .unwrap();
     let records: Vec<Value> = fs::read_to_string(&cut.spool)
@@ -4123,3 +4126,744 @@ fn snapshot_read_contention() {
 
 #[path = "tests/owner.rs"]
 mod owner;
+
+/// What starts an image copy over: only a commit to the in-memory replica,
+/// which each source transaction makes twice (its records, then the coverage
+/// that moves the watermark). Reads, challenges and a proof that leaves the
+/// watermark where it is commit nothing.
+#[test]
+fn snapshot_restart_causes() {
+    let mut f = Fixture::new();
+    f.prove(2, 20);
+    f.board.image_source().unwrap().pad_for_measurement(4);
+    f.prove(3, 30);
+    let dir = f._dir.path().to_owned();
+    let mut n = 0;
+    let mut restarts = |f: &mut Fixture, act: &mut dyn FnMut(&mut Fixture)| {
+        n += 1;
+        let source = f.board.image_source().unwrap();
+        source.restarted_by(&dir.join(format!("probe{n}")), || act(f))
+    };
+    assert!(!restarts(&mut f, &mut |_| {}));
+    assert!(!restarts(&mut f, &mut |f| {
+        f.board.drop_read_memo();
+        f.board.read(40, 5000, |b, _| b.snapshot(None)).unwrap();
+    }));
+    assert!(!restarts(&mut f, &mut |f| {
+        f.board.challenge([9; 16], 41).unwrap();
+    }));
+    assert!(!restarts(&mut f, &mut |f| f.prove(4, 50)));
+    update_during_copy(&mut f, 5);
+    f.board.challenge([10; 16], 55).unwrap();
+    engine::create(
+        &mut f.source,
+        &context(),
+        &CreateReq {
+            title: "during".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (frames, answered) = f
+        .session
+        .poll(f.source.store(), 100, Some([10; 16]))
+        .unwrap();
+    assert!(answered);
+    let mut causes = vec![];
+    for frame in frames {
+        if restarts(&mut f, &mut |f| {
+            f.board.apply_frame(frame.event, &frame.data, 60).unwrap();
+        }) {
+            causes.push(frame.event);
+        }
+    }
+    assert_eq!(causes, ["quipu.replicate.tx", "quipu.replicate.coverage"]);
+}
+
+/// How a harness writes its images.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Writes {
+    /// No image writes at all: the read-latency baseline.
+    None,
+    /// The old way: an online backup of the in-memory replica.
+    Copy,
+    /// Refresh the image file from the stream, beside the replica.
+    Refresh,
+}
+
+/// A refresh follower for tests: each session it opens is served by the
+/// harness from the fixture's source, through the returned channel.
+fn test_follower(
+    config: &Config,
+    limit: Duration,
+) -> (
+    snapshot::Follower,
+    mpsc::Receiver<(Request2, mpsc::SyncSender<Incoming>)>,
+) {
+    let (sessions, opened) = mpsc::channel();
+    let sessions = std::sync::Mutex::new(sessions);
+    let open: snapshot::OpenStream = Arc::new(move |board: &StreamBoard| {
+        let (frames, incoming) = mpsc::sync_channel(4096);
+        sessions
+            .lock()
+            .unwrap()
+            .send((board.stream_request()?, frames))
+            .map_err(|_| unknown("no harness"))?;
+        Ok(incoming)
+    });
+    (snapshot::Follower::new(config.clone(), open, limit), opened)
+}
+
+type Request2 = quipu::replicate_source::StreamRequest;
+
+/// Serve the refresh's own stream session from the source, as the source
+/// would: its open frame, then whatever it has past the cursor.
+struct Served {
+    opened: mpsc::Receiver<(Request2, mpsc::SyncSender<Incoming>)>,
+    live: Option<(Session, mpsc::SyncSender<Incoming>)>,
+    sessions: usize,
+}
+
+impl Served {
+    fn pump(&mut self, f: &Fixture) {
+        if let Ok((request, frames)) = self.opened.try_recv() {
+            let (session, open) = Session::open(
+                f.source.store(),
+                &request,
+                format!("refresh{}", self.sessions),
+                f.identity.clone(),
+            )
+            .unwrap();
+            self.sessions += 1;
+            let _ = frames.send(Ok((open.event.into(), open.data, Instant::now())));
+            self.live = Some((session, frames));
+        }
+        if let Some((session, frames)) = &mut self.live {
+            let (out, _) = session.poll(f.source.store(), 100, None).unwrap();
+            for frame in out {
+                if frames
+                    .send(Ok((frame.event.into(), frame.data, Instant::now())))
+                    .is_err()
+                {
+                    self.live = None;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// A refresh that runs out of time publishes the transactions it applied, and
+/// one that applied none fails and leaves the old image.
+#[test]
+fn a_refresh_that_runs_out_of_time_keeps_its_progress() {
+    let mut f = Fixture::new();
+    f.prove(2, 20);
+    let path = staging(&f).join("image");
+    fs::File::create(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    f.board.snapshot(&path).unwrap();
+    let old = f.board.applied_source_tx().unwrap();
+    let mut heads = Vec::new();
+    for n in 0..3u64 {
+        engine::update(
+            &mut f.source,
+            &context(),
+            std::slice::from_ref(&f.id),
+            &UpdateReq {
+                title: Some(format!("late {n}")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (frames, _) = f.session.poll(f.source.store(), 100, None).unwrap();
+        for frame in frames {
+            f.board
+                .apply_frame(frame.event, &frame.data, 100 + n)
+                .unwrap();
+        }
+        heads.push(f.board.applied_source_tx().unwrap());
+    }
+    // How many of the three transactions the source delivers in time.
+    for (delivered, written, expected) in [(0usize, false, old), (1, true, heads[0])] {
+        let (follower, opened) = test_follower(&f.config, Duration::from_secs(2));
+        let mut refresh =
+            snapshot::Refresh::startup(snapshot::Origin::Snapshot, Some(&path), &f.board);
+        refresh.follow_with(follower);
+        refresh.force_due();
+        assert_eq!(
+            snapshot::refresh_if_due(&f.board, &path, &mut refresh, 1),
+            None
+        );
+        let (request, frames) = opened.recv_timeout(Duration::from_secs(60)).unwrap();
+        let (mut session, open) = Session::open(
+            f.source.store(),
+            &request,
+            "late".into(),
+            f.identity.clone(),
+        )
+        .unwrap();
+        // A second copy finds the frame that completes the first transaction.
+        let mut probe = f.config.resume(&path).unwrap();
+        probe.apply_frame(open.event, &open.data, 1).unwrap();
+        frames
+            .send(Ok((open.event.into(), open.data, Instant::now())))
+            .unwrap();
+        if delivered > 0 {
+            let (out, _) = session.poll(f.source.store(), 100, None).unwrap();
+            for frame in out {
+                probe.apply_frame(frame.event, &frame.data, 1).unwrap();
+                frames
+                    .send(Ok((frame.event.into(), frame.data, Instant::now())))
+                    .unwrap();
+                if probe.applied_source_tx() == Some(heads[0]) {
+                    break;
+                }
+            }
+        }
+        // The session stays open and silent until the limit passes.
+        let outcome = loop {
+            if let Some(outcome) = snapshot::refresh_if_due(&f.board, &path, &mut refresh, 2) {
+                break outcome;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(outcome, written);
+        assert_eq!(snapshot::image_tx(&path), Some(expected));
+    }
+}
+
+/// This process's resident memory in bytes, if it can be read.
+fn resident_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let statm = fs::read_to_string("/proc/self/statm").ok()?;
+        let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        Some(pages * page)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        // SAFETY: `info` is a writable proc_taskinfo of `size` bytes.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                std::process::id() as libc::c_int,
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            )
+        };
+        (n == size).then_some(info.pti_resident_size)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
+/// What a harness run measured.
+#[derive(Debug, Default)]
+struct WriteRun {
+    /// The most resident memory any write added over the start of it.
+    extra_bytes: u64,
+    written: usize,
+    longest: Duration,
+    commits: u64,
+    reads: Vec<Duration>,
+}
+
+impl WriteRun {
+    fn read_us(&self, quantile: f64) -> u128 {
+        let mut reads = self.reads.clone();
+        reads.sort();
+        reads
+            .get(((reads.len() as f64 - 1.0) * quantile) as usize)
+            .map_or(0, Duration::as_micros)
+    }
+}
+
+/// Image writes beside a board that commits `every_ms` (0: every pass), with
+/// a challenge every scheduled interval and a read every 25 ms, run like
+/// the serving loop. Returns how many of `attempts` writes succeeded. Each
+/// written image must hold a transaction the board had while it was written;
+/// the last one is resumed and must catch up with the source. Each backup
+/// step takes at least `step_ms` (the copy only).
+fn image_writes_beside_commits(
+    mib: usize,
+    every_ms: u64,
+    step_ms: u64,
+    attempts: usize,
+    writes: Writes,
+) -> WriteRun {
+    let mut f = Fixture::new();
+    f.prove(2, 20);
+    if mib > 0 {
+        f.board.image_source().unwrap().pad_for_measurement(mib);
+    }
+    let dir = staging(&f);
+    let path = dir.join("image");
+    // The first image, as after a full replay.
+    fs::File::create(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    f.board.snapshot(&path).unwrap();
+    let origin = Instant::now();
+    let clock = || 1_000 + u64::try_from(origin.elapsed().as_millis()).unwrap();
+    let (mut next_commit, mut next_challenge) = (clock(), clock());
+    let mut next_read = clock();
+    let (mut nonce, mut pending) = (0u128, None);
+    let mut run = WriteRun::default();
+    let mut done = 0;
+    let mut writing: Option<(i64, Instant)> = None;
+    let mut resident_at_start = 0u64;
+    let (follower, opened) = test_follower(&f.config, Duration::from_secs(120));
+    let mut served = Served {
+        opened,
+        live: None,
+        sessions: 0,
+    };
+    let fresh = |follower: &snapshot::Follower, board: &StreamBoard| {
+        let mut refresh = match writes {
+            Writes::Refresh => {
+                let mut r =
+                    snapshot::Refresh::startup(snapshot::Origin::Snapshot, Some(&path), board);
+                r.follow_with(follower.clone());
+                r.force_due();
+                r
+            }
+            _ => snapshot::Refresh::new(snapshot::Origin::Bootstrap),
+        };
+        if step_ms > 0 {
+            refresh.step_hook = Some(Box::new(move |_| {
+                thread::sleep(Duration::from_millis(step_ms));
+            }));
+        }
+        refresh
+    };
+    let mut refresh = fresh(&follower, &f.board);
+    let started = Instant::now();
+    while done < attempts {
+        let now = clock();
+        if now >= next_commit {
+            run.commits += 1;
+            engine::update(
+                &mut f.source,
+                &context(),
+                std::slice::from_ref(&f.id),
+                &UpdateReq {
+                    title: Some(format!("commit {}", run.commits)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            next_commit = if every_ms == 0 {
+                now
+            } else {
+                next_commit + every_ms
+            };
+        }
+        if now >= next_challenge && pending.is_none() {
+            nonce += 1;
+            let n = nonce.to_be_bytes();
+            f.board.challenge(n, now).unwrap();
+            pending = Some(n);
+            next_challenge = now + CHALLENGE_INTERVAL_MS;
+        }
+        let (frames, answered) = f.session.poll(f.source.store(), 100, pending).unwrap();
+        if answered {
+            pending = None;
+        }
+        for frame in frames {
+            f.board.apply_frame(frame.event, &frame.data, now).unwrap();
+            refresh.applied();
+        }
+        served.pump(&f);
+        if now >= next_read {
+            next_read = now + 25;
+            let read = Instant::now();
+            let _ = f.board.read(now, 5000, |b, _| b.snapshot(None));
+            run.reads.push(read.elapsed());
+        }
+        if writes == Writes::None {
+            // As long as the slowest attempt below may take, once per attempt.
+            if started.elapsed() > Duration::from_secs(2) * (done as u32 + 1) {
+                done += 1;
+            }
+        } else {
+            if writing.is_some() {
+                let extra = resident_bytes()
+                    .unwrap_or(0)
+                    .saturating_sub(resident_at_start);
+                run.extra_bytes = run.extra_bytes.max(extra);
+            }
+            match snapshot::refresh_if_due(&f.board, &path, &mut refresh, now) {
+                None if writing.is_none() && refresh.writing() => {
+                    resident_at_start = resident_bytes().unwrap_or(0);
+                    writing = Some((f.board.applied_source_tx().unwrap(), Instant::now()));
+                }
+                None => {}
+                Some(ok) => {
+                    let (from, began) = writing.take().unwrap();
+                    run.longest = run.longest.max(began.elapsed());
+                    done += 1;
+                    if ok {
+                        run.written += 1;
+                        let tx = snapshot::image_tx(&path).unwrap();
+                        assert!(from <= tx && tx <= f.board.applied_source_tx().unwrap());
+                    }
+                    refresh = fresh(&follower, &f.board);
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    drop(refresh);
+    let leftovers: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n != "image")
+        .collect();
+    eprintln!(
+        "board {mib} MiB, a commit every {every_ms} ms, {writes:?}: {} of {attempts} written, \
+         longest attempt {:?}, {} commits, read p50 {} us p99 {} us max {} us, \
+         extra resident {} MiB",
+        run.written,
+        run.longest,
+        run.commits,
+        run.read_us(0.5),
+        run.read_us(0.99),
+        run.read_us(1.0),
+        run.extra_bytes >> 20
+    );
+    if writes == Writes::None {
+        return run;
+    }
+    // A worker may still be removing its temporary file.
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        leftovers.iter().all(|n| n.ends_with(".tmp")),
+        "{leftovers:?}"
+    );
+    if run.written > 0 {
+        let source_tx = f.source.store().latest_tx_id().unwrap();
+        f.board = f.config.resume(&path).unwrap();
+        let (session, open) = Session::open(
+            f.source.store(),
+            &f.board.stream_request().unwrap(),
+            "restart".into(),
+            f.identity.clone(),
+        )
+        .unwrap();
+        f.session = session;
+        let now = clock();
+        f.board.apply_frame(open.event, &open.data, now).unwrap();
+        f.prove(200, now + 1);
+        assert!(f.board.applied_source_tx().unwrap() >= source_tx);
+        let (title, _, _) = f
+            .board
+            .read(now + 2, 5000, |b, _| {
+                Ok(b.snapshot(None)?.seeds[&f.id].title.clone())
+            })
+            .unwrap();
+        assert_eq!(title, format!("commit {}", run.commits));
+    }
+    run
+}
+
+/// A copy of the in-memory replica is started over by every commit to it; a
+/// refresh of the image file follows the stream instead, so on a board that
+/// commits all the time every refresh is written and the copy is not.
+#[test]
+fn snapshot_writes_on_a_busy_board() {
+    assert_eq!(
+        image_writes_beside_commits(4, 0, 50, 10, Writes::Refresh).written,
+        10
+    );
+    // Each copy step takes 50 ms, so a copy spans several commits.
+    assert!(image_writes_beside_commits(4, 0, 50, 10, Writes::Copy).written < 9);
+}
+
+/// The same at 15 and 60 commits a minute on a board of real size, against
+/// the old copy and a run without image writes (the read-latency noise).
+/// Run it with --release --ignored --nocapture; SD_TEST_BOARD_MIB sets the
+/// size.
+#[test]
+#[ignore = "requires about 2 GiB of RAM and 3 GiB of disk; several minutes"]
+fn snapshot_writes_at_real_size() {
+    let mib = std::env::var("SD_TEST_BOARD_MIB").map_or(1024, |v| v.parse().unwrap());
+    for every_ms in [4_000, 1_000] {
+        let base = image_writes_beside_commits(mib, every_ms, 0, 10, Writes::None);
+        let refreshed = image_writes_beside_commits(mib, every_ms, 0, 10, Writes::Refresh);
+        let control = image_writes_beside_commits(mib, every_ms, 0, 10, Writes::Copy);
+        assert_eq!(refreshed.written, 10, "refreshes written");
+        // On a fast disk a copy can finish inside a 4 s gap between
+        // commits; at a commit a second it cannot.
+        if every_ms <= 1_000 {
+            assert!(control.written < 9, "{} copies written", control.written);
+        }
+        eprintln!(
+            "{} of 10 copies written; read p99: none {} us, refresh {} us, copy {} us",
+            control.written,
+            base.read_us(0.99),
+            refreshed.read_us(0.99),
+            control.read_us(0.99)
+        );
+    }
+}
+
+/// Feasibility: a copied image opened in place follows the signed stream with
+/// the same guarded applier, and still resumes afterwards.
+#[test]
+fn a_file_board_follows_the_stream_into_a_copied_image() {
+    let mut f = Fixture::new();
+    f.prove(2, 20);
+    let dir = staging(&f);
+    let image = dir.join("image");
+    fs::File::create(&image).unwrap();
+    f.board.snapshot(&image).unwrap();
+    let from = f.board.applied_source_tx().unwrap();
+    for i in 0..5 {
+        engine::update(
+            &mut f.source,
+            &context(),
+            std::slice::from_ref(&f.id),
+            &UpdateReq {
+                title: Some(format!("after {i}")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let head = f.source.store().latest_tx_id().unwrap();
+    let temp = dir.join("refresh");
+    fs::copy(&image, &temp).unwrap();
+    fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut board = f.config.follow_file(&temp).unwrap();
+    let (mut session, open) = Session::open(
+        f.source.store(),
+        &board.stream_request().unwrap(),
+        "refresh".into(),
+        f.identity.clone(),
+    )
+    .unwrap();
+    board.apply_frame(open.event, &open.data, 100).unwrap();
+    board.challenge([7; 16], 100).unwrap();
+    let (frames, answered) = session.poll(f.source.store(), 100, Some([7; 16])).unwrap();
+    assert!(answered);
+    for frame in frames {
+        board.apply_frame(frame.event, &frame.data, 101).unwrap();
+    }
+    let tx = board.applied_source_tx().unwrap();
+    assert!(tx > from && tx >= head, "{from} -> {tx}, head {head}");
+    drop(board);
+    let c = rusqlite::Connection::open(&temp).unwrap();
+    let mode: String = c
+        .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    drop(c);
+    eprintln!(
+        "files: {:?}",
+        fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(f.config.verify_image(&temp, tx).unwrap(), tx);
+    let mut resumed = f.config.resume(&temp).unwrap();
+    let (s2, open) = Session::open(
+        f.source.store(),
+        &resumed.stream_request().unwrap(),
+        "after".into(),
+        f.identity.clone(),
+    )
+    .unwrap();
+    f.session = s2;
+    resumed.apply_frame(open.event, &open.data, 200).unwrap();
+    f.board = resumed;
+    f.prove(8, 201);
+    let (title, _, _) = f
+        .board
+        .read(203, 5000, |b, _| {
+            Ok(b.snapshot(None)?.seeds[&f.id].title.clone())
+        })
+        .unwrap();
+    assert_eq!(title, "after 4");
+}
+
+/// Run one refresh of the image at `path` beside the fixture, serving its
+/// own stream session. Returns whether it was written.
+fn refresh_once(f: &mut Fixture, path: &Path) -> bool {
+    let (follower, opened) = test_follower(&f.config, Duration::from_secs(120));
+    let mut served = Served {
+        opened,
+        live: None,
+        sessions: 0,
+    };
+    let mut refresh = snapshot::Refresh::startup(snapshot::Origin::Snapshot, Some(path), &f.board);
+    refresh.follow_with(follower);
+    refresh.force_due();
+    let started = Instant::now();
+    loop {
+        served.pump(f);
+        if let Some(ok) = snapshot::refresh_if_due(&f.board, path, &mut refresh, 1_000) {
+            return ok;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60));
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Every file in `dir` but the image.
+fn beside(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n != "image")
+        .collect();
+    names.sort();
+    names
+}
+
+/// A refreshed image holds the same facts as a full replay of the source,
+/// and nothing is left beside it.
+#[test]
+fn a_refreshed_image_has_the_facts_of_a_full_replay() {
+    let mut f = Fixture::new();
+    f.prove(2, 20);
+    let dir = staging(&f);
+    let path = dir.join("image");
+    fs::File::create(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    f.board.snapshot(&path).unwrap();
+    for i in 0..4 {
+        engine::update(
+            &mut f.source,
+            &context(),
+            std::slice::from_ref(&f.id),
+            &UpdateReq {
+                title: Some(format!("refresh {i}")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    engine::create(
+        &mut f.source,
+        &context(),
+        &CreateReq {
+            title: "another".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    f.prove(3, 30);
+    let head = f.board.applied_source_tx().unwrap();
+    assert!(refresh_once(&mut f, &path));
+    assert_eq!(snapshot::image_tx(&path), Some(head));
+    assert!(beside(&dir).is_empty(), "{:?}", beside(&dir));
+    // The rollback-journal format of every image, which older readers open.
+    let header = fs::read(&path).unwrap();
+    assert_eq!(&header[18..20], &[1, 1]);
+    let read = |board: &mut StreamBoard, session: &mut Session, f: &Fixture, now: u64| {
+        board.challenge([now as u8; 16], now).unwrap();
+        let (frames, _) = session
+            .poll(f.source.store(), 100, Some([now as u8; 16]))
+            .unwrap();
+        for frame in frames {
+            board
+                .apply_frame(frame.event, &frame.data, now + 1)
+                .unwrap();
+        }
+        let (snap, _, _) = board.read(now + 2, 5000, |b, _| b.snapshot(None)).unwrap();
+        format!("{:?} {:?}", snap.seeds, snap.comments)
+    };
+    let mut resumed = f.config.resume(&path).unwrap();
+    let (mut s1, open) = Session::open(
+        f.source.store(),
+        &resumed.stream_request().unwrap(),
+        "resumed".into(),
+        f.identity.clone(),
+    )
+    .unwrap();
+    resumed.apply_frame(open.event, &open.data, 40).unwrap();
+    let mut replayed = f.config.bootstrap().unwrap();
+    let (mut s2, open) = Session::open(
+        f.source.store(),
+        &replayed.stream_request().unwrap(),
+        "replayed".into(),
+        f.identity.clone(),
+    )
+    .unwrap();
+    replayed.apply_frame(open.event, &open.data, 40).unwrap();
+    assert_eq!(
+        read(&mut resumed, &mut s1, &f, 50),
+        read(&mut replayed, &mut s2, &f, 60)
+    );
+}
+
+/// A broken, truncated or foreign image is refused: it stays as it was, and
+/// the refresh leaves nothing beside it.
+#[test]
+fn a_refresh_refuses_a_bad_image_and_keeps_it() {
+    let mut f = Fixture::new();
+    f.prove(2, 20);
+    let dir = staging(&f);
+    let path = dir.join("image");
+    fs::File::create(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    f.board.snapshot(&path).unwrap();
+    let good = fs::read(&path).unwrap();
+    let mut other = Fixture::new();
+    other.prove(2, 20);
+    let foreign = staging(&other).join("image");
+    fs::File::create(&foreign).unwrap();
+    other.board.snapshot(&foreign).unwrap();
+    let mut broken = good.clone();
+    for b in &mut broken[4096..8192] {
+        *b = 0x5a;
+    }
+    update_during_copy(&mut f, 3);
+    for (what, bytes) in [
+        ("truncated", good[..good.len() / 2].to_vec()),
+        ("broken", broken),
+        ("foreign", fs::read(&foreign).unwrap()),
+        ("not a database", b"not a database".repeat(512)),
+    ] {
+        fs::write(&path, &bytes).unwrap();
+        assert!(!refresh_once(&mut f, &path), "{what} image refreshed");
+        assert!(fs::read(&path).unwrap() == bytes, "{what} image changed");
+        assert!(beside(&dir).is_empty(), "{what}: {:?}", beside(&dir));
+    }
+    fs::write(&path, &good).unwrap();
+    assert!(refresh_once(&mut f, &path));
+}
+
+/// What a refresh or copy left when its process ended in the middle is
+/// removed at the next start; nothing else beside the image is.
+#[test]
+fn a_start_removes_what_a_stopped_refresh_left() {
+    let f = Fixture::new();
+    let dir = staging(&f);
+    let path = dir.join("image");
+    let ours = [
+        ".image.123.456.7.tmp",
+        ".image.123.456.7.tmp-wal",
+        ".image.123.456.7.tmp-shm",
+        ".image.123.456.7.tmp.writer-lease",
+    ];
+    let theirs = [
+        ".image.tmp",
+        ".image.x.456.7.tmp",
+        ".other.123.456.7.tmp",
+        "image-wal",
+        "notes",
+    ];
+    for name in ours.iter().chain(&theirs) {
+        fs::write(dir.join(name), b"left").unwrap();
+    }
+    snapshot::Refresh::startup(snapshot::Origin::Snapshot, Some(&path), &f.board);
+    let mut theirs: Vec<_> = theirs.iter().map(|s| s.to_string()).collect();
+    theirs.sort();
+    assert_eq!(beside(&dir), theirs);
+}

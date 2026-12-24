@@ -191,7 +191,8 @@ checks fail, the reader logs the reason, replays the pinned cut and writes a
 fresh image. A signed rebootstrap, revocation or epoch end on the stream
 deletes the image, so a restart never resumes a lineage the source has ended.
 One signed end keeps it: graphs that [moved to another
-owner](#when-the-source-moves) leave the old store's log as it was.
+owner](#when-the-source-moves) do not end the old store's log. The kept image is
+still [not a way back](#go-back-to-the-old-store) after the server returns them.
 Pinning a new cut therefore never needs the old image removed by hand. A
 chunked source transaction is buffered outside the store until its commit
 barrier, so no image holds part of one; the resumed stream replays it from the
@@ -358,8 +359,10 @@ A moved source is not a network failure. The reader asks again every 30 to 60
 seconds, without backoff and without another read path. Reads start again only
 after the admitted source answers a new challenge with a signed proof:
 
-- After a move of graphs that the server took back, the old store's log
-  continues, and so does the reader, from its own cursor.
+- After a move of graphs that the server took back, that proof does not come. The
+  reader's cursor is from before the move, and the server refuses to continue
+  from it. The reads stay refused until you [start the reader from a new
+  copy](#go-back-to-the-old-store).
 - After a signed change of store or epoch, this replica has ended and its image
   is deleted. If the admitted source returns, the refusal says so and asks for a
   restart, which replays the pinned bootstrap. The reader stops asking then.
@@ -392,8 +395,10 @@ board as the current one.
    `--check-snapshot` cannot help here: the old reader counts the transactions
    of another store, so the answer is `UNKNOWN`. The new reader must catch up on
    all owner writes since the copy, so use a recent one.
-4. Keep the old packet, manifest, bootstrap and a copy of the old image. They are
-   the way back.
+4. Keep the old packet, manifest, bootstrap and a copy of the old image until the
+   new reader works. They are still good if the server does not move the graphs
+   after all. After the move they are evidence, not a way back: [going
+   back](#go-back-to-the-old-store) needs a new copy.
 5. Restart once. Stop the old reader, retire its socket, put the new packet at
    the path that `read_stream_config` names, and start the reader. Check the log
    for `replay_load source=snapshot`, then make a board read.
@@ -403,16 +408,53 @@ new packet refuses a reply from the old reader, and the other way round.
 
 ### Go back to the old store
 
-1. Let the server give the graphs back to the old store first. Until then the old
-   packet gets `source_moved`.
-2. Stop the reader and retire its socket. Put the retained packet back at the
-   `read_stream_config` path, and the retained image at that packet's `snapshot`
-   path. The manifest and bootstrap are still in place. Start the reader.
+After the graphs have moved, going back needs one new copy, a new packet and one
+restart, the same as the switch did. The retained packet and image do not work.
 
-**Writes made on the owner after the switch are not in the old copy.** Not in the
-old image, and not in the old bootstrap. The old reader shows them only if the
-server wrote them into the old store when it took the graphs back; they then
-arrive through the stream. Check that on the server before you go back.
+1. Let the server give the graphs back to the old store first, and wait until that
+   is complete. From then on the owner's packet gets `source_moved`.
+2. Stop the reader and retire its socket.
+3. Make one new copy of the board from the server that has the graphs now, and
+   write a new packet for it. Follow steps 1 and 2 of [Prepare the
+   switch](#prepare-the-switch), with two differences: send `POST /share/asof`
+   without `owner_cut`, and leave `graph_set_owner` out of the packet. Use new
+   names for the manifest, the bootstrap and the `snapshot` path.
+4. Check the new packet. This replays the whole copy, but opens no network
+   connection and no socket:
+
+   ```text
+   sd read-stream --config /absolute/private/returned.json --check
+   ```
+
+5. Put the new packet at the path that `read_stream_config` names, and start the
+   reader. It replays the copy again, logs `replay_load source=bootstrap` and
+   writes a new image later. If that replay can exceed the start limit of your
+   service, [stage the image offline](#stage-the-image-offline) first.
+6. Make a board read. The reader is ready when the read succeeds, not when the
+   socket exists.
+
+**Board reads through the reader are not available from the switch back until the
+new reader is ready.** You cannot prepare the copy earlier to shorten this. Before
+the server gives the graphs back, the old store has only the board as it was at the
+move, and the server refuses to continue from a copy of that too. Expect minutes.
+The time grows with the size of the board: the copy, the check and the start each
+go through all of it.
+
+**The server refuses the old packet and the old image, and this is not a fault.**
+Both continue from a position before the move. The server answers their stream
+request with HTTP 409 and the code `member_migration_boundary`, because the old
+copy does not have the writes made on the owner. The new copy has them: the server
+writes them into the old store when it gives the graphs back.
+
+The reader does not show that code. With the old packet:
+
+- `--check` still passes, because it does not ask the server;
+- a start can still log `replay_load source=snapshot`;
+- every board read is refused with `freshness_unknown`, or with `source_moved` if
+  the reader has run since before the move. Waiting does not help.
+
+Keep the retained packet, manifest, bootstrap and image until the new reader works.
+They are evidence of the board before the move, not a way back.
 
 ## Read-only projection queries
 

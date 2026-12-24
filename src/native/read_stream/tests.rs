@@ -55,7 +55,10 @@ fn pinned_packet(
             destination,
         },
         dir,
-        &Limits::default(),
+        &Limits {
+            disk_floor_bytes: 1 << 26,
+            ..Limits::default()
+        },
     )
     .unwrap();
     let records: Vec<Value> = fs::read_to_string(&cut.spool)
@@ -4329,4 +4332,84 @@ fn snapshot_writes_at_real_size() {
         assert!(held >= 9, "{held} of 10 written with the hold");
         assert!(control < 9, "{control} of 10 written without it");
     }
+}
+
+/// Feasibility: a copied image opened in place follows the signed stream with
+/// the same guarded applier, and still resumes afterwards.
+#[test]
+fn a_file_board_follows_the_stream_into_a_copied_image() {
+    let mut f = Fixture::new();
+    f.prove(2, 20);
+    let dir = staging(&f);
+    let image = dir.join("image");
+    fs::File::create(&image).unwrap();
+    f.board.snapshot(&image).unwrap();
+    let from = f.board.applied_source_tx().unwrap();
+    for i in 0..5 {
+        engine::update(
+            &mut f.source,
+            &context(),
+            std::slice::from_ref(&f.id),
+            &UpdateReq {
+                title: Some(format!("after {i}")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let head = f.source.store().latest_tx_id().unwrap();
+    let temp = dir.join("refresh");
+    fs::copy(&image, &temp).unwrap();
+    fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut board = f.config.follow_file(&temp).unwrap();
+    let (mut session, open) = Session::open(
+        f.source.store(),
+        &board.stream_request().unwrap(),
+        "refresh".into(),
+        f.identity.clone(),
+    )
+    .unwrap();
+    board.apply_frame(open.event, &open.data, 100).unwrap();
+    board.challenge([7; 16], 100).unwrap();
+    let (frames, answered) = session
+        .poll(f.source.store(), 100, Some([7; 16]))
+        .unwrap();
+    assert!(answered);
+    for frame in frames {
+        board.apply_frame(frame.event, &frame.data, 101).unwrap();
+    }
+    let tx = board.applied_source_tx().unwrap();
+    assert!(tx > from && tx >= head, "{from} -> {tx}, head {head}");
+    drop(board);
+    let c = rusqlite::Connection::open(&temp).unwrap();
+    let mode: String = c
+        .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    drop(c);
+    eprintln!(
+        "files: {:?}",
+        fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(f.config.verify_image(&temp, tx).unwrap(), tx);
+    let mut resumed = f.config.resume(&temp).unwrap();
+    let (s2, open) = Session::open(
+        f.source.store(),
+        &resumed.stream_request().unwrap(),
+        "after".into(),
+        f.identity.clone(),
+    )
+    .unwrap();
+    f.session = s2;
+    resumed.apply_frame(open.event, &open.data, 200).unwrap();
+    f.board = resumed;
+    f.prove(8, 201);
+    let (title, _, _) = f
+        .board
+        .read(203, 5000, |b, _| Ok(b.snapshot(None)?.seeds[&f.id].title.clone()))
+        .unwrap();
+    assert_eq!(title, "after 4");
 }

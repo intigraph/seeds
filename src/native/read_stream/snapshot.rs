@@ -24,18 +24,6 @@ pub(super) const REFRESH_EVERY_MS: u64 = 15 * 60 * 1000;
 
 const FIRST_RETRY_MS: u64 = 60_000;
 
-/// The longest time applied frames wait for a running image copy.
-///
-/// The replica is an in-memory database, and SQLite's online backup of one
-/// starts over from its first page at every commit to it: such a pager has no
-/// file to write the committed pages through, so it cannot update the pages
-/// already copied. Every source transaction is two commits here, its records
-/// and the coverage that follows them. On a busy board a copy that takes
-/// longer than the gap between two transactions never finishes. While a copy
-/// runs, the serving loop leaves frames queued instead, for at most this long
-/// and only while reads keep their full headroom, so no read waits for it.
-pub(super) const HOLD_MS: u64 = 2_000;
-
 /// What `--write-snapshot` wrote.
 #[derive(Debug)]
 pub(super) struct Offline {
@@ -197,6 +185,22 @@ impl Config {
                     "snapshot image resumed at source_tx {other:?}, not the bootstrap's {source_tx}"
                 ))),
             })
+    }
+
+    /// A private copy of an image, opened in place to follow the stream.
+    pub(super) fn follow_file(&self, path: &Path) -> Result<StreamBoard> {
+        let pinned = private_file(&self.manifest, 1024 * 1024)?;
+        if super::super::attest::sha256_hex(&pinned) != self.manifest_sha256 {
+            return Err(unknown("bootstrap manifest differs from its operator pin"));
+        }
+        StreamBoard::follow_file_of(
+            self.source_kind(),
+            &self.graph,
+            decode(&pinned)?,
+            &self.binding(),
+            &self.stream_key,
+            path,
+        )
     }
 
     pub(super) fn resume(&self, path: &Path) -> Result<StreamBoard> {
@@ -493,24 +497,6 @@ impl Refresh {
         self.running.is_some()
     }
 
-    /// Whether the serving loop leaves frames queued in this pass: a copy is
-    /// running, began less than [`HOLD_MS`] ago, and `fresh` says reads still
-    /// have their full headroom and none is parked. Frames are never held
-    /// while the projection is short of its freshness limit.
-    pub(super) fn holds_frames(&self, fresh: bool) -> bool {
-        fresh
-            && self.running.as_ref().is_some_and(|job| {
-                !job.worker.is_finished() && job.started.elapsed() < Duration::from_millis(HOLD_MS)
-            })
-    }
-
-    /// Whether this pass may call [`refresh_if_due`]. A due copy starts just
-    /// after a proof, when the hold has the most headroom to give it, or at
-    /// once when reads have no headroom to keep (no proof, or a stale one).
-    /// A running copy is always reaped.
-    pub(super) fn may_start(&self, proved: bool, fresh: bool) -> bool {
-        self.running.is_some() || proved || !fresh
-    }
     pub(super) fn applied(&mut self) {
         self.dirty = true;
     }

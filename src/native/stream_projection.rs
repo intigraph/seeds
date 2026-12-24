@@ -182,6 +182,35 @@ impl StreamBoard {
         let trust = Self::trust(graph, &manifest, expected, key)?;
         let (store, image) = replica_db(Some(image))
             .map_err(|_| SdError::refused("replica snapshot is not a store image"))?;
+        Self::resumed(kind, graph, manifest, trust, store, image)
+    }
+
+    /// [`Self::resume_of`], but the replica is the image FILE itself, opened
+    /// in place: every frame applied commits to that file. Only for a private
+    /// copy of an image that no other process reads.
+    pub fn follow_file_of(
+        kind: SourceKind,
+        graph: &str,
+        manifest: Manifest,
+        expected: &SourceBinding,
+        key: &str,
+        image: &Path,
+    ) -> Result<Self> {
+        let trust = Self::trust(graph, &manifest, expected, key)?;
+        let (store, image) = file_db(image)
+            .map_err(|_| SdError::refused("replica snapshot is not a store image"))?;
+        Self::resumed(kind, graph, manifest, trust, store, image)
+    }
+
+    /// The guards every resumed image passes, wherever its pages live.
+    fn resumed(
+        kind: SourceKind,
+        graph: &str,
+        manifest: Manifest,
+        trust: BootstrapTrust,
+        store: Store,
+        image: rusqlite::Connection,
+    ) -> Result<Self> {
         if image_kind(&image)? != kind {
             return Err(SdError::refused(match kind {
                 SourceKind::Store => {
@@ -691,6 +720,23 @@ fn replica_db(image: Option<&Path>) -> Result<(Store, rusqlite::Connection)> {
         copy(&source, &mut copies)?;
     }
     let store = Store::open(&uri)?;
+    Ok((store, copies))
+}
+
+/// A replica that is an image file opened in place, with a second connection
+/// to the same file.
+fn file_db(path: &Path) -> Result<(Store, rusqlite::Connection)> {
+    let name = path
+        .to_str()
+        .ok_or_else(|| SdError::refused("replica snapshot path is not UTF-8"))?;
+    let copies = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(image_error)?;
+    // Refuse what is not a database before the store would initialize it.
+    image_kind(&copies)?;
+    let store = Store::open(name)?;
     Ok((store, copies))
 }
 

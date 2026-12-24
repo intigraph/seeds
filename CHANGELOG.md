@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.49.1] - 2026-12-24
+
+### Fixed
+
+- *(read-stream)* Refresh the restart image from the stream, not the live replica (#583) ([e09db4f](https://github.com/scbrown/seeds/commit/e09db4fbb816dd39520802a89a1a6f281bb0f5f8))
+
 ## [0.49.0] - 2026-12-24
 
 ### Added

@@ -19,8 +19,12 @@ use super::super::stream_projection::SNAPSHOT_RESTART_LIMIT;
 use super::*;
 use std::sync::{Arc, Mutex};
 
-/// Normal refresh interval after bootstrap or a completed write.
-pub(super) const REFRESH_EVERY_MS: u64 = 15 * 60 * 1000;
+/// Normal refresh interval after bootstrap or a completed write. A refresh
+/// rewrites the whole image, so the interval sets the bytes written per day.
+pub(super) const REFRESH_EVERY_MS: u64 = 60 * 60 * 1000;
+
+/// The longest wait after a first copy that kept starting over.
+const MAX_RETRY_MS: u64 = 15 * 60 * 1000;
 
 const FIRST_RETRY_MS: u64 = 60_000;
 
@@ -519,7 +523,7 @@ impl Refresh {
                 if e.message == SNAPSHOT_RESTART_LIMIT {
                     self.restart_limits += 1;
                     self.delay = self.next_retry;
-                    self.next_retry = (self.delay * 2).min(REFRESH_EVERY_MS);
+                    self.next_retry = (self.delay * 2).min(MAX_RETRY_MS);
                 }
                 format!("not written: {}", refusal_reason(&e.message))
             }
@@ -656,8 +660,9 @@ pub(super) struct Follower {
     limit: Duration,
 }
 
-/// A refresh that has not caught up with the serving replica by then fails,
-/// and the old image stays.
+/// A refresh stops following the stream after this time. What it applied by
+/// then is published, so an old image catches up over several refreshes. If it
+/// applied nothing, it fails and the old image stays.
 pub(super) const FOLLOW_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 impl Follower {
@@ -818,15 +823,19 @@ fn copy_image(from: &fs::File, to: &mut fs::File, cancel: &Gate) -> Result<u64> 
 }
 
 /// Apply frames from a session of the refresh's own until the copy holds
-/// `target`. A frame that ends the lineage fails the refresh: the serving
+/// `target`, or until the time limit if the copy advanced at all. A frame that ends the lineage fails the refresh: the serving
 /// loop sees the same frame and discards the image.
 fn follow(board: &mut StreamBoard, f: &Follower, target: i64, cancel: &Gate) -> Result<()> {
+    let from = board.applied_source_tx();
     let incoming = (f.open)(board)?;
     let started = Instant::now();
     loop {
         drop(cancel.check()?);
         let elapsed = started.elapsed();
         if elapsed >= f.limit {
+            if board.applied_source_tx() > from {
+                return Ok(());
+            }
             return Err(unknown("snapshot refresh did not catch up"));
         }
         let now = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);

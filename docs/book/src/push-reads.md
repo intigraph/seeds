@@ -66,7 +66,7 @@ length. Measured on a synthetic cut of real seed facts:
 | 1,000,000 facts | 88–98 s | 0.43 s (540 MB image, written in 1.3 s) |
 
 With `snapshot` set, the reader starts serving after bootstrap and schedules
-the first image on a worker. After a successful write, the reader waits 15 minutes
+the first image on a worker. After a successful write, the reader waits an hour
 and requires newly applied frames before refreshing. Only one write runs at a time.
 
 **The first image** after a full replay has no older image to start from.
@@ -91,7 +91,7 @@ busy board, a copy that takes longer than the gap between two source
 transactions never finishes. After two restarts, a third restart or
 exhaustion of a three-pass page budget abandons the attempt. After a restart
 limit the reader retries after 1, 2, 4, 8 and then 15 minutes until a write
-succeeds and resets the delay. Other failures wait 15 minutes.
+succeeds and resets the delay. Other failures wait an hour.
 
 **Every later image is a refresh of the image file**, and never reads the
 serving replica's memory. The worker:
@@ -103,8 +103,9 @@ serving replica's memory. The worker:
    epoch, a signed bootstrap and a committed cursor;
 3. opens a stream session of its own from the copy's cursor and applies its
    frames with the same guarded applier, until the copy holds the
-   transaction the serving replica had when the refresh started (at most
-   5 minutes), then drops the session;
+   transaction the serving replica had when the refresh started, then drops
+   the session. It stops after 5 minutes and keeps what it applied, so an
+   old image catches up over several refreshes;
 4. closes the board, opens the file again under the same guards and checks
    that it resumes at that cursor, folds the write-ahead log back into the
    file (`journal_mode=DELETE`, the format every image has, which 0.47.0
@@ -126,10 +127,9 @@ serving loop as before: it cancels the refresh and removes the image. If the
 image is missing, the next write is a copy of the replica again.
 
 A refresh costs one image's worth of disk writes plus the frames applied: at
-one refresh every 15 minutes, a 4.6 GB image is about 96 refreshes and
-440 GB written a day. That is above 200 GB a day; for an image that large an
-interval of an hour (about 110 GB a day) fits better. The interval is fixed
-at 15 minutes today.
+one refresh an hour, a 4.6 GB image is about 110 GB written a day. The
+interval is fixed. An image can therefore be a little over an hour old when a
+reader restarts, and the restart replays that gap.
 
 Each completed image contains the facts and cursor of one committed state.
 The image format does not change. A failed attempt logs `snapshot not
@@ -215,7 +215,7 @@ and head movement too. Reads are unavailable from stop until the new reader
 has a fresh signed proof. A socket alone does not signal readiness.
 
 1. Prefer the serving reader's refreshed snapshot under the same pin. It
-   refreshes at most once per 15 minutes after frames arrive. Check its
+   refreshes at most once an hour after frames arrive. Check its
    actual lag just before the upgrade with the command below, using the
    configured snapshot path as the image argument. Preserve the image and
    its private directory across package replacement.

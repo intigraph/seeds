@@ -4195,6 +4195,7 @@ enum Writes {
 /// harness from the fixture's source, through the returned channel.
 fn test_follower(
     config: &Config,
+    limit: Duration,
 ) -> (
     snapshot::Follower,
     mpsc::Receiver<(Request2, mpsc::SyncSender<Incoming>)>,
@@ -4210,10 +4211,7 @@ fn test_follower(
             .map_err(|_| unknown("no harness"))?;
         Ok(incoming)
     });
-    (
-        snapshot::Follower::new(config.clone(), open, Duration::from_secs(120)),
-        opened,
-    )
+    (snapshot::Follower::new(config.clone(), open, limit), opened)
 }
 
 type Request2 = quipu::replicate_source::StreamRequest;
@@ -4252,6 +4250,86 @@ impl Served {
                 }
             }
         }
+    }
+}
+
+/// A refresh that runs out of time publishes the transactions it applied, and
+/// one that applied none fails and leaves the old image.
+#[test]
+fn a_refresh_that_runs_out_of_time_keeps_its_progress() {
+    let mut f = Fixture::new();
+    f.prove(2, 20);
+    let path = staging(&f).join("image");
+    fs::File::create(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    f.board.snapshot(&path).unwrap();
+    let old = f.board.applied_source_tx().unwrap();
+    let mut heads = Vec::new();
+    for n in 0..3u64 {
+        engine::update(
+            &mut f.source,
+            &context(),
+            std::slice::from_ref(&f.id),
+            &UpdateReq {
+                title: Some(format!("late {n}")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (frames, _) = f.session.poll(f.source.store(), 100, None).unwrap();
+        for frame in frames {
+            f.board
+                .apply_frame(frame.event, &frame.data, 100 + n)
+                .unwrap();
+        }
+        heads.push(f.board.applied_source_tx().unwrap());
+    }
+    // How many of the three transactions the source delivers in time.
+    for (delivered, written, expected) in [(0usize, false, old), (1, true, heads[0])] {
+        let (follower, opened) = test_follower(&f.config, Duration::from_secs(2));
+        let mut refresh =
+            snapshot::Refresh::startup(snapshot::Origin::Snapshot, Some(&path), &f.board);
+        refresh.follow_with(follower);
+        refresh.force_due();
+        assert_eq!(
+            snapshot::refresh_if_due(&f.board, &path, &mut refresh, 1),
+            None
+        );
+        let (request, frames) = opened.recv_timeout(Duration::from_secs(60)).unwrap();
+        let (mut session, open) = Session::open(
+            f.source.store(),
+            &request,
+            "late".into(),
+            f.identity.clone(),
+        )
+        .unwrap();
+        // A second copy finds the frame that completes the first transaction.
+        let mut probe = f.config.resume(&path).unwrap();
+        probe.apply_frame(open.event, &open.data, 1).unwrap();
+        frames
+            .send(Ok((open.event.into(), open.data, Instant::now())))
+            .unwrap();
+        if delivered > 0 {
+            let (out, _) = session.poll(f.source.store(), 100, None).unwrap();
+            for frame in out {
+                probe.apply_frame(frame.event, &frame.data, 1).unwrap();
+                frames
+                    .send(Ok((frame.event.into(), frame.data, Instant::now())))
+                    .unwrap();
+                if probe.applied_source_tx() == Some(heads[0]) {
+                    break;
+                }
+            }
+        }
+        // The session stays open and silent until the limit passes.
+        let outcome = loop {
+            if let Some(outcome) = snapshot::refresh_if_due(&f.board, &path, &mut refresh, 2) {
+                break outcome;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(outcome, written);
+        assert_eq!(snapshot::image_tx(&path), Some(expected));
     }
 }
 
@@ -4338,7 +4416,7 @@ fn image_writes_beside_commits(
     let mut done = 0;
     let mut writing: Option<(i64, Instant)> = None;
     let mut resident_at_start = 0u64;
-    let (follower, opened) = test_follower(&f.config);
+    let (follower, opened) = test_follower(&f.config, Duration::from_secs(120));
     let mut served = Served {
         opened,
         live: None,
@@ -4616,7 +4694,7 @@ fn a_file_board_follows_the_stream_into_a_copied_image() {
 /// Run one refresh of the image at `path` beside the fixture, serving its
 /// own stream session. Returns whether it was written.
 fn refresh_once(f: &mut Fixture, path: &Path) -> bool {
-    let (follower, opened) = test_follower(&f.config);
+    let (follower, opened) = test_follower(&f.config, Duration::from_secs(120));
     let mut served = Served {
         opened,
         live: None,

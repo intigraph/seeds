@@ -4255,9 +4255,40 @@ impl Served {
     }
 }
 
+/// This process's resident memory in bytes, if it can be read.
+fn resident_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let statm = fs::read_to_string("/proc/self/statm").ok()?;
+        let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        Some(pages * page)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        // SAFETY: `info` is a writable proc_taskinfo of `size` bytes.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                std::process::id() as libc::c_int,
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            )
+        };
+        (n == size).then_some(info.pti_resident_size)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
 /// What a harness run measured.
 #[derive(Debug, Default)]
 struct WriteRun {
+    /// The most resident memory any write added over the start of it.
+    extra_bytes: u64,
     written: usize,
     longest: Duration,
     commits: u64,
@@ -4306,6 +4337,7 @@ fn image_writes_beside_commits(
     let mut run = WriteRun::default();
     let mut done = 0;
     let mut writing: Option<(i64, Instant)> = None;
+    let mut resident_at_start = 0u64;
     let (follower, opened) = test_follower(&f.config);
     let mut served = Served {
         opened,
@@ -4380,8 +4412,15 @@ fn image_writes_beside_commits(
                 done += 1;
             }
         } else {
+            if writing.is_some() {
+                let extra = resident_bytes()
+                    .unwrap_or(0)
+                    .saturating_sub(resident_at_start);
+                run.extra_bytes = run.extra_bytes.max(extra);
+            }
             match snapshot::refresh_if_due(&f.board, &path, &mut refresh, now) {
                 None if writing.is_none() && refresh.writing() => {
+                    resident_at_start = resident_bytes().unwrap_or(0);
                     writing = Some((f.board.applied_source_tx().unwrap(), Instant::now()));
                 }
                 None => {}
@@ -4408,13 +4447,15 @@ fn image_writes_beside_commits(
         .collect();
     eprintln!(
         "board {mib} MiB, a commit every {every_ms} ms, {writes:?}: {} of {attempts} written, \
-         longest attempt {:?}, {} commits, read p50 {} us p99 {} us max {} us",
+         longest attempt {:?}, {} commits, read p50 {} us p99 {} us max {} us, \
+         extra resident {} MiB",
         run.written,
         run.longest,
         run.commits,
         run.read_us(0.5),
         run.read_us(0.99),
-        run.read_us(1.0)
+        run.read_us(1.0),
+        run.extra_bytes >> 20
     );
     if writes == Writes::None {
         return run;

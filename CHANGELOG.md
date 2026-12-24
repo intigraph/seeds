@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.48.0] - 2026-12-24
+
+### Added
+
+- *(waits)* Record the CI run an in-review seed waits on (#578) ([29182c0](https://github.com/scbrown/seeds/commit/29182c05188d757401aded5d12771de8cc049bf5))
+- *(read-stream)* Follow a split board to its owner, or refuse (#579) ([0799787](https://github.com/scbrown/seeds/commit/079978726d5984e278bf34d4caeab599356b542e))
+
 ## [0.47.3] - 2026-12-24
 
 ### Fixed

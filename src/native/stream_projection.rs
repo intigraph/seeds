@@ -182,6 +182,35 @@ impl StreamBoard {
         let trust = Self::trust(graph, &manifest, expected, key)?;
         let (store, image) = replica_db(Some(image))
             .map_err(|_| SdError::refused("replica snapshot is not a store image"))?;
+        Self::resumed(kind, graph, manifest, trust, store, image)
+    }
+
+    /// [`Self::resume_of`], but the replica is the image FILE itself, opened
+    /// in place: every frame applied commits to that file. Only for a private
+    /// copy of an image that no other process reads.
+    pub fn follow_file_of(
+        kind: SourceKind,
+        graph: &str,
+        manifest: Manifest,
+        expected: &SourceBinding,
+        key: &str,
+        image: &Path,
+    ) -> Result<Self> {
+        let trust = Self::trust(graph, &manifest, expected, key)?;
+        let (store, image) = file_db(image)
+            .map_err(|_| SdError::refused("replica snapshot is not a store image"))?;
+        Self::resumed(kind, graph, manifest, trust, store, image)
+    }
+
+    /// The guards every resumed image passes, wherever its pages live.
+    fn resumed(
+        kind: SourceKind,
+        graph: &str,
+        manifest: Manifest,
+        trust: BootstrapTrust,
+        store: Store,
+        image: rusqlite::Connection,
+    ) -> Result<Self> {
         if image_kind(&image)? != kind {
             return Err(SdError::refused(match kind {
                 SourceKind::Store => {
@@ -694,6 +723,23 @@ fn replica_db(image: Option<&Path>) -> Result<(Store, rusqlite::Connection)> {
     Ok((store, copies))
 }
 
+/// A replica that is an image file opened in place, with a second connection
+/// to the same file.
+fn file_db(path: &Path) -> Result<(Store, rusqlite::Connection)> {
+    let name = path
+        .to_str()
+        .ok_or_else(|| SdError::refused("replica snapshot path is not UTF-8"))?;
+    let copies = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(image_error)?;
+    // Refuse what is not a database before the store would initialize it.
+    image_kind(&copies)?;
+    let store = Store::open(name)?;
+    Ok((store, copies))
+}
+
 /// The source kind an image was written for.
 fn image_kind(db: &rusqlite::Connection) -> Result<SourceKind> {
     let stated: bool = db
@@ -730,8 +776,10 @@ fn image_error(e: rusqlite::Error) -> SdError {
 }
 
 /// Owns only the backup connection. SQLite serializes access to the shared
-/// in-memory pager for one step at a time. Its online backup updates copied
-/// pages on commit, or restarts the copy when the source changes.
+/// in-memory pager for one step at a time. Its online backup of an in-memory
+/// database starts over at every commit to it, by any connection: the pager
+/// has no file to write committed pages through, so it cannot update the
+/// pages already copied (the serving loop holds frames for a copy instead).
 #[derive(Clone)]
 pub(super) struct ImageSource(std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>);
 
@@ -816,5 +864,26 @@ impl ImageSource {
             conn.execute("INSERT INTO padding VALUES(zeroblob(1048576))", [])
                 .unwrap();
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl ImageSource {
+    /// Copy part of the image, run `between`, copy one more step, and say
+    /// whether the copy started over.
+    pub(super) fn restarted_by(&self, path: &Path, between: impl FnOnce()) -> bool {
+        use rusqlite::backup::Backup;
+        std::fs::File::create(path).unwrap();
+        let mut file = Self::destination(path).unwrap();
+        let source = self.connection().unwrap();
+        let backup = Backup::new(&source, &mut file).unwrap();
+        backup.step(8).unwrap();
+        let before = backup.progress();
+        let done = before.pagecount - before.remaining;
+        // The store writes through its own connection, not this mutex.
+        between();
+        backup.step(1).unwrap();
+        let after = backup.progress();
+        after.pagecount - after.remaining < done + 1
     }
 }

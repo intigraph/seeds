@@ -181,7 +181,7 @@ fn private_parent(path: &Path, what: &str) -> Result<()> {
 
 /// An operator-supplied packet, never discovered from a stream response.
 /// Contains no secret. Manifest hash and signing public key are trust inputs.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub primary_url: String,
@@ -1424,6 +1424,12 @@ fn serve(cfg: &Resolved, c: &Config, recheck: u64, stopped: impl Fn() -> bool) -
     let mut stats_at: u64 = 0;
     let mut refusals = refusals::Refusals::default();
     let mut refresh = snapshot::Refresh::startup(origin, c.snapshot.as_deref(), &board);
+    let refresher = remote.clone();
+    refresh.follow_with(snapshot::Follower::new(
+        c.clone(),
+        std::sync::Arc::new(move |board: &StreamBoard| open_stream(&refresher, board)),
+        snapshot::FOLLOW_LIMIT,
+    ));
     let mut pauses = pauses::Pauses::new(Instant::now());
     while !stopped() {
         let (now, changed) = clock.sample();

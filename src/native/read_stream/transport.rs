@@ -1,6 +1,7 @@
 //! Dedicated Replicate-only credential, separate from ordinary reads/writes.
 use super::*;
 
+#[derive(Clone)]
 pub(super) struct Transport {
     base: String,
     credential: PathBuf,

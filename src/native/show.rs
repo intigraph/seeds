@@ -82,6 +82,12 @@ pub(super) fn render(
             text.push_str(&format!("\nexternal blockers: {external}"));
         }
         row["external_blockers"] = external;
+        let waits = crate::waits::display(&view.seed, Some(now));
+        if waits["status"] == "unknown" || waits["active"].as_array().is_some_and(|w| !w.is_empty())
+        {
+            text.push_str(&format!("\nwaits: {waits}"));
+        }
+        row["waits"] = waits;
         texts.push(text);
     }
     Ok(ok(as_json, value, texts.join("\n\n"), vec![]))
@@ -136,6 +142,7 @@ mod tests {
         let mut legacy_json = output::show_json(&views);
         legacy_json[0]["gates"] = output::gates_json(&views[0].seed, Some(NOW));
         legacy_json[0]["external_blockers"] = crate::blockers::display(&b, &views[0].seed, None);
+        legacy_json[0]["waits"] = crate::waits::display(&views[0].seed, Some(NOW));
         let legacy_text = format!("{}\n  Consolidate current state with sd rescope; historical comments remain available.", output::view_text(&views[0]));
         args.all_comments = true;
         assert_eq!(

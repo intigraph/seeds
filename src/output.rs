@@ -47,6 +47,7 @@ fn view_json(v: &SeedView) -> Json {
     // The native adapter replaces this with a live observation.
     o["gates"] = gates_json(&v.seed, None);
     o["external_blockers"] = json!({"status":"not_observed","blockers":[]});
+    o["waits"] = crate::waits::display(&v.seed, None);
     o
 }
 

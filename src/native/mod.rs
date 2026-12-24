@@ -36,6 +36,7 @@ pub mod stream_projection;
 #[cfg(test)]
 pub(crate) mod test_tcp;
 pub mod transfer;
+mod waits;
 
 use serde_json::Value as Json;
 
@@ -4187,6 +4188,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             };
             Ok(ok(json, value.clone(), value.to_string(), vec![]))
         }
+        Command::Waits { command } => waits::run(command, ctx, b, json, at),
         Command::Haul { command } => haul::run(command, cfg, ctx, b, json, at),
         Command::Dep { command } => match command {
             DepCommand::Add {

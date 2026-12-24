@@ -27,6 +27,7 @@
 | `orphans` | no | [orphans](orphans.md) |
 | `epic status`, `epic close-eligible` | close-eligible | [epic](epic.md) |
 | `dep add`, `dep remove`, `dep list` | add/remove | [dep](dep.md) |
+| `waits start`, `waits settle`, `waits list` | start/settle | [waits](../waits.md) |
 | `comments add`, `comments list` | add | [comments](comments.md) |
 | `version`, `where`, `info` | no | [version, where, info](about.md) |
 | `config list`, `get`, `path` | no | [config](config.md) |

@@ -39,6 +39,12 @@ the only ways out, the dispositions:
 `seed-lane-cap/v1`: `lane`, `scope`, `cap`, `entering`, `could_leave` and
 `dispositions`.
 
+The per-assignee cap is work in progress, so `in_review` and
+`awaiting_acceptance` items do not count toward it: their owner is waiting on
+something else and can take new work. They still hold a slot in the whole lane.
+An item whose [CI wait](waits.md) fails goes back to its owner even when that
+exceeds the cap.
+
 ## The icebox
 
 The icebox parks work without deciding it away. Moving an item there needs

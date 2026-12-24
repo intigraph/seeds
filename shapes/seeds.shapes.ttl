@@ -274,6 +274,18 @@ seeds:SeedShape a sh:NodeShape ;
         sh:nodeKind sh:IRI ;
         sh:message "seeds: a seed is driven by at most one workflow run, named by its IRI" ;
     ] ;
+    # A typed wait: the edge names the resource, the detail binds it.
+    sh:property [
+        sh:path seeds:waitsOn ;
+        sh:nodeKind sh:IRI ;
+        sh:message "seeds: a seed waits on resources named by IRI, never on text" ;
+    ] ;
+    sh:property [
+        sh:path seeds:waitState ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:message "seeds: a seed has at most one wait state" ;
+    ] ;
     # status <-> actionStatus agreement (SHACL core): exactly one branch holds.
     sh:xone (
       [ sh:property [ sh:path seeds:status ; sh:in ("open" "hooked" "blocked" "deferred") ] ;

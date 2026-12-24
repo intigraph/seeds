@@ -18,6 +18,78 @@ use serde_json::Value as Json;
 use std::collections::BTreeSet;
 use std::path::Path;
 
+/// Which log a replica follows, and so which cursor its stream request sends.
+/// The operator's packet states it; no response is ever taken as evidence of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SourceKind {
+    /// The server's own store, resumed with a scalar `since`.
+    #[default]
+    Store,
+    /// One routed graph-set owner, resumed with an `owner_cursor`.
+    Owner,
+}
+
+/// Holds the source kind inside an owner replica, so that its images carry it.
+/// Without this table an image is one of the server's own store: released
+/// readers wrote no kind.
+const KIND_TABLE: &str = "seeds_replica_source";
+
+/// What the source said changed, so that this replica is not the board now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moved {
+    Graphs,
+    Store,
+    Epoch,
+}
+
+impl Moved {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Graphs => {
+                "the board source moved: the admitted source no longer owns these graphs"
+            }
+            Self::Store => "the board source moved: the source is not the admitted store",
+            Self::Epoch => "the board source moved: the source log is not in the admitted epoch",
+        }
+    }
+
+    /// The change a refusal text of the source names. Anything else, such as
+    /// a refused cursor or a lost grant, is no evidence of a move.
+    pub(crate) fn named(reason: &str) -> Option<Self> {
+        const NAMES: [(&str, Moved); 6] = [
+            ("graph moved to another owner", Moved::Graphs),
+            ("requires one routed owner", Moved::Graphs),
+            ("source store identity mismatch", Moved::Store),
+            ("unknown store_id", Moved::Store),
+            ("source log epoch changed", Moved::Epoch),
+            ("unknown or stale log_epoch", Moved::Epoch),
+        ];
+        NAMES
+            .iter()
+            .find(|(name, _)| reason.contains(name))
+            .map(|(_, moved)| *moved)
+    }
+
+    /// The change a frame states. Call it only for a frame that the applier
+    /// answered with `Rebootstrap`: it verified these kinds' signatures first.
+    fn signed(event: &str, data: &str, admitted: &asof_share::Source) -> Option<Self> {
+        use quipu::replicate_wire::event::{CONTROL, COVERAGE, SESSION};
+        if !matches!(event, SESSION | COVERAGE | CONTROL) {
+            return None;
+        }
+        let frame: Json = serde_json::from_str(data).ok()?;
+        if frame["source"]["store_id"] != admitted.store_id.as_str() {
+            return Some(Self::Store);
+        }
+        if frame["source"]["log_epoch"] != admitted.log_epoch.as_str() {
+            return Some(Self::Epoch);
+        }
+        (event == CONTROL && frame["kind"] == "epoch_end")
+            .then(|| Self::named(frame["reason"].as_str()?).or(Some(Self::Epoch)))
+            .flatten()
+    }
+}
+
 /// A replica that serves board reads only with verified, bounded freshness.
 /// No writable backend or mutable store is exposed.
 pub struct StreamBoard {
@@ -30,6 +102,12 @@ pub struct StreamBoard {
     applier: Applier,
     manifest: Manifest,
     bootstrapped: bool,
+    kind: SourceKind,
+    /// Set while the source is known not to be the admitted one. Only a fresh
+    /// signed proof from the admitted source clears it.
+    moved: Option<Moved>,
+    /// The admitted source is back, but it ended this replica's log.
+    returned: bool,
     #[cfg(unix)]
     debug_phases: bool,
 }
@@ -43,12 +121,31 @@ impl StreamBoard {
         expected: &SourceBinding,
         key: &str,
     ) -> Result<Self> {
+        Self::empty_of(SourceKind::Store, graph, manifest, expected, key)
+    }
+
+    /// [`Self::empty`] for a source of the given kind.
+    pub fn empty_of(
+        kind: SourceKind,
+        graph: &str,
+        manifest: Manifest,
+        expected: &SourceBinding,
+        key: &str,
+    ) -> Result<Self> {
         let trust = Self::trust(graph, &manifest, expected, key)?;
         let (store, image) = replica_db(None)?;
+        if kind == SourceKind::Owner {
+            image
+                .execute_batch(&format!(
+                    "CREATE TABLE {KIND_TABLE} (id INTEGER PRIMARY KEY CHECK (id = 1), \
+                     kind TEXT NOT NULL); INSERT INTO {KIND_TABLE} VALUES (1, 'owner');"
+                ))
+                .map_err(image_error)?;
+        }
         let mut applier = Applier::open(&store)?;
         applier.require_signed_bootstrap(trust)?;
         Ok(Self::assemble(
-            store, image, applier, graph, manifest, false,
+            store, image, applier, graph, manifest, false, kind,
         ))
     }
 
@@ -69,10 +166,43 @@ impl StreamBoard {
         key: &str,
         image: &Path,
     ) -> Result<Self> {
+        Self::resume_of(SourceKind::Store, graph, manifest, expected, key, image)
+    }
+
+    /// [`Self::resume`] for a source of the given kind. An image of the other
+    /// kind refuses, whatever else matches: its cursor counts another log.
+    pub fn resume_of(
+        kind: SourceKind,
+        graph: &str,
+        manifest: Manifest,
+        expected: &SourceBinding,
+        key: &str,
+        image: &Path,
+    ) -> Result<Self> {
         let trust = Self::trust(graph, &manifest, expected, key)?;
         let (store, image) = replica_db(Some(image))
             .map_err(|_| SdError::refused("replica snapshot is not a store image"))?;
+        if image_kind(&image)? != kind {
+            return Err(SdError::refused(match kind {
+                SourceKind::Store => {
+                    "replica snapshot has another source kind: a graph-set owner's, not the \
+                     server's own store"
+                }
+                SourceKind::Owner => {
+                    "replica snapshot has another source kind: the server's own store, not a \
+                     graph-set owner's"
+                }
+            }));
+        }
         let mut applier = Applier::open(&store)?;
+        if let Some(held) = applier.progress().map(|p| &p.source) {
+            if held.store_id != manifest.source.store_id {
+                return Err(SdError::refused("replica snapshot is of another store"));
+            }
+            if held.log_epoch != manifest.source.log_epoch {
+                return Err(SdError::refused("replica snapshot is of another log epoch"));
+            }
+        }
         applier
             .require_signed_bootstrap(trust)
             .map_err(|_| SdError::refused("replica snapshot is not this pinned bootstrap"))?;
@@ -86,7 +216,9 @@ impl StreamBoard {
                 "replica snapshot has no committed bootstrap",
             ));
         }
-        Ok(Self::assemble(store, image, applier, graph, manifest, true))
+        Ok(Self::assemble(
+            store, image, applier, graph, manifest, true, kind,
+        ))
     }
 
     /// Write the committed replica as a store image for [`Self::resume`] to
@@ -131,6 +263,16 @@ impl StreamBoard {
             scope_digest: manifest.scope_digest.clone(),
             policy_digest: manifest.policy_digest.clone(),
         };
+        for (held, admitted, what) in [
+            (&binding.store_id, &expected.store_id, "store"),
+            (&binding.log_epoch, &expected.log_epoch, "log epoch"),
+        ] {
+            if held != admitted {
+                return Err(SdError::refused(format!(
+                    "replica bootstrap binding mismatch: it is of another {what}"
+                )));
+            }
+        }
         if &binding != expected
             || binding.store_id.is_empty()
             || binding.log_epoch.is_empty()
@@ -182,6 +324,7 @@ impl StreamBoard {
         graph: &str,
         manifest: Manifest,
         bootstrapped: bool,
+        kind: SourceKind,
     ) -> Self {
         let mut backend = QuipuBackend::read_only(store, graph);
         backend.set_read_observer(Some(super::list_spans::observe_backend));
@@ -196,6 +339,9 @@ impl StreamBoard {
             applier,
             manifest,
             bootstrapped,
+            kind,
+            moved: None,
+            returned: false,
             #[cfg(unix)]
             debug_phases: false,
         }
@@ -228,7 +374,9 @@ impl StreamBoard {
                     ));
                 }
             }
-        } else if !event.starts_with("quipu.replicate.") || !self.bootstrapped {
+        } else if !event.starts_with("quipu.replicate.")
+            || !(self.bootstrapped || self.moved.is_some())
+        {
             return Err(SdError::refused(
                 "replica needs its committed bootstrap and signed stream",
             ));
@@ -248,9 +396,25 @@ impl StreamBoard {
                 self.bootstrapped = *source_tx == self.manifest.watermark_tx;
             }
             Outcome::Rebootstrap { .. } | Outcome::Revoked { .. } | Outcome::Stopped { .. } => {
-                self.bootstrapped = false;
+                let moved = matches!(outcome, Outcome::Rebootstrap { .. })
+                    .then(|| Moved::signed(event, data, &self.manifest.source))
+                    .flatten();
+                // Graphs that moved away leave the source's log as it was: if
+                // they come back, it continues after this replica's cursor.
+                // Every other end is final for this replica.
+                if moved != Some(Moved::Graphs) {
+                    self.bootstrapped = false;
+                }
+                self.moved = moved.or(self.moved);
                 self.applier.end_session();
             }
+            Outcome::SessionOpened { .. } if !self.bootstrapped => {
+                // The admitted source signed this, so it is back. Its log ended
+                // for this replica, which must be built again.
+                self.returned = true;
+                self.applier.end_session();
+            }
+            Outcome::ProofAccepted { .. } => self.moved = None,
             _ => {}
         }
         Ok(outcome)
@@ -274,6 +438,29 @@ impl StreamBoard {
         self.applier.end_session();
     }
 
+    /// The source refused as no longer the admitted one: refuse every read
+    /// until it proves itself again.
+    pub fn source_moved(&mut self, moved: Moved) {
+        self.moved = Some(moved);
+        self.disconnect();
+    }
+
+    /// Why reads are refused although the replica itself is whole, if the
+    /// source moved.
+    pub fn moved(&self) -> Option<Moved> {
+        self.moved
+    }
+
+    /// The source ended the log this replica holds; it can never continue.
+    pub fn lineage_ended(&self) -> bool {
+        !self.bootstrapped
+    }
+
+    /// The admitted source returned after it ended this replica's log.
+    pub fn needs_restart(&self) -> bool {
+        self.returned
+    }
+
     /// Discard proofs after a caller-observed monotonic clock discontinuity.
     pub fn clock_discontinuity(&mut self) {
         self.applier.clock_discontinuity();
@@ -294,10 +481,38 @@ impl StreamBoard {
         })
     }
 
+    /// The `/replicate/stream` body that continues this replica, in the form
+    /// of its source kind. The two forms are never mixed, and the store and
+    /// epoch are always the admitted ones the cursor counts in.
+    #[cfg(unix)]
+    pub(super) fn stream_body(&self) -> Result<Json> {
+        let since = if self.bootstrapped || self.moved.is_none() {
+            self.stream_request()?.since
+        } else {
+            // Only asks whether the admitted source is back: a rebuilt replica
+            // would start here.
+            self.manifest.watermark_tx
+        };
+        let (scope, context) = (&self.manifest.scope, &self.manifest.context_graphs);
+        let source = &self.manifest.source;
+        Ok(match self.kind {
+            SourceKind::Store => serde_json::json!({
+                "graphs": scope, "context_graphs": context,
+                "since": since, "expected_store_id": source.store_id,
+            }),
+            SourceKind::Owner => serde_json::json!({
+                "graphs": scope, "context_graphs": context,
+                "owner_cursor": {
+                    "store_id": source.store_id, "log_epoch": source.log_epoch, "local_tx": since,
+                },
+            }),
+        })
+    }
+
     /// The current staleness bound (ms since the latest answered challenge was
     /// sent), or None while freshness is UNKNOWN.
     pub(crate) fn staleness_bound(&self, now_ms: u64) -> Option<u64> {
-        if !self.bootstrapped {
+        if !self.bootstrapped || self.moved.is_some() {
             return None;
         }
         self.applier.freshness(now_ms).staleness_bound_ms
@@ -326,6 +541,15 @@ impl StreamBoard {
     }
 
     fn progress(&self, now_ms: u64, max_ms: u64) -> Result<(AppliedProgress, u64)> {
+        if self.returned {
+            return Err(SdError::refused(
+                "the board source moved and is back, but it ended this replica's log: restart the \
+                 reader to rebuild it from the pinned bootstrap",
+            ));
+        }
+        if let Some(moved) = self.moved {
+            return Err(SdError::refused(moved.message()));
+        }
         let fresh = self.applier.freshness(now_ms);
         if !self.bootstrapped || max_ms == 0 || !fresh.within(max_ms) {
             return Err(SdError::refused("replica bounded freshness is UNKNOWN"));
@@ -468,6 +692,29 @@ fn replica_db(image: Option<&Path>) -> Result<(Store, rusqlite::Connection)> {
     }
     let store = Store::open(&uri)?;
     Ok((store, copies))
+}
+
+/// The source kind an image was written for.
+fn image_kind(db: &rusqlite::Connection) -> Result<SourceKind> {
+    let stated: bool = db
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [KIND_TABLE],
+            |r| r.get(0),
+        )
+        .map_err(image_error)?;
+    if !stated {
+        return Ok(SourceKind::Store);
+    }
+    let kind = db.query_row(&format!("SELECT kind FROM {KIND_TABLE}"), [], |r| {
+        r.get::<_, String>(0)
+    });
+    match kind.as_deref() {
+        Ok("owner") => Ok(SourceKind::Owner),
+        _ => Err(SdError::refused(
+            "replica snapshot states an unknown source kind",
+        )),
+    }
 }
 
 /// Copy one whole database into another, a bounded number of pages per step.

@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.47.2] - 2026-12-23
+
+### Added
+
+- *(read-stream)* Time a client's wait to be accepted by the reader (#574) ([57fcc3c](https://github.com/scbrown/seeds/commit/57fcc3c89925dae9dc501a464ee40ee37c40e142))
+
 ## [0.47.1] - 2026-12-23
 
 ### Fixed

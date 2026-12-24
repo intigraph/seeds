@@ -2713,7 +2713,7 @@ dependencies = [
 
 [[package]]
 name = "seeds-ai"
-version = "0.47.1"
+version = "0.47.2"
 dependencies = [
  "base64 0.22.1",
  "clap",

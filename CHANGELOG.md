@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.47.3] - 2026-12-24
+
+### Fixed
+
+- *(read-stream)* Keep the image write inside the reader's memory limit (#576) ([0696a56](https://github.com/scbrown/seeds/commit/0696a5650bc7e398a79e00e1a512d1ffd1658868))
+
 ## [0.47.2] - 2026-12-23
 
 ### Added

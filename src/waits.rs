@@ -533,8 +533,13 @@ fn aegis(name: &str) -> String {
     format!("<{}{name}>", vocab::AEGIS)
 }
 
-fn core(name: &str) -> String {
-    format!("<https://w3id.org/intigraph/camayoc/core/ns#{name}>")
+/// `body` once per namespace the workflow terms are read in: their published
+/// owner, and the older one that most registered keys still use. Each branch is
+/// complete, so a record never mixes the two.
+fn workflow_terms(body: impl Fn(&dyn Fn(&str) -> String) -> String) -> String {
+    ["https://w3id.org/intigraph/camayoc/core/ns#", vocab::AEGIS]
+        .map(|ns| format!("{{ {} }}", body(&|name| format!("<{ns}{name}>"))))
+        .join(" UNION ")
 }
 
 fn classes(names: &[&str]) -> String {
@@ -708,19 +713,21 @@ struct Transition {
 /// registered key.
 fn signed_transition(b: &dyn Backend, req: &SettleReq, verify: Verify) -> Result<Transition> {
     let iri = &req.event;
+    let event = workflow_terms(|term| {
+        format!(
+            "<{iri}> {} ?run ; {} ?step ; {} ?from ; {} ?to ; {} ?agent ; {} ?signature ; \
+             <http://www.w3.org/ns/prov#endedAtTime> ?at",
+            term("inRun"),
+            term("atStep"),
+            term("fromState"),
+            term("toState"),
+            term("performedBy"),
+            term("signature"),
+        )
+    });
     let rows = select(
         b,
-        &format!(
-            "SELECT ?run ?step ?from ?to ?at ?agent ?signature WHERE {{ <{iri}> \
-             {} ?run ; {} ?step ; {} ?from ; {} ?to ; {} ?agent ; {} ?signature ; \
-             <http://www.w3.org/ns/prov#endedAtTime> ?at }} LIMIT 2",
-            core("inRun"),
-            core("atStep"),
-            core("fromState"),
-            core("toState"),
-            core("performedBy"),
-            core("signature"),
-        ),
+        &format!("SELECT ?run ?step ?from ?to ?at ?agent ?signature WHERE {{ {event} }} LIMIT 2"),
         &req.event_graph,
     )?;
     let [row] = rows.as_slice() else {
@@ -748,14 +755,17 @@ fn signed_transition(b: &dyn Backend, req: &SettleReq, verify: Verify) -> Result
         return Err(SdError::refused(format!("{iri} is ambiguous to verify")));
     }
     let message = format!("shuttle-transition-v1|{}", fields.join("|"));
+    let name = crate::validate::escape_literal(agent);
+    let registration = workflow_terms(|term| {
+        format!(
+            "?r {} \"{name}\" ; {} ?key",
+            term("verifier"),
+            term("publicKey")
+        )
+    });
     let keys = select(
         b,
-        &format!(
-            "SELECT DISTINCT ?key WHERE {{ ?r {} \"{}\" ; {} ?key }} LIMIT 2",
-            core("verifier"),
-            crate::validate::escape_literal(agent),
-            core("publicKey"),
-        ),
+        &format!("SELECT DISTINCT ?key WHERE {{ {registration} }} LIMIT 2"),
         &req.identity_graph,
     )?;
     let [key] = keys.as_slice() else {

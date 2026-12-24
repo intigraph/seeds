@@ -121,16 +121,17 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn register(store: &mut Store) {
+/// Register the signer key with the terms of namespace `ns`.
+fn register(store: &mut Store, ns: &str) {
     let public = hex(key().verifying_key().as_bytes());
     put(
         store,
         IDENTITY,
         &[
-            ("urn:test:registration", format!("{CORE}verifier"), "ci"),
+            ("urn:test:registration", format!("{ns}verifier"), "ci"),
             (
                 "urn:test:registration",
-                format!("{CORE}publicKey"),
+                format!("{ns}publicKey"),
                 public.as_str(),
             ),
         ],
@@ -183,7 +184,8 @@ fn verify(key: &str, signature: &str, message: &[u8]) -> bool {
 
 fn backend() -> QuipuBackend {
     let mut b = QuipuBackend::in_memory(GRAPH).unwrap();
-    register(b.store_mut());
+    // Most registered keys still use the older namespace.
+    register(b.store_mut(), vocab::AEGIS);
     forge(b.store_mut(), RUN, &head('a'), 1);
     b
 }
@@ -658,7 +660,7 @@ fn the_cli_starts_lists_shows_and_settles_a_wait() {
         .to_string();
     let seed = |f: &dyn Fn(&mut Store)| f(&mut Store::open(file.to_str().unwrap()).unwrap());
     seed(&|s| {
-        register(s);
+        register(s, CORE);
         forge(s, RUN, &head('a'), 1);
     });
     let sha = head('a');

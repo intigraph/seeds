@@ -367,13 +367,34 @@ impl Drop for Temporary {
         if !self.published {
             let _ = fs::remove_file(&self.path);
         }
+        // A store opened on the file leaves these beside it.
+        for sibling in SIBLINGS {
+            let mut name = self.path.clone().into_os_string();
+            name.push(sibling);
+            let _ = fs::remove_file(name);
+        }
     }
 }
+
+/// What a store opened on a file can leave beside it.
+const SIBLINGS: [&str; 3] = ["-wal", "-shm", ".writer-lease"];
 
 #[derive(Default)]
 struct Image {
     modified: Option<SystemTime>,
     tx: Option<i64>,
+    /// Set when the image was refreshed from the previous one.
+    refreshed: Option<Refreshed>,
+}
+
+/// What one refresh of the image file did, for its log line.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Refreshed {
+    /// Source transactions the copy advanced by.
+    pub txs: i64,
+    /// Bytes this refresh wrote: the copy of the old image and every write
+    /// of the store on it (on Linux, the thread's own write count).
+    pub bytes: u64,
 }
 
 // A backup can restart on a newer transaction, and the reader can advance
@@ -418,6 +439,7 @@ pub(super) struct Refresh {
     initial: bool,
     ended: bool,
     running: Option<Running>,
+    follower: Option<Follower>,
     #[cfg(test)]
     pub(super) step_hook: Option<Box<dyn Fn(usize) + Send>>,
 }
@@ -435,19 +457,31 @@ impl Refresh {
             dirty: false,
             ended: false,
             running: None,
+            follower: None,
             #[cfg(test)]
             step_hook: None,
         }
     }
     pub(super) fn startup(origin: Origin, path: Option<&Path>, board: &StreamBoard) -> Self {
         let mut refresh = Self::new(origin);
+        if let Some(path) = path {
+            sweep(path);
+        }
         if !refresh.initial {
             refresh.image = Image {
                 modified: path.and_then(|p| fs::symlink_metadata(p).ok()?.modified().ok()),
                 tx: board.applied_source_tx(),
+                refreshed: None,
             };
         }
         refresh
+    }
+
+    /// Refresh the image FILE after the first one: copy the last image to a
+    /// private file, follow the stream into it, check it and rename it over
+    /// the old one. Without a follower every write copies the live replica.
+    pub(super) fn follow_with(&mut self, follower: Follower) {
+        self.follower = Some(follower);
     }
 
     pub(super) fn stats(&self, now: SystemTime, head: Option<i64>) -> String {
@@ -500,6 +534,13 @@ impl Refresh {
     pub(super) fn applied(&mut self) {
         self.dirty = true;
     }
+
+    /// Make the next pass start a write (tests).
+    #[cfg(test)]
+    pub(super) fn force_due(&mut self) {
+        self.dirty = true;
+        self.delay = 0;
+    }
     pub(super) fn due(&self, now: u64) -> bool {
         !self.ended
             && self.running.is_none()
@@ -514,7 +555,39 @@ impl Refresh {
         discard(path);
     }
 
-    fn start(&mut self, board: &StreamBoard, path: &Path, started: Instant) -> Result<()> {
+    fn start(
+        &mut self,
+        board: &StreamBoard,
+        path: &Path,
+        started: Instant,
+        first: bool,
+    ) -> Result<()> {
+        if let Some(follower) = self
+            .follower
+            .clone()
+            .filter(|_| !first && path_exists(path))
+        {
+            let target = board
+                .applied_source_tx()
+                .ok_or_else(|| unknown("replica has no committed cursor"))?;
+            let path = path.to_owned();
+            let gate = Arc::new(Gate::default());
+            let cancel = gate.clone();
+            let worker = io(thread::Builder::new()
+                .name("snapshot-refresh".into())
+                .spawn(move || {
+                    lower_priority();
+                    (0, refresh_file(&follower, &path, target, &cancel))
+                }))?;
+            self.running = Some(Running {
+                gate,
+                worker,
+                started,
+                previous: started,
+                longest: Duration::ZERO,
+            });
+            return Ok(());
+        }
         let source = board.image_source()?;
         let path = path.to_owned();
         let gate = Arc::new(Gate::default());
@@ -548,6 +621,7 @@ impl Refresh {
                     let image = Image {
                         modified: file.metadata().ok().and_then(|m| m.modified().ok()),
                         tx: image_tx(&temp.path),
+                        refreshed: None,
                     };
                     drop(file);
                     let _publish = cancel.check()?;
@@ -566,6 +640,239 @@ impl Refresh {
         });
         Ok(())
     }
+}
+
+/// Opens a replication stream for a board from its committed cursor.
+pub(super) type OpenStream =
+    Arc<dyn Fn(&StreamBoard) -> Result<mpsc::Receiver<Incoming>> + Send + Sync>;
+
+/// What a refresh needs besides the old image: the pin that every image is
+/// checked under, and a stream session of its own.
+#[derive(Clone)]
+pub(super) struct Follower {
+    config: Config,
+    open: OpenStream,
+    /// How long the refresh may take to catch up before it gives up.
+    limit: Duration,
+}
+
+/// A refresh that has not caught up with the serving replica by then fails,
+/// and the old image stays.
+pub(super) const FOLLOW_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+impl Follower {
+    pub(super) fn new(config: Config, open: OpenStream, limit: Duration) -> Self {
+        Self {
+            config,
+            open,
+            limit,
+        }
+    }
+}
+
+/// Remove what an earlier refresh or copy left next to the image when its
+/// process ended in the middle: its temporary file and that file's store
+/// siblings. Only names this module creates for that image are touched.
+pub(super) fn sweep(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let prefix = format!(".{name}.");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        let Some(file) = file.to_str() else { continue };
+        let Some(rest) = file.strip_prefix(&prefix) else {
+            continue;
+        };
+        let temp = SIBLINGS
+            .iter()
+            .fold(rest, |r, s| r.strip_suffix(s).unwrap_or(r));
+        let ours = temp.strip_suffix(".tmp").is_some_and(|stem| {
+            stem.split('.').count() == 3
+                && stem
+                    .split('.')
+                    .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        });
+        let mine = entry
+            .metadata()
+            .is_ok_and(|m| m.file_type().is_file() && m.uid() == uid());
+        if ours && mine {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Run the refresh thread at the lowest CPU and disk priority (Linux: both
+/// are per thread). Best effort: a refusal leaves the default.
+fn lower_priority() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: plain syscalls on this thread's own id; no memory is passed.
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS, tid, 19);
+        // IOPRIO_WHO_PROCESS (a thread id), IOPRIO_CLASS_IDLE.
+        libc::syscall(libc::SYS_ioprio_set, 1, tid, 3 << 13);
+    }
+}
+
+/// Bytes this thread has written so far (Linux), else `None`.
+fn written_by_thread() -> Option<u64> {
+    let io = fs::read_to_string("/proc/thread-self/io").ok()?;
+    io.lines()
+        .find_map(|l| l.strip_prefix("wchar: "))
+        .and_then(|n| n.trim().parse().ok())
+}
+
+/// Refresh the image at `path` until it holds at least `target`: a private
+/// copy of the last image, followed through its own stream session in place,
+/// checked under the pin and renamed over the old image. The serving
+/// replica's memory is never read. Whatever fails, the old image stays and
+/// the copy and its siblings are removed.
+fn refresh_file(f: &Follower, path: &Path, target: i64, cancel: &Gate) -> Result<Image> {
+    let written = written_by_thread();
+    let (old, _) = private_open(path, MAX_BOOTSTRAP)?;
+    let (temp, mut file) = create_temp(path, None)?;
+    let mut temp = Temporary {
+        path: temp,
+        published: false,
+    };
+    let copied = copy_image(&old, &mut file, cancel)?;
+    drop(old);
+    drop(file);
+    let mut board = f.config.follow_file(&temp.path)?;
+    let from = board
+        .applied_source_tx()
+        .ok_or_else(|| unknown("snapshot image has no committed cursor"))?;
+    if from < target {
+        follow(&mut board, f, target, cancel)?;
+    }
+    let tx = board
+        .applied_source_tx()
+        .ok_or_else(|| unknown("refreshed image has no committed cursor"))?;
+    drop(board);
+    drop(cancel.check()?);
+    // The same guards as a resume, on the closed file in place.
+    let checked = f.config.follow_file(&temp.path)?.applied_source_tx();
+    if checked != Some(tx) {
+        return Err(unknown("refreshed image does not resume at its cursor"));
+    }
+    close_image(&temp.path)?;
+    if image_tx(&temp.path) != Some(tx) {
+        return Err(unknown("refreshed image does not hold its cursor"));
+    }
+    let file = io(OpenOptions::new().read(true).open(&temp.path))?;
+    io(file.sync_all())?;
+    let modified = file.metadata().ok().and_then(|m| m.modified().ok());
+    drop(file);
+    let _publish = cancel.check()?;
+    io(fs::rename(&temp.path, path))?;
+    temp.published = true;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Ok(dir) = fs::File::open(dir) {
+            let _ = dir.sync_all();
+        }
+    }
+    let bytes = written
+        .zip(written_by_thread())
+        .map_or(copied, |(before, after)| after.saturating_sub(before));
+    Ok(Image {
+        modified,
+        tx: Some(tx),
+        refreshed: Some(Refreshed {
+            txs: tx - from,
+            bytes,
+        }),
+    })
+}
+
+/// Copy the old image in chunks, dropping both files' pages from the cache
+/// as it goes: they count towards the reader's memory limit.
+fn copy_image(from: &fs::File, to: &mut fs::File, cancel: &Gate) -> Result<u64> {
+    const CHUNK: usize = 1 << 20;
+    let mut buf = vec![0u8; CHUNK];
+    let mut from = from;
+    let mut copied = 0u64;
+    loop {
+        drop(cancel.check()?);
+        let n = io(from.read(&mut buf))?;
+        if n == 0 {
+            break;
+        }
+        io(to.write_all(&buf[..n]))?;
+        copied += n as u64;
+        if copied % (64 * CHUNK as u64) < n as u64 {
+            release_pages(to);
+            release_pages(from);
+        }
+    }
+    release_pages(to);
+    Ok(copied)
+}
+
+/// Apply frames from a session of the refresh's own until the copy holds
+/// `target`. A frame that ends the lineage fails the refresh: the serving
+/// loop sees the same frame and discards the image.
+fn follow(board: &mut StreamBoard, f: &Follower, target: i64, cancel: &Gate) -> Result<()> {
+    let incoming = (f.open)(board)?;
+    let started = Instant::now();
+    loop {
+        drop(cancel.check()?);
+        let elapsed = started.elapsed();
+        if elapsed >= f.limit {
+            return Err(unknown("snapshot refresh did not catch up"));
+        }
+        let now = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        match incoming.recv_timeout(Duration::from_millis(200)) {
+            Ok(Ok((event, data, _))) => {
+                let outcome = board.apply_frame(&event, &data, now)?;
+                if ends_lineage(&outcome) || board.needs_restart() {
+                    return Err(unknown("snapshot refresh stream ended its lineage"));
+                }
+                if board.applied_source_tx().is_some_and(|tx| tx >= target) {
+                    return Ok(());
+                }
+            }
+            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(unknown("snapshot refresh stream ended"));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// Fold the write-ahead log into the file and leave it in the rollback
+/// journal format every image has, so any reader version opens it.
+fn close_image(path: &Path) -> Result<()> {
+    let db = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| unknown("refreshed image does not open"))?;
+    let mode: String = db
+        .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+        .map_err(|_| unknown("refreshed image journal not closed"))?;
+    drop(db);
+    if mode != "delete" {
+        return Err(unknown("refreshed image journal not closed"));
+    }
+    for sibling in SIBLINGS {
+        let mut name = path.to_path_buf().into_os_string();
+        name.push(sibling);
+        match fs::remove_file(name) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return io(Err(e)),
+        }
+    }
+    Ok(())
 }
 
 /// Called once per pass. Only reap finished workers. Keep frames arriving
@@ -594,9 +901,9 @@ pub(super) fn refresh_if_due(
         (job.started, steps, job.longest, result)
     } else if refresh.due(now) {
         refresh.attempts += 1;
-        refresh.initial = false;
+        let first = std::mem::take(&mut refresh.initial);
         refresh.dirty = false;
-        match refresh.start(board, path, pass) {
+        match refresh.start(board, path, pass, first) {
             Ok(()) => {
                 refresh.running.as_mut().unwrap().longest = pass.elapsed();
                 return None;
@@ -607,10 +914,14 @@ pub(super) fn refresh_if_due(
         return None;
     };
     let success = result.is_ok();
+    let refreshed = result.as_ref().ok().and_then(|image| image.refreshed);
     let status = refresh.finished(now, result);
+    let ms = started.elapsed().as_millis();
+    let refreshed = refreshed.map_or_else(String::new, |r| {
+        format!(" refresh_ms={ms} txs={} bytes={}", r.txs, r.bytes)
+    });
     eprintln!(
-        "sd read-stream: snapshot {status} steps={steps} ms={} max_pause_us={}",
-        started.elapsed().as_millis(),
+        "sd read-stream: snapshot {status} steps={steps} ms={ms} max_pause_us={}{refreshed}",
         longest.max(pass.elapsed()).as_micros()
     );
     Some(success)
@@ -673,6 +984,7 @@ mod tests {
             Ok(Image {
                 modified: Some(time),
                 tx: Some(11),
+                refreshed: None,
             }),
         );
         r.applied();

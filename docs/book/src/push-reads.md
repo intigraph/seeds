@@ -68,18 +68,19 @@ length. Measured on a synthetic cut of real seed facts:
 With `snapshot` set, the reader starts serving after bootstrap and schedules
 the first image on a worker. After a successful write, the reader waits 15 minutes
 and requires newly applied frames before refreshing. Only one write runs at a time.
+
+**The first image** after a full replay has no older image to start from.
 The worker copies the shared in-memory database with SQLite online backup,
 starting with one page and taking up to 64 pages per step. Reads and updates
 can contend with one step for SQLite's lock. The worker also flushes the
-private temporary file and renames it over the previous image.
+private temporary file and renames it over the previous image. On Linux it
+writes the image's pages to disk and drops them from the page cache every 64
+steps (up to 16 MiB), while it does not hold SQLite's lock. Those pages count
+towards the reader's cgroup memory limit. Left in the cache, an image larger
+than the room left under `MemoryHigh` stalls the copy while it holds the lock,
+and every read waits with it.
 
-On Linux the worker writes the image's pages to disk and drops them from the
-page cache every 64 steps (up to 16 MiB), while it does not hold SQLite's lock.
-Those pages count towards the reader's cgroup memory limit. Left in the cache,
-an image larger than the room left under `MemoryHigh` stalls the copy while it
-holds the lock, and every read waits with it.
-
-Every commit to the replica during the copy restarts SQLite's backup from
+Every commit to the replica during that copy restarts SQLite's backup from
 its first page. The replica is an in-memory database, and such a pager has no
 file to write its committed pages through, so the backup cannot update the
 pages it has already copied (`sqlite3PagerCommitPhaseOne` restarts every
@@ -87,27 +88,52 @@ backup of the pager instead). Each source transaction is two commits on the
 replica: its records, then the coverage frame that follows them. Reads,
 challenges and a proof that does not move the watermark commit nothing. On a
 busy board, a copy that takes longer than the gap between two source
-transactions therefore never finished.
+transactions never finishes. After two restarts, a third restart or
+exhaustion of a three-pass page budget abandons the attempt. After a restart
+limit the reader retries after 1, 2, 4, 8 and then 15 minutes until a write
+succeeds and resets the delay. Other failures wait 15 minutes.
 
-So while a copy runs, the serving loop leaves arriving frames queued in the
-stream instead of applying them: for at most 2 seconds from the start of the
-copy, and only while reads keep their full headroom and none is parked. A
-read is never made to wait for the copy: as soon as the replica's freshness
-bound would leave a read short of headroom, the frames are applied and the
-copy starts over. A due copy starts just after a proof is applied, so the
-hold has the most headroom to give it. Without a proof (the first image after
-bootstrap, or a stale replica) it starts at once and nothing is held. A copy
-that needs longer than the hold can still be restarted by the commits after
-it.
+**Every later image is a refresh of the image file**, and never reads the
+serving replica's memory. The worker:
+
+1. copies the last image to a private temporary file next to it, in 1 MiB
+   chunks, dropping both files' pages from the page cache every 64 MiB;
+2. opens that copy in place as a board (`StreamBoard::follow_file_of`), under
+   the same guards as a resume: the operator pin, source kind, store, log
+   epoch, a signed bootstrap and a committed cursor;
+3. opens a stream session of its own from the copy's cursor and applies its
+   frames with the same guarded applier, until the copy holds the
+   transaction the serving replica had when the refresh started (at most
+   5 minutes), then drops the session;
+4. closes the board, opens the file again under the same guards and checks
+   that it resumes at that cursor, folds the write-ahead log back into the
+   file (`journal_mode=DELETE`, the format every image has, which 0.47.0
+   reads), flushes it and renames it over the old image.
+
+A commit on the serving replica changes nothing the refresh reads, so a busy
+board no longer restarts it. The refresh runs on a thread of the reader, not
+a separate process: it needs the pinned packet, the replication credential
+and the schedule the reader already holds, and its memory is SQLite's page
+cache for a file (at most 32 MB of cache and a 256 MB file mapping), not a
+copy of the replica. On Linux the thread lowers its own CPU priority (nice
+19) and disk priority (idle class); both are per thread there. Any failure,
+a check that refuses, or a frame that ends the lineage leaves the old image
+in place and removes the copy and its `-wal`, `-shm` and `.writer-lease`
+siblings. If the reader stops in the middle, the old image is untouched and
+the next start removes what is left next to it, so there is never a second
+large file after a restart. A stream that ends the lineage is handled by the
+serving loop as before: it cancels the refresh and removes the image. If the
+image is missing, the next write is a copy of the replica again.
+
+A refresh costs one image's worth of disk writes plus the frames applied: at
+one refresh every 15 minutes, a 4.6 GB image is about 96 refreshes and
+440 GB written a day. That is above 200 GB a day; for an image that large an
+interval of an hour (about 110 GB a day) fits better. The interval is fixed
+at 15 minutes today.
 
 Each completed image contains the facts and cursor of one committed state.
-The image format does not change. After two restarts,
-a third restart or exhaustion of a three-pass page budget abandons the
-attempt. A busy source also has a retry limit. When a copy needs longer than
-the hold, sustained updates can still leave the image older than 15 minutes. A failed attempt logs `snapshot not
+The image format does not change. A failed attempt logs `snapshot not
 written`, removes its own temporary file and keeps the previous image.
-After a restart limit the reader retries after 1, 2, 4, 8 and then 15 minutes
-until a write succeeds and resets the delay. Other failures wait 15 minutes.
 
 The periodic statistics report `snapshot_age_s` since the image was modified
 and `snapshot_age_tx` behind the reader's applied source transaction.
@@ -119,10 +145,13 @@ publication and removes the previous image too.
 
 Each attempt needs disk space for a second image alongside the first.
 Memory includes a worker stack and the destination's SQLite page cache.
-The worker shares the replica and never allocates a second full image in RAM.
-The completion log gives backup calls (`steps`), elapsed time (`ms`) and
-the longest gap between loop passes during the write (`max_pause_us`).
-That gap includes other loop work and scheduling delays.
+The worker never allocates a second full image in RAM.
+The completion log gives backup calls (`steps`, 0 for a refresh), elapsed
+time (`ms`) and the longest gap between loop passes during the write
+(`max_pause_us`). That gap includes other loop work and scheduling delays.
+A refresh adds its time (`refresh_ms`), the source transactions it applied
+(`txs`) and the bytes it wrote (`bytes`; on Linux the thread's own write
+count, elsewhere the size of the copy).
 
 Every 10 minutes the reader also logs two `loop_gap` lines, one for passes
 with an image write running (`image_write=true`) and one for all others.

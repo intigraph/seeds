@@ -24,5 +24,15 @@ Use `--comments-limit N` for a different window (zero hides all), or
 `--at`. Full-history consumers must request `--all-comments`; exports and
 `sd comments list` remain complete.
 
+With `[spend] query` configured, text gains one `Spend:` line for each seed and
+`--json` gains a `spend` object: `status` (`measured`, `partial` or
+`unavailable`), `reason` and `detail` (null unless unavailable), `input_tokens`,
+`output_tokens`, `cache_read_tokens`, `cache_write_tokens`,
+`attributed_requests`, `unattributed_requests`, `window_start`, `window_end` and
+`query`. All keys are always present, and null when not known. `reason` is one of
+`no_records`, `timeout`, `refused`, `incomplete`, `malformed`, `server_error`,
+`unreachable`, `not_sent`, `historical` or `no_server`. It is off by default: see
+[Spend line](../config.md#spend-line-in-sd-show).
+
 **Exit codes**: 0; 3 when any id does not exist (nothing is printed for the
 others).

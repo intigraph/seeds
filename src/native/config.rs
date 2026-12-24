@@ -115,6 +115,21 @@ pub struct FileConfig {
     /// is the other source; the two must agree ([`crate::model::LaneCaps`]).
     #[serde(default)]
     pub lanes: crate::model::LaneCapSettings,
+    /// `[spend]`: the opt-in Spend line of `sd show`.
+    #[serde(default)]
+    pub spend: SpendSection,
+}
+
+/// `[spend]`: off until `query` names a stored query on the project's server.
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpendSection {
+    /// The Quipu stored query to ask. Unset: no line and no request.
+    pub query: Option<String>,
+    /// The query parameter that takes the item's full IRI (default `workitem`).
+    pub item_param: Option<String>,
+    /// Deadline for all spend reads of one command, 1 to 500 ms (default 500).
+    pub timeout_ms: Option<u64>,
 }
 
 /// `[msg]`: `ttl` is how long a message stays live (`7d`, `36h`, `0` = never
@@ -249,10 +264,57 @@ pub enum Location {
     Url(String),
 }
 
+/// The resolved `[spend]` section, present only when a query is configured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spend {
+    pub query: String,
+    pub item_param: String,
+    pub timeout_ms: u64,
+}
+
+/// The longest `sd show` waits for spend, and the default.
+pub const MAX_SPEND_TIMEOUT_MS: u64 = 500;
+
+fn resolve_spend(
+    project: Option<&SpendSection>,
+    user: Option<&SpendSection>,
+) -> Result<Option<Spend>> {
+    let name = |key: &str, f: fn(&SpendSection) -> Option<&String>| -> Result<Option<String>> {
+        let Some(v) = project.and_then(f).or_else(|| user.and_then(f)) else {
+            return Ok(None);
+        };
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+        if v.is_empty() || v.len() > 128 || !v.chars().all(plain) {
+            return Err(config_error(format!(
+                "[spend] {key} must be 1 to 128 letters, digits, '_', '-' or '.', not {v:?}"
+            )));
+        }
+        Ok(Some(v.clone()))
+    };
+    let query = name("query", |s| s.query.as_ref())?;
+    let item_param = name("item_param", |s| s.item_param.as_ref())?;
+    let timeout_ms = project
+        .and_then(|s| s.timeout_ms)
+        .or_else(|| user.and_then(|s| s.timeout_ms))
+        .unwrap_or(MAX_SPEND_TIMEOUT_MS);
+    if !(1..=MAX_SPEND_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(config_error(format!(
+            "[spend] timeout_ms must be 1 to {MAX_SPEND_TIMEOUT_MS}, not {timeout_ms}"
+        )));
+    }
+    Ok(query.map(|query| Spend {
+        query,
+        item_param: item_param.unwrap_or_else(|| "workitem".into()),
+        timeout_ms,
+    }))
+}
+
 /// The resolved configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
     pub haul: crate::haul::Config,
+    /// The Spend line of `sd show`; `None` (the default) means no request.
+    pub spend: Option<Spend>,
     pub ca_file: Option<PathBuf>,
     pub ca_sha256: Option<String>,
     pub read_stream_config: Option<PathBuf>,
@@ -885,7 +947,12 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolved> {
                 .into(),
         ));
     }
+    let spend = resolve_spend(
+        project.as_ref().map(|c| &c.spend),
+        user.as_ref().map(|c| &c.spend),
+    )?;
     Ok(Resolved {
+        spend,
         haul: project
             .as_ref()
             .and_then(|c| c.haul.clone())
@@ -1692,5 +1759,36 @@ mod tests {
         s.user_toml("[msg]\nttl = \"7 days\"\n");
         let err = resolve(&s.inputs()).unwrap_err().to_string();
         assert!(err.contains("user [msg] ttl"), "{err}");
+    }
+
+    #[test]
+    fn spend_is_off_by_default_and_bounded() {
+        let s = Sandbox::new("spend");
+        assert_eq!(resolve(&s.inputs()).unwrap().spend, None);
+        // A deadline alone does not turn it on.
+        s.user_toml("[spend]\ntimeout_ms = 200\n");
+        assert_eq!(resolve(&s.inputs()).unwrap().spend, None);
+        s.project_toml("[spend]\nquery = \"example_item_spend\"\n");
+        let spend = resolve(&s.inputs()).unwrap().spend.unwrap();
+        assert_eq!(spend.query, "example_item_spend");
+        assert_eq!(
+            (spend.item_param.as_str(), spend.timeout_ms),
+            ("workitem", 200)
+        );
+        s.user_toml("");
+        let spend = resolve(&s.inputs()).unwrap().spend.unwrap();
+        assert_eq!(spend.timeout_ms, MAX_SPEND_TIMEOUT_MS);
+        for bad in [
+            "query = \"\"",
+            "query = \"two words\"",
+            "query = \"q\"\ntimeout_ms = 0",
+            "query = \"q\"\ntimeout_ms = 501",
+            "query = \"q\"\nitem_param = \"\"",
+            "query = \"q\"\nprice = 1",
+        ] {
+            s.project_toml(&format!("[spend]\n{bad}\n"));
+            let e = resolve(&s.inputs()).unwrap_err();
+            assert_eq!(e.exit_code(), 6, "{bad}: {e}");
+        }
     }
 }

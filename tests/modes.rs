@@ -2707,3 +2707,98 @@ fn project_migration_interrupted_stage_never_changes_live_routing_or_legacy_byte
         assert!(!d.join(".quipu/project").exists());
     }
 }
+
+/// `POST <path>` with a JSON body on the port: the status line and the body.
+fn http_post(port: u16, path: &str, body: &Value) -> (String, Value) {
+    use std::io::{Read, Write};
+    let body = body.to_string();
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        c,
+        "POST {path} HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    c.read_to_string(&mut out).unwrap();
+    let (head, body) = out.split_once("\r\n\r\n").unwrap();
+    (
+        head.lines().next().unwrap().to_string(),
+        serde_json::from_str(body).unwrap(),
+    )
+}
+
+#[test]
+fn show_reads_spend_from_a_stored_query_only_when_configured() {
+    let mut env = Env::new("spend");
+    let Some(url) = env.start_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER to a quipu-server binary to run this");
+        return;
+    };
+    let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+    let work = env.dir("work");
+    let remote = [("SEEDS_QUIPU_URL", url.as_str())];
+    let id = env.ok(&work, &["create", "Measured work", "--silent"], &remote);
+    let id = id.trim();
+    let plain_text = env.ok(&work, &["show", id], &remote);
+    let plain_json = env.ok(&work, &["show", id, "--json"], &remote);
+
+    // The query answers only for an IRI the server holds, so numbers prove
+    // that `sd` sent the item's full IRI.
+    let (status, _) = http_post(
+        port,
+        "/queries",
+        &serde_json::json!({
+            "action": "load", "name": "example_item_spend",
+            "description": "A fixed spend answer for any stored item",
+            "params": [{"name": "item", "required": true, "description": "Full item IRI"}],
+            "template": "SELECT ?row_kind ?input_tokens ?output_tokens ?attributed_requests \
+                ?unattributed_requests_in_same_sources ?window_start ?window_end ?status \
+                WHERE { GRAPH ?g { <{item}> a ?type } VALUES (?row_kind ?input_tokens \
+                ?output_tokens ?attributed_requests ?unattributed_requests_in_same_sources \
+                ?window_start ?window_end ?status) { (\"summary\" 120 30 4 1 \
+                \"2026-01-01T00:00:00Z\" \"2026-01-02T00:00:00Z\" \"partial\") } } LIMIT 10",
+        }),
+    );
+    assert!(status.contains(" 200 "), "{status}");
+    let config = env.root.join("home/.config/seeds");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[spend]\nquery = \"example_item_spend\"\nitem_param = \"item\"\n",
+    )
+    .unwrap();
+    let text = env.ok(&work, &["show", id], &remote);
+    let line = text
+        .strip_prefix(plain_text.trim_end())
+        .expect("the rest of the output is unchanged")
+        .trim();
+    let mut rows: Value =
+        serde_json::from_str(&env.ok(&work, &["show", id, "--json"], &remote)).unwrap();
+    let spend = rows[0].as_object_mut().unwrap().remove("spend").unwrap();
+    assert_eq!(rows, serde_json::from_str::<Value>(&plain_json).unwrap());
+
+    // Older supported servers do not say whether an answer is whole.
+    let (_, raw) = http_post(
+        port,
+        "/ask",
+        &serde_json::json!({"name": "example_item_spend",
+            "params": {"item": seeds::vocab::item_iri(id)}}),
+    );
+    assert_eq!(raw["count"], 1, "{raw}");
+    if raw["truncated"] == false {
+        assert_eq!(
+            line,
+            "Spend: 120 input, 30 output, unknown cache-read, unknown cache-write tokens \
+             (partial; 4 requests attributed, 1 unattributed in the same sources; \
+             window 2026-01-01T00:00:00Z to 2026-01-02T00:00:00Z)"
+        );
+        assert_eq!(spend["status"], "partial");
+        assert_eq!(spend["input_tokens"], 120);
+    } else {
+        assert!(line.starts_with("Spend: unavailable ("), "{line}");
+        assert_eq!(spend["reason"], "incomplete");
+        assert!(spend["input_tokens"].is_null());
+    }
+}

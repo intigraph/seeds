@@ -340,3 +340,62 @@ the project file, then the user file, then the defaults above. Zero means always
 warn; thresholds never refuse a write. `sd config list` exposes the resolved
 values. After splitting to a linked seed, `sd comments add --quiet-fence`
 suppresses the advisory check. See [Keep seeds small](getting-started.md#keep-seeds-small).
+
+## Spend line in `sd show`
+
+Off by default. With no `[spend] query`, `sd show` sends no extra request and
+its output is byte for byte what it was.
+
+```toml
+[spend]
+query = "example_item_spend"   # a stored query on the project's Quipu server
+item_param = "workitem"        # its parameter for the item's full IRI (default)
+timeout_ms = 500               # 1 to 500 (default 500)
+```
+
+Each key resolves from the project file, then the user file, then the default.
+A `[spend]` section is unknown to older `sd` releases, which refuse the file:
+upgrade every reader of a shared file before you add it, and remove it before
+you go back to an older release.
+
+When it is on, `sd show` sends one `POST /ask` for each shown item, with the
+item's full IRI, and adds one line:
+
+```text
+Spend: 111 input, 222 output, 333 cache-read, 444 cache-write tokens (measured; 3 requests attributed, 0 unattributed in the same sources; window 2026-01-01T01:00:00Z to 2026-01-01T03:00:00Z)
+Spend: unavailable (no usage records for this item)
+```
+
+- **measured** covers the usage records the server holds for the item in that
+  window. It is not a claim about the item's whole lifetime.
+- **partial** means the numbers can be too low: some requests in the same
+  sources belong to no item, or a source is not known to be complete.
+- **unavailable** means there are no numbers, with the reason. It is never
+  shown as zero. A single token count the query does not state is `unknown`.
+
+`timeout_ms` is the deadline for all items of one command together. There is no
+retry, no redirect, no cache and no write. A failed read never changes the exit
+code of `sd show`. No other command reads spend.
+
+The read uses `read_token_file` when one is configured for that server, under
+the same transport rules as other reads. It is not signed, so a server that
+accepts only signed reads shows as unavailable. So do a local store, `--at`, and
+a server that does not report `truncated` in its answer. Proposal mode
+(`--mini`) and `--operations-log` show no line.
+
+### What the query must return
+
+One row with `row_kind` `"summary"`, and any number of `"detail"` rows, which
+`sd` checks but does not add up. Columns of the summary row:
+
+| column | value |
+|---|---|
+| `status` | `"measured"` or `"partial"` |
+| `attributed_requests` | whole number, at least 1 |
+| `unattributed_requests_in_same_sources` | whole number; above 0 only with `"partial"` |
+| `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` | whole number, or unbound when not known |
+| `window_start`, `window_end` | RFC 3339 time, or unbound when not known |
+| `refused` | bound only when the query refuses to answer |
+
+No row means no records. Any other shape is unavailable (`malformed`). `sd` shows
+no price: this contract carries none.

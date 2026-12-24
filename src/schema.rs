@@ -225,6 +225,33 @@ pub fn target(name: &str) -> Option<Json> {
                 "properties": {"count": {"type": "integer", "minimum": 0},
                                "chars": {"type": "integer", "minimum": 0}}
             });
+            // Present only when the project configures `[spend] query`.
+            details["properties"]["spend"] = object(
+                &[
+                    ("detail", Kind::OptStr),
+                    ("input_tokens", Kind::OptInt),
+                    ("output_tokens", Kind::OptInt),
+                    ("cache_read_tokens", Kind::OptInt),
+                    ("cache_write_tokens", Kind::OptInt),
+                    ("attributed_requests", Kind::OptInt),
+                    ("unattributed_requests", Kind::OptInt),
+                    ("window_start", Kind::OptStr),
+                    ("window_end", Kind::OptStr),
+                    ("query", Kind::Str),
+                ],
+                &[
+                    (
+                        "status",
+                        json!({"enum": ["measured", "partial", "unavailable"]}),
+                    ),
+                    (
+                        "reason",
+                        json!({"enum": [null, "no_records", "timeout", "refused", "incomplete",
+                                        "malformed", "server_error", "unreachable", "not_sent",
+                                        "historical", "no_server"]}),
+                    ),
+                ],
+            );
             details
         }
         "blocked-issue" => seed_with(&[

@@ -107,6 +107,28 @@ pub(super) fn budgeted_agent_builder(builder: ureq::AgentBuilder) -> Result<ureq
     Ok(builder)
 }
 
+/// An agent for one request with one attempt: no redirect is followed and no
+/// pooled connection exists to retry on. The bearer and CA transport rules are
+/// those of every other read.
+pub(super) fn one_shot_agent(
+    base: &str,
+    has_bearer: bool,
+    plain_http_ok: &[String],
+    ca_file: Option<&std::path::Path>,
+    ca_sha256: Option<&str>,
+) -> Result<ureq::Agent> {
+    require_token_transport(base, has_bearer, plain_http_ok)?;
+    if ca_file.is_some() && !base.starts_with("https://") {
+        return Err(SdError::refused(
+            "a configured CA requires an HTTPS Quipu endpoint",
+        ));
+    }
+    Ok(tls::builder(ca_file, ca_sha256)?
+        .redirects(0)
+        .max_idle_connections(0)
+        .build())
+}
+
 /// Registry coverage failures are UNKNOWN, never an empty or recent-only inbox.
 fn live_message_windows(project: &str, value: &Json) -> Result<Vec<String>> {
     let bad = || SdError::failed("live message window registry incomplete or malformed");
@@ -471,7 +493,7 @@ fn quipu_read_request(req: ureq::Request, operation: &str) -> ureq::Request {
     super::provenance::apply_read(req, operation)
 }
 
-fn transport(url: &str, e: &ureq::Transport) -> SdError {
+pub(super) fn transport(url: &str, e: &ureq::Transport) -> SdError {
     let mut cause = std::error::Error::source(e);
     let mut timeout = false;
     while let Some(error) = cause {

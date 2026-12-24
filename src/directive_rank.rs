@@ -28,26 +28,27 @@ pub struct Evidence {
 
 /// Typed operator Directive links. No GRAPH clause: Directive nodes live
 /// outside the board, so only a store holding them can answer this.
+///
+/// The operator Directives are selected first and their links followed from
+/// there. One branch per class and relation joined every Directive with every
+/// link, nine times, before the name filter applied: seconds on a large store.
 pub fn typed_query() -> String {
     let q = "https://w3id.org/intigraph/quechua/ns#";
     let onto = vocab::AEGIS;
-    let mut direct = Vec::new();
-    for class in [
-        format!("{onto}Directive"),
-        format!("{q}Directive"),
-        format!("{}Directive", vocab::QUECHUA),
-    ] {
-        for relation in [
-            format!("{onto}trackedBy"),
-            format!("{q}trackedBy"),
-            format!("{q}aboutWorkItem"),
-        ] {
-            direct.push(format!("{{ ?d a <{class}> ; <{relation}> ?t . }}"));
-        }
-    }
+    let classes = [
+        format!("{{ ?d a <{onto}Directive> }}"),
+        format!("{{ ?d a <{q}Directive> }}"),
+        format!("{{ ?d a <{}Directive> }}", vocab::QUECHUA),
+    ]
+    .join(" UNION ");
+    let relations = [
+        format!("{{ ?d <{onto}trackedBy> ?t }}"),
+        format!("{{ ?d <{q}trackedBy> ?t }}"),
+        format!("{{ ?d <{q}aboutWorkItem> ?t }}"),
+    ]
+    .join(" UNION ");
     format!(
-        "SELECT DISTINCT (STR(?t) AS ?target) WHERE {{ {{ {} }} FILTER(STRSTARTS(STR(?d), \"{onto}stiwi-directive-\") || STRSTARTS(STR(?d), \"{onto}om-\")) }} LIMIT {}",
-        direct.join(" UNION "),
+        "SELECT DISTINCT (STR(?t) AS ?target) WHERE {{ {{ SELECT DISTINCT ?d WHERE {{ {classes} FILTER(STRSTARTS(STR(?d), \"{onto}stiwi-directive-\") || STRSTARTS(STR(?d), \"{onto}om-\")) }} }} {{ {relations} }} }} LIMIT {}",
         MAX_TYPED + 1
     )
 }

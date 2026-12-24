@@ -132,14 +132,26 @@ fn alternate_sort_does_not_request_current_directive_evidence() {
 /// A typed operator Directive tracking `id`, written outside the board graph
 /// (the root graph here; a camayoc plane in production).
 fn typed_directive(b: &mut QuipuBackend, id: &str) {
+    let aegis = seeds::vocab::AEGIS;
+    typed_link(
+        b,
+        "stiwi-directive-test-typed",
+        &format!("{aegis}Directive"),
+        &format!("{aegis}trackedBy"),
+        id,
+    );
+}
+
+/// One node `name` of `class` linked to `id` by `relation`, in the root graph.
+fn typed_link(b: &mut QuipuBackend, name: &str, class: &str, relation: &str, id: &str) {
     use quipu::{Datum, Op, Value};
     let aegis = seeds::vocab::AEGIS;
     let store = b.store_mut();
     let term = |iri: String| store.intern(&iri).unwrap();
-    let directive = term(format!("{aegis}stiwi-directive-test-typed"));
+    let directive = term(format!("{aegis}{name}"));
     let rdf_type = term("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into());
-    let class = term(format!("{aegis}Directive"));
-    let tracked_by = term(format!("{aegis}trackedBy"));
+    let class = term(class.into());
+    let relation = term(relation.into());
     let target = term(format!("{aegis}{id}"));
     let fact = |attribute, value| Datum {
         entity: directive,
@@ -151,13 +163,62 @@ fn typed_directive(b: &mut QuipuBackend, id: &str) {
     };
     store
         .transact_to_graph(
-            &[fact(rdf_type, class), fact(tracked_by, target)],
+            &[fact(rdf_type, class), fact(relation, target)],
             "2026-12-01T00:00:00Z",
             None,
             None,
             0,
         )
         .unwrap();
+}
+
+#[test]
+fn typed_links_cover_every_class_and_relation_and_nothing_else() {
+    const QUECHUA: &str = "https://w3id.org/intigraph/quechua/ns#";
+    let aegis = seeds::vocab::AEGIS;
+    let mut b = QuipuBackend::in_memory(GRAPH).unwrap();
+    let classes = [
+        format!("{aegis}Directive"),
+        format!("{QUECHUA}Directive"),
+        format!("{}Directive", seeds::vocab::QUECHUA),
+    ];
+    let relations = [
+        format!("{aegis}trackedBy"),
+        format!("{QUECHUA}trackedBy"),
+        format!("{QUECHUA}aboutWorkItem"),
+    ];
+    let mut expected = std::collections::BTreeSet::new();
+    for (c, class) in classes.iter().enumerate() {
+        for (r, relation) in relations.iter().enumerate() {
+            // Both operator name forms are admitted.
+            let form = ["stiwi-directive", "om"][(c + r) % 2];
+            let id = format!("test-c{c}r{r}");
+            typed_link(&mut b, &format!("{form}-c{c}r{r}"), class, relation, &id);
+            expected.insert(id);
+        }
+    }
+    // Not evidence: another name, another class, another relation.
+    let (class, relation) = (&classes[0], &relations[0]);
+    typed_link(&mut b, "crew-note", class, relation, "test-name");
+    let other = format!("{aegis}Observation");
+    typed_link(&mut b, "om-class", &other, relation, "test-class");
+    let other = format!("{aegis}mentions");
+    typed_link(&mut b, "om-relation", class, &other, "test-relation");
+
+    let evidence = b.directive_rank_evidence().unwrap().unwrap();
+    assert!(!evidence.typed_unknown);
+    assert_eq!(evidence.targets, expected);
+}
+
+/// The Directives are selected once and their links followed from there. A
+/// branch per class and relation is a join each, and took longer on a large
+/// store than the client waits, so the ordering stayed partial.
+#[test]
+fn the_typed_query_names_each_class_and_relation_once() {
+    let query = seeds::directive_rank::typed_query();
+    assert_eq!(query.matches("Directive>").count(), 3, "{query}");
+    assert_eq!(query.matches("trackedBy>").count(), 2, "{query}");
+    assert_eq!(query.matches("aboutWorkItem>").count(), 1, "{query}");
 }
 
 fn ids(page: &engine::Page) -> Vec<String> {

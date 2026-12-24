@@ -4,7 +4,7 @@ use super::refusal_reason;
 const LOG_EVERY_MS: u64 = 60_000;
 // Stable client reason codes and journal counter labels. Do not derive labels
 // from free text; new producer messages use read_refused until classified.
-const CODES: [&str; 7] = [
+const CODES: [&str; 8] = [
     "freshness_unknown",
     "proof_budget",
     "binding_mismatch",
@@ -12,12 +12,15 @@ const CODES: [&str; 7] = [
     "protocol_invalid",
     "replica_unavailable",
     "read_refused",
+    "source_moved",
 ];
 
 // Existing error producers return text. Keep classification here, before the
 // bounded wire/journal rendering, rather than using variable text as labels.
 fn classify(message: &str) -> usize {
-    if message.contains("replica bounded freshness is UNKNOWN") {
+    if message.contains("the board source moved") {
+        7
+    } else if message.contains("replica bounded freshness is UNKNOWN") {
         0
     } else if message.contains("proof budget") {
         1
@@ -116,6 +119,10 @@ mod tests {
             ("invalid bounded protocol input", "protocol_invalid"),
             ("replica bootstrap is incomplete", "replica_unavailable"),
             ("unclassified engine error", "read_refused"),
+            (
+                "the board source moved: the admitted source no longer owns these graphs",
+                "source_moved",
+            ),
         ] {
             assert_eq!(CODES[classify(message)], code);
         }

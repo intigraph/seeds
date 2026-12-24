@@ -196,7 +196,8 @@ impl Config {
         // read into one buffer. The checked file must still be the one at
         // that path, unchanged, once the copy is done.
         let (file, len) = private_open(path, MAX_BOOTSTRAP)?;
-        let board = StreamBoard::resume(
+        let board = StreamBoard::resume_of(
+            self.source_kind(),
             &self.graph,
             decode(&pinned)?,
             &self.binding(),

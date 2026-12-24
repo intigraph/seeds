@@ -32,6 +32,7 @@ permissions. Its JSON fields are:
 | `socket` | Absolute Unix socket path in a UID-owned private directory |
 | `max_freshness_ms` | Required bound, from 1 through 5000 milliseconds |
 | `snapshot` | Optional absolute path, in a UID-owned private directory, for the replica's restart image (see below) |
+| `graph_set_owner` | Optional, default `false`. `true` says that `store_id` and `log_epoch` are those of a routed [graph-set owner](#follow-a-board-to-a-graph-set-owner) |
 
 These trust inputs must come from the reviewed upstream admission process.
 They are not learned from an untrusted response. The manifest must cover the
@@ -131,11 +132,16 @@ says which path ran and how long it took.
 The image has the same trust as the packet. It must be a private regular file
 owned by this UID, and symlinks are never followed. It resumes only under the
 exact pin it was written under: stream key, source, epoch, scope, policy and
-manifest hash, all checked against the applier's persisted admission. It also
+manifest hash, all checked against the applier's persisted admission. The image
+also carries its source kind, so an image of the server's own store never
+resumes under a `graph_set_owner` packet, and the other way round. An image from
+a release before that setting is one of the server's own store. It also
 needs a committed bootstrap at or past the pinned watermark. If any of these
 checks fail, the reader logs the reason, replays the pinned cut and writes a
 fresh image. A signed rebootstrap, revocation or epoch end on the stream
 deletes the image, so a restart never resumes a lineage the source has ended.
+One signed end keeps it: graphs that [moved to another
+owner](#when-the-source-moves) leave the old store's log as it was.
 Pinning a new cut therefore never needs the old image removed by hand. A
 chunked source transaction is buffered outside the store until its commit
 barrier, so no image holds part of one; the resumed stream replays it from the
@@ -269,6 +275,95 @@ An image written by `--write-snapshot` is always at the pinned cut's
 `source_tx`, so its lag is the pin's age. If the lag is too large, cut a newer
 pin, not a newer image of the same pin.
 
+## Follow a board to a graph-set owner
+
+A server can move the board graphs out of its own store into a graph-set owner.
+The owner is another store: it has its own `store_id`, its own `log_epoch` and
+its own transaction numbers. A cursor of one store means nothing in the other,
+so a reader does not cross over by itself. It needs a new signed copy, a new
+packet and one restart.
+
+With `"graph_set_owner": true` the reader resumes its stream with
+`owner_cursor`, made from the packet's `store_id` and `log_epoch` and the last
+transaction it holds, and never sends `since`. Without the setting the request
+is the same as in earlier releases. Releases before this setting refuse a packet
+that has it.
+
+### When the source moves
+
+The reader refuses every board read at once, with the reason code
+`source_moved`, when the source says one of these things:
+
+- the graphs now belong to another owner, or no longer to the admitted one;
+- the store is not the admitted store;
+- the log epoch is not the admitted epoch.
+
+Only the source's own statement counts: a signed stream frame, or the refusal
+that names the change, with HTTP 400 on the stream request or 409 on a
+challenge. A stream that just ends, a timeout, a lost grant or any other error
+is not evidence of a move. The reader then drops its proofs, refuses with
+`freshness_unknown` and reconnects with backoff, as before.
+
+A moved source is not a network failure. The reader asks again every 30 to 60
+seconds, without backoff and without another read path. Reads start again only
+after the admitted source answers a new challenge with a signed proof:
+
+- After a move of graphs that the server took back, the old store's log
+  continues, and so does the reader, from its own cursor.
+- After a signed change of store or epoch, this replica has ended and its image
+  is deleted. If the admitted source returns, the refusal says so and asks for a
+  restart, which replays the pinned bootstrap. The reader stops asking then.
+
+### Prepare the switch
+
+Do steps 1 to 4 while the old reader runs. It serves until the source moves the
+graphs, and refuses with `source_moved` from then on. It never serves the old
+board as the current one.
+
+1. Get the owner's first copy: `POST /share/asof` with `"owner_cut": true` for
+   the board graph and its ephemeral graph. The response is the new bootstrap,
+   and the `manifest` in its first frame is the new manifest. Admit both through
+   the same review as any other pin. Store them under new names. Do not
+   overwrite the old manifest and bootstrap.
+2. Write a new packet beside the old one. Keep `primary_url`, `graph`,
+   `principal` and `socket`. Take `store_id` and `log_epoch` from the manifest's
+   `source`, and the digests from the manifest. Set `"graph_set_owner": true`.
+   Give `snapshot` a new path, or the new reader replaces the old image.
+3. Check the copy and build its image. Neither command opens the network or the
+   socket:
+
+   ```text
+   sd read-stream --config /absolute/private/owner.json --check
+   sd read-stream --config /absolute/private/owner.json --write-snapshot /absolute/private/staging/owner.snapshot
+   ```
+
+   The reported `source_tx` must equal the manifest's `watermark_tx`. Install
+   the image at the new packet's `snapshot` path.
+   `--check-snapshot` cannot help here: the old reader counts the transactions
+   of another store, so the answer is `UNKNOWN`. The new reader must catch up on
+   all owner writes since the copy, so use a recent one.
+4. Keep the old packet, manifest, bootstrap and a copy of the old image. They are
+   the way back.
+5. Restart once. Stop the old reader, retire its socket, put the new packet at
+   the path that `read_stream_config` names, and start the reader. Check the log
+   for `replay_load source=snapshot`, then make a board read.
+
+Clients read the same packet. Between the two halves of step 5 a client with the
+new packet refuses a reply from the old reader, and the other way round.
+
+### Go back to the old store
+
+1. Let the server give the graphs back to the old store first. Until then the old
+   packet gets `source_moved`.
+2. Stop the reader and retire its socket. Put the retained packet back at the
+   `read_stream_config` path, and the retained image at that packet's `snapshot`
+   path. The manifest and bootstrap are still in place. Start the reader.
+
+**Writes made on the owner after the switch are not in the old copy.** Not in the
+old image, and not in the old bootstrap. The old reader shows them only if the
+server wrote them into the old store when it took the graphs back; they then
+arrive through the stream. Check that on the server before you go back.
+
 ## Read-only projection queries
 
 `sd read-stream-query` accepts a JSON object with one `query` string on stdin
@@ -384,7 +479,8 @@ The socket is create-only. The consumer never removes or adopts a pre-existing
 socket, and retains its socket after termination. Recovery must stop the old
 consumer and deliberately retire its socket through the normal supervised
 operator procedure before starting a replacement. A stream failure invalidates
-freshness; it does not start an automatic reconnect loop. Removing the opt-in
+freshness at once; the reader then reconnects with backoff, from its committed
+cursor. Removing the opt-in
 user setting through the normal configuration procedure restores ordinary
 primary reads. Keep installation, authorization and measured traffic acceptance
 separate from source and local fixture checks.

@@ -3173,9 +3173,13 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             let path = a.file.as_deref().unwrap_or_default();
             let mut items = engine::parse_bulk_markdown(&read_text(path)?)?;
             for item in &mut items { item.req.due_priority_days = cfg.due_priority_days; }
+            // The same partial-check warning for every item is one line.
+            let mut advice = vec![];
             for (index, item) in items.iter().enumerate() {
                 let mut req = item.req.clone();
-                intake::check(b, &mut req, &[], None)?;
+                for line in intake::check(b, &mut req, &[], None)? {
+                    if !advice.contains(&line) { advice.push(line); }
+                }
                 // Bulk creation is atomic: compare with earlier proposals too,
                 // before any seed is written.
                 let previous = items[..index].iter().enumerate().map(|(i, p)| crate::model::Seed {
@@ -3197,10 +3201,11 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            let advice = seeds
-                .iter()
-                .filter_map(|s| crate::repo_label::advisory(&s.id, &s.issue_type, &s.labels))
-                .collect();
+            advice.extend(
+                seeds
+                    .iter()
+                    .filter_map(|s| crate::repo_label::advisory(&s.id, &s.issue_type, &s.labels)),
+            );
             Ok(ok(
                 json,
                 output::with_tx(output::seeds_json(&seeds), (!a.dry_run).then_some(tx)),
@@ -3332,10 +3337,10 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             preview.dry_run = true;
             engine::create_outcome(b, ctx, &preview)?;
             let directive = intake::start_directive_hint(b, &req);
-            intake::check(b, &mut req, &[], None)?;
+            let mut hints = intake::check(b, &mut req, &[], None)?;
             let (seed, tx) = engine::create(b, ctx, &req)?;
             let value = serde_json::json!({"id": seed.id, "title": seed.title, "tx": tx});
-            let hints = intake::finish_directive_hint(b, directive);
+            hints.extend(intake::finish_directive_hint(b, directive));
             Ok(ok(json, value, seed.id.clone(), hints))
         }
         Command::Show(a) => {

@@ -93,6 +93,9 @@ pub const HINT_CLOSED_CAP: usize = 40;
 /// closed-corpus read). The refusal gate and the resolver still ran, so the
 /// create-time line must not say the gate was skipped (aegis-n0wc review).
 pub const HINT_CLOSED_PARTIAL: &str = "recently closed seeds not checked";
+/// Reason prefix when the backend did not ask its resolver at all. It is also
+/// recorded in [`hint_detail`], so `sd dupes` can say which seeds it covers.
+pub const HINT_NOT_QUERIED: &str = "resolver not queried";
 /// Quipu's durable "these are not the same" edge; quipu's resolver honours
 /// it in both directions, and so do seeds' hints.
 pub const DISTINCT_FROM: &str = "https://quipu.dev/ontology/distinctFrom";
@@ -261,6 +264,66 @@ pub fn hint_facts(hints: &[Hint], unknown: Option<&str>) -> Vec<(String, crate::
     out
 }
 
+/// Whether an UNKNOWN reason says the resolver was never asked.
+pub fn not_queried(unknown: Option<&str>) -> bool {
+    unknown.is_some_and(|why| why.starts_with(HINT_NOT_QUERIED))
+}
+
+/// Every hint detail recorded on `seed`. An edit can leave several.
+fn recorded_details(seed: &Seed) -> impl Iterator<Item = serde_json::Value> + '_ {
+    let pred = hint_detail();
+    seed.extra.iter().filter_map(move |(p, o)| match o {
+        crate::model::Obj::Str(text) if p == &pred => serde_json::from_str(text).ok(),
+        _ => None,
+    })
+}
+
+/// Add the hints already recorded on `seed` to the `facts` of a re-check that
+/// did not ask the resolver: such a re-check cannot clear an earlier pair.
+pub fn keep_recorded_hints(seed: &Seed, facts: &mut Vec<(String, crate::model::Obj)>) {
+    use crate::model::Obj;
+    let (edge, detail) = (possible_duplicate_of(), hint_detail());
+    let mut kept = std::collections::BTreeSet::new();
+    for (p, o) in &seed.extra {
+        if let (true, Obj::Iri(target)) = (p == &edge, o) {
+            if !facts.iter().any(|(q, x)| q == p && x == o) {
+                kept.insert(target.clone());
+                facts.push((p.clone(), o.clone()));
+            }
+        }
+    }
+    let mut earlier = Vec::new();
+    for old in recorded_details(seed) {
+        for candidate in old["candidates"].as_array().into_iter().flatten() {
+            // Each kept pair carries its detail once.
+            if candidate["iri"].as_str().is_some_and(|i| kept.remove(i)) {
+                earlier.push(candidate.clone());
+            }
+        }
+    }
+    for (_, o) in facts.iter_mut().filter(|(p, _)| p == &detail) {
+        let Obj::Str(text) = o else { continue };
+        let Ok(mut new) = serde_json::from_str::<serde_json::Value>(text) else {
+            continue;
+        };
+        if let Some(candidates) = new["candidates"].as_array_mut() {
+            candidates.append(&mut earlier);
+            *o = Obj::Str(new.to_string());
+        }
+    }
+}
+
+/// Live seeds with a recorded duplicate check that never asked the resolver.
+/// A grooming list that leaves them out would read as "no duplicates".
+pub fn unchecked_seeds(snap: &crate::model::Snapshot) -> Vec<String> {
+    snap.seeds
+        .values()
+        .filter(|s| s.status != "closed" && hint_eligible(s, None))
+        .filter(|s| recorded_details(s).any(|d| not_queried(d["unknown"].as_str())))
+        .map(|s| s.id.clone())
+        .collect()
+}
+
 /// Whether a predicate is one [`hint_facts`] writes (replaced on re-hint).
 pub fn is_hint_predicate(p: &str) -> bool {
     p == hint_state() || p == possible_duplicate_of() || p == hint_detail()
@@ -280,6 +343,13 @@ pub fn hint_lines(hints: &[Hint], unknown: Option<&str>, at: HintContext) -> Vec
     let mut lines = Vec::new();
     if let Some(why) = unknown {
         lines.push(match at {
+            // Nothing failed: the resolver was not asked, on any verb.
+            HintContext::Create if not_queried(unknown) => format!(
+                "duplicate check UNKNOWN ({why}): the refusal gate compared only titles of active items, not their meaning; the create proceeded, `sd create --strict` refuses instead"
+            ),
+            HintContext::Edit if not_queried(unknown) => format!(
+                "duplicate hints UNKNOWN ({why}): only titles were compared, not their meaning; the edit is saved and its earlier hints are kept"
+            ),
             // Only the closed half was capped: the gate and resolver ran.
             HintContext::Create if why.starts_with(HINT_CLOSED_PARTIAL) => format!(
                 "duplicate hints PARTIAL, UNKNOWN for recently closed seeds ({why}): the refusal gate ran in full and open seeds were checked; the create proceeded, run `sd dupes` later or use --strict to refuse"
@@ -472,5 +542,26 @@ mod directive_hint_tests {
         let failed = directive_hint_lines(Err(SdError::refused("timeout")));
         assert_eq!(failed.len(), 1);
         assert!(failed[0].contains("UNKNOWN") && failed[0].contains("not affected"));
+    }
+}
+
+#[cfg(test)]
+mod hint_line_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_or_capped_check_keeps_its_exact_wording() {
+        let line = |why, at| hint_lines(&[], Some(why), at).remove(0);
+        assert_eq!(
+            line("HTTP 503", HintContext::Create),
+            "duplicate check UNKNOWN (HTTP 503): the embedding half of the refusal gate was not applied, only the local name gate, and no duplicate hints were found; the create proceeded, run `sd dupes` later or use --strict to refuse"
+        );
+        assert_eq!(
+            line("HTTP 503", HintContext::Edit),
+            "duplicate hints UNKNOWN (HTTP 503); the edit is saved and its old hints are cleared, run `sd dupes` later"
+        );
+        assert!(line(HINT_CLOSED_PARTIAL, HintContext::Create)
+            .starts_with("duplicate hints PARTIAL, UNKNOWN for recently closed seeds"));
+        assert!(hint_lines(&[], None, HintContext::Create).is_empty());
     }
 }

@@ -9,7 +9,7 @@
 //! proceeds with a warning"); see `docs/book/src/duplicate-intake.md`.
 use super::cli::DupesCommand;
 use super::create_spans;
-use crate::backend::{Backend, Ctx, SeedQuery};
+use crate::backend::{Backend, CreationResolution, Ctx, SeedQuery};
 use crate::engine::CreateReq;
 use crate::error::{Result, SdError};
 use crate::intake::{distinct_partners, hint_eligible, name_candidates, Hint};
@@ -17,13 +17,22 @@ use crate::model::{Obj, Seed};
 use crate::vocab;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The gate without hint mode. A failed resolver refuses. One the backend did
+/// not ask does not: the returned stderr lines say the check was partial.
 pub(super) fn check(
     b: &dyn Backend,
     req: &mut CreateReq,
     overrides: &[String],
     reason: Option<&str>,
-) -> Result<()> {
-    admit(b, req, overrides, reason, None).map(|_| ())
+) -> Result<Vec<String>> {
+    let found = admit(b, req, overrides, reason, None)?;
+    Ok(found.map_or_else(Vec::new, |(hints, unknown)| {
+        crate::intake::hint_lines(
+            &hints,
+            unknown.as_deref(),
+            crate::intake::HintContext::Create,
+        )
+    }))
 }
 
 /// Hint mode (aegis-8dda.12): besides the refusal gate, report and record
@@ -86,7 +95,7 @@ fn join_read<T>(phase: &'static str, job: crate::backend::DuplicateJob<T>) -> Re
 struct Reads {
     active: crate::model::Snapshot,
     closed: Option<Result<Option<crate::model::Snapshot>>>,
-    resolution: Result<Option<Vec<quipu::resolution::EntityCandidate>>>,
+    resolution: Result<CreationResolution>,
 }
 
 fn duplicate_reads(
@@ -135,6 +144,8 @@ fn duplicate_reads(
     })
 }
 
+/// Without hint mode the answer is `Some` only when the resolver was not
+/// asked, and carries just that reason.
 pub(super) fn admit(
     b: &dyn Backend,
     req: &mut CreateReq,
@@ -210,10 +221,16 @@ pub(super) fn admit(
     };
     // In hint mode an unavailable resolver is UNKNOWN, never "no duplicates",
     // and the create proceeds with a warning (aegis-8dda.12); without hint
-    // mode (quick and bulk creates) it still refuses.
+    // mode (quick and bulk creates) it still refuses. A resolver the backend
+    // did not ask is UNKNOWN in both, and refuses only with `--strict`.
     let mut unknown = None;
     let remote = match resolution {
-        Ok(remote) => remote.unwrap_or_default(),
+        Ok(CreationResolution::Candidates(remote)) => remote,
+        Ok(CreationResolution::NoResolver) => vec![],
+        Ok(CreationResolution::NotQueried(why)) => {
+            unknown = Some(format!("{}: {why}", crate::intake::HINT_NOT_QUERIED));
+            vec![]
+        }
         Err(e) if hint.is_some() => {
             unknown = Some(e.message);
             vec![]
@@ -284,7 +301,7 @@ pub(super) fn admit(
             .extend(overrides.iter().map(|id| format!("related:{id}")));
     }
     let Some(hint) = hint else {
-        return Ok(None);
+        return Ok(unknown.map(|why| (vec![], Some(why))));
     };
     let corpus: BTreeMap<_, _> = snap
         .seeds
@@ -385,6 +402,9 @@ pub(super) fn rehint(b: &mut dyn Backend, ctx: &Ctx, seed: &Seed) -> Result<Vec<
     let Some((hints, unknown)) = admit(b, &mut req, &[], None, Some(&mode))? else {
         return Ok(vec![]);
     };
+    if crate::intake::not_queried(unknown.as_deref()) {
+        crate::intake::keep_recorded_hints(seed, &mut req.extra);
+    }
     crate::engine::amend_extra(
         b,
         ctx,
@@ -409,7 +429,25 @@ pub(super) fn dupes(
 ) -> Result<super::Outcome> {
     match command {
         None => {
-            let pairs = crate::intake::open_hint_pairs(&b.snapshot(None)?);
+            let snap = b.snapshot(None)?;
+            let pairs = crate::intake::open_hint_pairs(&snap);
+            let unchecked = crate::intake::unchecked_seeds(&snap);
+            let mut warnings = vec![];
+            if !unchecked.is_empty() {
+                let shown = &unchecked[..unchecked.len().min(5)];
+                let more = unchecked.len() - shown.len();
+                let more = if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                };
+                warnings.push(format!(
+                    "duplicate check UNKNOWN for {} live seed(s) ({}), pairs may be missing: {}{more}",
+                    unchecked.len(),
+                    crate::intake::HINT_NOT_QUERIED,
+                    shown.join(", "),
+                ));
+            }
             let text = if pairs.is_empty() {
                 "no open duplicate hints".to_string()
             } else {
@@ -429,7 +467,7 @@ pub(super) fn dupes(
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            Ok(super::ok(json, serde_json::json!(pairs), text, vec![]))
+            Ok(super::ok(json, serde_json::json!(pairs), text, warnings))
         }
         Some(DupesCommand::Resolve {
             id,
@@ -625,6 +663,8 @@ mod tests {
         /// an embedding match.
         name_score: Option<f64>,
         fail: bool,
+        /// Answer that the resolver was not asked at all.
+        not_queried: bool,
         closed_reads: std::cell::Cell<usize>,
         /// Answer the capped closed-since read as over the cap (aegis-n0wc).
         closed_over_cap: bool,
@@ -657,23 +697,28 @@ mod tests {
             &self,
             _title: &str,
             description: Option<&str>,
-        ) -> Result<Option<Vec<EntityCandidate>>> {
+        ) -> Result<CreationResolution> {
             assert_eq!(description, Some("same underlying problem"));
+            if self.not_queried {
+                return Ok(CreationResolution::NotQueried("fixture reason"));
+            }
             if self.fail {
                 return Err(SdError::refused("resolver unavailable"));
             }
-            Ok(Some(vec![match self.name_score {
-                Some(score) => EntityCandidate {
-                    iri: self.candidate.clone(),
-                    score,
-                    matched_on: format!("canonical_name:jaro_winkler:{score:.2}"),
+            Ok(CreationResolution::Candidates(vec![
+                match self.name_score {
+                    Some(score) => EntityCandidate {
+                        iri: self.candidate.clone(),
+                        score,
+                        matched_on: format!("canonical_name:jaro_winkler:{score:.2}"),
+                    },
+                    None => EntityCandidate {
+                        iri: self.candidate.clone(),
+                        score: 0.96,
+                        matched_on: "embedding:0.96".into(),
+                    },
                 },
-                None => EntityCandidate {
-                    iri: self.candidate.clone(),
-                    score: 0.96,
-                    matched_on: "embedding:0.96".into(),
-                },
-            }]))
+            ]))
         }
     }
     #[test]
@@ -699,6 +744,7 @@ mod tests {
             inner: b,
             candidate: vocab::item_iri(&existing.id),
             fail: false,
+            not_queried: false,
             closed_reads: Default::default(),
             closed_over_cap: false,
         };
@@ -864,6 +910,7 @@ mod tests {
             inner,
             candidate: vocab::item_iri(&ids[0]),
             fail: false,
+            not_queried: false,
             closed_reads: Default::default(),
             closed_over_cap: false,
         };
@@ -989,6 +1036,7 @@ mod tests {
             inner,
             candidate: String::new(),
             fail: true,
+            not_queried: false,
             closed_reads: Default::default(),
             closed_over_cap: false,
         };
@@ -1023,6 +1071,78 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_that_did_not_ask_the_resolver_keeps_earlier_hints_and_dupes_says_so() {
+        let (inner, ids) = board(&["Database connection pool exhaustion", OLD]);
+        let mut remote = Remote {
+            name_score: None,
+            inner,
+            candidate: vocab::item_iri(&ids[0]),
+            fail: false,
+            not_queried: false,
+            closed_reads: Default::default(),
+            closed_over_cap: false,
+        };
+        // Recorded while the resolver answered: a match by meaning only.
+        let mut req = CreateReq {
+            title: "Requests hang under load".into(),
+            description: Some("same underlying problem".into()),
+            ..Default::default()
+        };
+        let earlier = Hint {
+            id: ids[0].clone(),
+            title: "Database connection pool exhaustion".into(),
+            status: "open".into(),
+            score: 0.96,
+            matched_on: "embedding:0.96".into(),
+        };
+        req.extra = crate::intake::hint_facts(&[earlier], None);
+        let (new, _) = crate::engine::create(&mut remote, &ctx(), &req).unwrap();
+        let listed = |b: &mut Remote| dupes(b, &ctx(), None, true).unwrap();
+        assert_eq!(listed(&mut remote).stderr, "");
+
+        remote.not_queried = true;
+        let mut edited = new.clone();
+        edited.title = NEW.into();
+        let lines = rehint(&mut remote, &ctx(), &edited).unwrap();
+        assert!(
+            lines[0].contains("UNKNOWN (resolver not queried: fixture reason)")
+                && lines[0].contains("earlier hints are kept"),
+            "{lines:?}"
+        );
+        let snap = remote.snapshot(None).unwrap();
+        let after = snap.get(&new.id).unwrap();
+        assert!(after
+            .extra
+            .contains(&(crate::intake::hint_state(), Obj::Str("unknown".into()))));
+        // The earlier pair stays, with its score; the new title match joins it.
+        let pairs: BTreeSet<_> = crate::intake::open_hint_pairs(&snap)
+            .into_iter()
+            .map(|p| p.duplicate_of)
+            .collect();
+        assert_eq!(pairs, ids.iter().cloned().collect());
+        // One detail names both, whatever older details the store still holds.
+        assert!(
+            after.extra.iter().any(|(p, o)| match o {
+                Obj::Str(text) if *p == crate::intake::hint_detail() => {
+                    text.contains("resolver not queried")
+                        && text.contains("embedding:0.96")
+                        && ids.iter().all(|id| text.contains(&vocab::item_iri(id)))
+                }
+                _ => false,
+            }),
+            "{:?}",
+            after.extra
+        );
+        let list = listed(&mut remote);
+        assert!(
+            list.stderr.contains("duplicate check UNKNOWN for 1 live")
+                && list.stderr.contains(&new.id),
+            "{}",
+            list.stderr
+        );
+    }
+
+    #[test]
     fn a_closed_corpus_over_the_cap_is_unknown_and_the_create_proceeds() {
         // aegis-n0wc: ~380 seeds closed in 30 days were read seed by seed and
         // cost every create ~15 s. Over the cap that half is skipped, the hint
@@ -1033,6 +1153,7 @@ mod tests {
             inner,
             candidate: String::new(),
             fail: false,
+            not_queried: false,
             closed_reads: Default::default(),
             closed_over_cap: true,
         };
@@ -1098,6 +1219,7 @@ mod tests {
             candidate: vocab::item_iri(&ids[0]),
             name_score: Some(0.80),
             fail: false,
+            not_queried: false,
             closed_reads: Default::default(),
             closed_over_cap: false,
         };

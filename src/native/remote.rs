@@ -3786,17 +3786,21 @@ impl Backend for RemoteBackend {
         &self,
         title: &str,
         description: Option<&str>,
-    ) -> Result<Option<Vec<quipu::resolution::EntityCandidate>>> {
+    ) -> Result<crate::backend::CreationResolution> {
+        use crate::backend::CreationResolution;
+        // Never an empty answer: the caller must say the check was partial.
         #[cfg(unix)]
         if self.graph_sets.is_some() {
-            return Ok(None);
+            return Ok(CreationResolution::NotQueried(
+                "not available with split stores",
+            ));
         }
         let input = serde_json::json!({
             "name": title.trim(), "properties": {"description": description.unwrap_or("")},
             "threshold": crate::intake::THRESHOLD, "top_k": crate::intake::CANDIDATE_CAP
         });
         let body = self.post("/resolve", "application/json", &input.to_string(), false)?;
-        super::intake::decode_resolution(&body).map(Some)
+        super::intake::decode_resolution(&body).map(CreationResolution::Candidates)
     }
 
     /// Semantic ranking over the operator directives only: asserted

@@ -246,7 +246,19 @@ pub type DuplicateJob<T> = std::thread::JoinHandle<(Result<T>, std::time::Durati
 /// Independent reads started alongside the caller's active snapshot.
 pub struct DuplicateJobs {
     pub closed: Option<DuplicateJob<Option<Snapshot>>>,
-    pub resolve: DuplicateJob<Option<Vec<quipu::resolution::EntityCandidate>>>,
+    pub resolve: DuplicateJob<CreationResolution>,
+}
+
+/// What a backend's own resolver said about a proposed seed. "Not asked" is
+/// a separate state: it must never read as "asked, nothing found".
+#[derive(Debug, Clone)]
+pub enum CreationResolution {
+    /// This backend has no resolver; intake's name corpus is the whole check.
+    NoResolver,
+    /// The resolver answered in full; an empty list means nothing was found.
+    Candidates(Vec<quipu::resolution::EntityCandidate>),
+    /// The backend has a resolver but did not ask it, for this short reason.
+    NotQueried(&'static str),
 }
 
 /// Storage for one project.
@@ -263,13 +275,13 @@ pub trait Backend {
     }
 
     /// Remote creation resolution, including configured embeddings. Local
-    /// backends return None and intake builds an active-only name corpus.
+    /// backends have no resolver and intake builds an active-only name corpus.
     fn creation_resolution(
         &self,
         _title: &str,
         _description: Option<&str>,
-    ) -> Result<Option<Vec<quipu::resolution::EntityCandidate>>> {
-        Ok(None)
+    ) -> Result<CreationResolution> {
+        Ok(CreationResolution::NoResolver)
     }
 
     /// Operator directives nearest to a new seed's text, best first, as

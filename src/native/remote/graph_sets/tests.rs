@@ -1,4 +1,5 @@
 use super::*;
+use crate::native::cli::Cli;
 use base64::Engine as _;
 use clap::Parser;
 use std::collections::BTreeSet;
@@ -968,4 +969,138 @@ fn receipt_distinguishes_authorized_mutated_and_post_commit_dependency() {
     receipt["asserted"] = json!(0);
     receipt["tx"] = Value::Null;
     assert!(mode.check_receipt(&receipt, None).is_ok());
+}
+
+/// An owner that serves an empty board and finishes every write. Any other
+/// endpoint (the resolver, the directive search) fails the test.
+fn empty_owner() -> (tempfile::TempDir, Server, RemoteBackend) {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = profile("", tmp.path().join("attempts"));
+    let token = cut(&p, 17);
+    let s = server(move |path, body, _| {
+        // The old-vocabulary probe needs its sentinel row even when empty.
+        if path == "/graph-sets/query" && body.contains("?probe") {
+            let row = json!({"probe":{"type":"literal","value":"complete"}});
+            return (
+                200,
+                json!({"head":{"vars":["probe"]},"results":{"bindings":[row]}}),
+                Some(token.clone()),
+            );
+        }
+        // Any other ASK on an empty board is false; routes() answers "ASK {}".
+        if path == "/graph-sets/query" && body.contains("ASK {") && !body.contains("ASK {}") {
+            return (200, json!({"boolean":false}), Some(token.clone()));
+        }
+        if let Some(answer) = routes(path, body, &token) {
+            return answer;
+        }
+        match path {
+            "/update" => (200, json!({}), None),
+            "/update/status" => {
+                let v: Value = serde_json::from_str(body).unwrap();
+                (200, finished(v["write_id"].as_str().unwrap(), &token), None)
+            }
+            _ => panic!("unexpected {path}"),
+        }
+    });
+    let mut r = remote(&s);
+    let p = profile(&s.base, p.state_dir.unwrap());
+    r.graph_sets = Some(Mode::open(&r, p).unwrap());
+    (tmp, s, r)
+}
+fn cli(args: &[&str]) -> Cli {
+    Cli::try_parse_from(args).unwrap()
+}
+fn resolved(dir: &std::path::Path) -> crate::native::config::Resolved {
+    crate::native::config::resolve(&crate::native::config::Inputs {
+        cwd: dir.into(),
+        ..Default::default()
+    })
+    .unwrap()
+}
+fn updates(s: &Server) -> Vec<String> {
+    s.seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, _, _)| path == "/update")
+        .map(|(_, body, _)| {
+            url::form_urlencoded::parse(body.as_bytes())
+                .find(|(key, _)| key == "update")
+                .unwrap()
+                .1
+                .into_owned()
+        })
+        .collect()
+}
+const PARTIAL: &str =
+    "duplicate check UNKNOWN (resolver not queried: not available with split stores)";
+
+#[test]
+fn create_says_the_resolver_was_not_queried_and_records_it() {
+    let (tmp, s, mut r) = empty_owner();
+    let command = cli(&["sd", "create", "Requests hang under load"]);
+    let outcome =
+        crate::native::run_connected(&command, &resolved(tmp.path()), &ctx(), &mut r).unwrap();
+    assert_eq!(outcome.code, 0);
+    assert!(outcome.stdout.contains("created"), "{}", outcome.stdout);
+    assert!(outcome.stderr.contains(PARTIAL), "{}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains("only titles of active items"),
+        "{}",
+        outcome.stderr
+    );
+    // The advisory directive lookup is not sent either, and says so.
+    assert!(
+        outcome.stderr.contains("directive hints UNKNOWN"),
+        "{}",
+        outcome.stderr
+    );
+    let sent = updates(&s);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains(&format!("<{}> \"unknown\"", crate::intake::hint_state())));
+    assert!(sent[0].contains("resolver not queried"));
+}
+
+#[test]
+fn strict_create_refuses_an_unqueried_resolver_and_sends_nothing() {
+    let (tmp, s, mut r) = empty_owner();
+    let command = cli(&["sd", "create", "Requests hang under load", "--strict"]);
+    let error =
+        crate::native::run_connected(&command, &resolved(tmp.path()), &ctx(), &mut r).unwrap_err();
+    assert_eq!(error.exit_code(), 5);
+    assert!(error.message.contains(PARTIAL), "{}", error.message);
+    assert!(updates(&s).is_empty());
+}
+
+#[test]
+fn quick_and_bulk_creates_warn_about_an_unqueried_resolver_and_create() {
+    let (tmp, s, mut r) = empty_owner();
+    let file = tmp.path().join("bulk.md");
+    std::fs::write(
+        &file,
+        "## Rotate the backup keys\n\n## Tune the cache size\n",
+    )
+    .unwrap();
+    // The pilot command set admits neither verb yet, so go past its gate.
+    let intent = intent::make(&cli(&["sd", "create", "x"]), "tester", PROJECT).unwrap();
+    *r.graph_sets.as_ref().unwrap().intent.borrow_mut() = Some(intent);
+    for (n, args) in [
+        vec!["sd", "q", "Requests hang under load"],
+        vec!["sd", "create", "--file", file.to_str().unwrap()],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let outcome =
+            crate::native::dispatch(&cli(args), &resolved(tmp.path()), &ctx(), &mut r).unwrap();
+        assert_eq!(outcome.code, 0);
+        assert_eq!(
+            outcome.stderr.matches(PARTIAL).count(),
+            1,
+            "{args:?}: {}",
+            outcome.stderr
+        );
+        assert_eq!(updates(&s).len(), n + 1, "{args:?}");
+    }
 }

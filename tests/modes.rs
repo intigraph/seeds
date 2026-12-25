@@ -3157,11 +3157,18 @@ fn create_through(
             "one",
         ],
     };
+    // A writer that says who it is has a marker of two nodes.
+    let agent = if matches!(verb, "child" | "haul") {
+        "tester"
+    } else {
+        ""
+    };
     let remote = |url| {
         [
             ("SEEDS_QUIPU_URL", url),
             ("SEEDS_GRAPH", graph.as_str()),
             ("SEEDS_PREFIX", "cf"),
+            ("SEEDS_AGENT_NAME", agent),
         ]
     };
     let proxy = create_proxy(url, &graph, fault);

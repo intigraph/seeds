@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.50.1] - 2026-12-25
+
+### Fixed
+
+- *(create)* Take the next id when another create took it first (#594) ([acc33a3](https://github.com/scbrown/seeds/commit/acc33a3e7e58ec84aa5d2e67620fb581582bd76f))
+
 ## [0.50.0] - 2026-12-25
 
 ### Fixed

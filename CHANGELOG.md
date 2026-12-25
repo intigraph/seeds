@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.49.2] - 2026-12-25
+
+### Documentation
+
+- *(read-stream)* Going back after a split needs a new copy (#588) ([ddd9bf8](https://github.com/scbrown/seeds/commit/ddd9bf80e9c5eb176ae80a330e8dcd5e0913f3a6))
+
+### Fixed
+
+- *(ready)* Read typed directive links in one pass over the directives (#585) ([30a712a](https://github.com/scbrown/seeds/commit/30a712a5b9064f3016f5c366bd11d8ea106a49ee))
+- *(release)* Treat a partial pendant asset set as not there yet ([bdfed33](https://github.com/scbrown/seeds/commit/bdfed3305adbdfcd9303145ce301f472d7fcb587))
+- *(create)* Say when the duplicate resolver was not queried (#589) ([1dc89e2](https://github.com/scbrown/seeds/commit/1dc89e2bf52182da39380151bda23afdf2124e39))
+
 ## [0.49.1] - 2026-12-24
 
 ### Fixed

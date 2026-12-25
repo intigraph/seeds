@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{Backend, Ctx, SeedWrite, WriteBatch};
 use crate::engine::{self, CreateReq};
-use crate::error::{Result, SdError};
+use crate::error::{ErrorKind, Result, SdError};
 use crate::model::{Obj, Seed};
 use crate::vocab::seeds;
 
@@ -460,6 +460,19 @@ pub fn create(
     estimates: &[u32],
     plan: Plan,
 ) -> Result<Haul> {
+    create_noting(b, ctx, title, ids, estimates, plan, &mut Vec::new())
+}
+
+/// [`create`], adding to `lost` every id another create took first.
+pub(crate) fn create_noting(
+    b: &mut dyn Backend,
+    ctx: &Ctx,
+    title: &str,
+    ids: &[String],
+    estimates: &[u32],
+    plan: Plan,
+    lost: &mut Vec<String>,
+) -> Result<Haul> {
     if ids.len() < 2 {
         return Err(SdError::refused("a haul needs at least two members"));
     }
@@ -476,36 +489,43 @@ pub fn create(
             "invalid haul plan: positive window and estimate required, reserve < fraction <= 100",
         ));
     }
-    let snap = b.snapshot_seeds(ids)?;
-    let entries = ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| Ok((snap.get(id)?.clone(), estimates.get(i).copied())))
-        .collect::<Result<Vec<_>>>()?;
-    let repo = repository(&entries[0].0)?;
-    // Use normal ID allocation, including the archive check, without committing.
-    let (mut seed, _) = engine::create(
-        b,
-        ctx,
-        &CreateReq {
+    loop {
+        let snap = b.snapshot_seeds(ids)?;
+        let entries = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| Ok((snap.get(id)?.clone(), estimates.get(i).copied())))
+            .collect::<Result<Vec<_>>>()?;
+        let repo = repository(&entries[0].0)?;
+        // Use normal ID allocation, including the archive check, without committing.
+        let req = CreateReq {
             title: title.into(),
             labels: vec![format!("repo:{repo}")],
             dry_run: true,
             ..Default::default()
-        },
-    )?;
-    seed.issue_type = "haul".into();
-    plan.store(&mut seed);
-    save(
-        b,
-        ctx,
-        SeedWrite {
+        };
+        let mut seed = engine::create_outcome_noting(b, ctx, &req, lost)?.seed;
+        seed.issue_type = "haul".into();
+        plan.store(&mut seed);
+        let id = seed.id.clone();
+        let write = SeedWrite {
             seed,
             expected_revision: None,
-        },
-        entries,
-        None,
-    )
+        };
+        match save(b, ctx, write, entries, None) {
+            // A haul also guards its members' revisions, so only an id that is
+            // now seen to be taken means "choose another".
+            Err(e)
+                if e.kind == ErrorKind::Conflict
+                    && lost.len() < engine::CREATE_ID_ATTEMPTS
+                    && b.occupied_child_ids(std::slice::from_ref(&id))?
+                        .contains(&id) =>
+            {
+                lost.push(id);
+            }
+            saved => return saved,
+        }
+    }
 }
 
 pub enum Edit<'a> {

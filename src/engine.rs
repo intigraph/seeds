@@ -236,21 +236,65 @@ pub struct BulkItem {
     pub design: Option<String>,
 }
 
+/// How many ids one create may try. An id is free when it was READ and is
+/// claimed by the write itself, which is guarded on the id still being unused.
+/// Two creates that read the same free id collide there: one lands, the other
+/// writes nothing and takes the next id. Every lost round means another seed
+/// LANDED, so N creates at once need at most N attempts.
+pub(crate) const CREATE_ID_ATTEMPTS: usize = 64;
+
+/// The refusal after [`CREATE_ID_ATTEMPTS`] lost ids. It names no id as
+/// created, because none was.
+fn ids_exhausted(lost: &[String], last: &SdError) -> SdError {
+    SdError::conflict(format!(
+        "other creates took {} ids first, the last one {}; nothing was written ({}). Run the \
+         create again.",
+        lost.len(),
+        lost.last().map_or("unknown", String::as_str),
+        last.message
+    ))
+}
+
 /// One cursor per parent for the duration of a create transaction.
-#[derive(Default)]
 struct ChildSlots {
     scanned: u64,
+    window: u64,
     free: Vec<u64>,
 }
 
+impl Default for ChildSlots {
+    fn default() -> Self {
+        Self {
+            scanned: 0,
+            window: 128,
+            free: Vec::new(),
+        }
+    }
+}
+
 impl ChildSlots {
+    /// The numbers after `lost`, read again: ids were handed out in order, so
+    /// everything up to it is taken, and the creates that won since then are
+    /// close behind it. One small read skips them all.
+    fn after(parent: &str, lost: &str) -> Self {
+        let scanned = lost
+            .strip_prefix(parent)
+            .and_then(|n| n.strip_prefix('.'))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        Self {
+            scanned,
+            window: 16,
+            free: Vec::new(),
+        }
+    }
+
     fn allocate(&mut self, b: &dyn Backend, parent: &str, snap: &Snapshot) -> Result<String> {
-        const WINDOW: u64 = 128;
         loop {
             if let Some(n) = self.free.pop() {
                 return Ok(format!("{parent}.{n}"));
             }
-            let end = self.scanned + WINDOW;
+            let end = self.scanned + self.window;
             let ids: Vec<_> = (self.scanned + 1..=end)
                 .map(|n| format!("{parent}.{n}"))
                 .collect();
@@ -277,6 +321,66 @@ pub fn create_many(
     items: &[BulkItem],
     dry_run: bool,
 ) -> Result<(Vec<Seed>, u64)> {
+    create_many_noting(b, ctx, items, dry_run, &mut Vec::new())
+}
+
+/// [`create_many`], adding to `lost` every id it planned that another create
+/// took first. The whole batch is planned again around them, so its
+/// references stay consistent and it still lands in one transaction or not
+/// at all.
+pub(crate) fn create_many_noting(
+    b: &mut dyn Backend,
+    ctx: &Ctx,
+    items: &[BulkItem],
+    dry_run: bool,
+    lost: &mut Vec<String>,
+) -> Result<(Vec<Seed>, u64)> {
+    let mut attempt = 1;
+    loop {
+        let seeds = plan_many(b, ctx, items, lost)?;
+        if dry_run || seeds.is_empty() {
+            return Ok((seeds, 0));
+        }
+        let written = b.commit(
+            &WriteBatch {
+                seeds: seeds
+                    .iter()
+                    .map(|s| SeedWrite {
+                        seed: s.clone(),
+                        expected_revision: None,
+                    })
+                    .collect(),
+                source: "seeds:create".into(),
+                ..WriteBatch::default()
+            },
+            ctx,
+        );
+        match written {
+            Ok(tx) => return Ok((seeds, tx)),
+            // Only creates are in the batch, so a conflict is a taken id and
+            // nothing was written. Which one is read back; a read that does
+            // not show it yet rules out all of them, which costs numbers but
+            // never a seed.
+            Err(e) if e.kind == ErrorKind::Conflict => {
+                let ids: Vec<String> = seeds.into_iter().map(|s| s.id).collect();
+                let taken = b.occupied_child_ids(&ids)?;
+                lost.extend(
+                    ids.into_iter()
+                        .filter(|id| taken.is_empty() || taken.contains(id)),
+                );
+                if attempt == CREATE_ID_ATTEMPTS {
+                    return Err(ids_exhausted(lost, &e));
+                }
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The seeds a bulk create would write, with ids that are free when read and
+/// are not in `lost`.
+fn plan_many(b: &dyn Backend, ctx: &Ctx, items: &[BulkItem], lost: &[String]) -> Result<Vec<Seed>> {
     // Resolve only named edges and candidate IDs, never hydrate the board.
     // @N refers to the Nth item of this file (one-based).
     let local = |value: &str| -> Result<Option<usize>> {
@@ -314,7 +418,7 @@ pub fn create_many(
     let mut ids: Vec<Option<String>> = vec![None; items.len()];
     let mut children = BTreeMap::<String, ChildSlots>::new();
     let mut minted = BTreeSet::new();
-    let mut reserved = BTreeSet::new();
+    let mut reserved: BTreeSet<String> = lost.iter().cloned().collect();
     while ids.iter().any(Option::is_none) {
         let mut progress = false;
         for (index, item) in items.iter().enumerate() {
@@ -344,10 +448,12 @@ pub fn create_many(
                 };
                 let candidate = match &parent {
                     Some(p) => {
-                        break children
-                            .entry(p.clone())
-                            .or_default()
-                            .allocate(b, p, &snap)?
+                        let slots = children.entry(p.clone()).or_default();
+                        let child = slots.allocate(b, p, &snap)?;
+                        if reserved.contains(&child) {
+                            continue;
+                        }
+                        break child;
                     }
                     None => ids::mint(&ctx.prefix, title, &ctx.now, occupied),
                 };
@@ -420,24 +526,7 @@ pub fn create_many(
             }
         }
     }
-    if dry_run || seeds.is_empty() {
-        return Ok((seeds, 0));
-    }
-    let tx = b.commit(
-        &WriteBatch {
-            seeds: seeds
-                .iter()
-                .map(|s| SeedWrite {
-                    seed: s.clone(),
-                    expected_revision: None,
-                })
-                .collect(),
-            source: "seeds:create".into(),
-            ..WriteBatch::default()
-        },
-        ctx,
-    )?;
-    Ok((seeds, tx))
+    Ok(seeds)
 }
 
 /// Parse br's bulk-create markdown (`br create --file`): each `## Title`
@@ -546,6 +635,18 @@ pub fn parse_bulk_markdown(text: &str) -> Result<Vec<BulkItem>> {
 /// seed. Callers must branch on `existed`, never on `tx == 0`: a remote store
 /// reports tx 0 for every write.
 pub fn create_outcome(b: &mut dyn Backend, ctx: &Ctx, req: &CreateReq) -> Result<Created> {
+    create_outcome_noting(b, ctx, req, &mut Vec::new())
+}
+
+/// [`create_outcome`], adding to `lost` every id another create took between
+/// this one's read and its write. Nothing was written under those ids by this
+/// call: the seed returned is the one that is stored.
+pub(crate) fn create_outcome_noting(
+    b: &mut dyn Backend,
+    ctx: &Ctx,
+    req: &CreateReq,
+    lost: &mut Vec<String>,
+) -> Result<Created> {
     let title = req.title.trim();
     if title.is_empty() {
         return Err(SdError::usage("a seed needs a non-empty title"));
@@ -605,97 +706,122 @@ pub fn create_outcome(b: &mut dyn Backend, ctx: &Ctx, req: &CreateReq) -> Result
             ));
         }
     }
-    let mut reserved = BTreeSet::new();
-    let id = loop {
-        let candidate = match (&keyed, &req.parent) {
-            (Some(id), _) => id.clone(),
-            (None, Some(p)) => {
-                snap.get(p)?;
-                break ChildSlots::default().allocate(b, p, &snap)?;
-            }
-            (None, None) => match req.slug.as_deref().and_then(ids::slug) {
-                Some(slug) => ids::mint_slugged(&ctx.prefix, &slug, title, &ctx.now, |c| {
-                    snap.seeds.contains_key(c) || reserved.contains(c)
-                }),
-                None => ids::mint(&ctx.prefix, title, &ctx.now, |c| {
-                    snap.seeds.contains_key(c) || reserved.contains(c)
-                }),
-            },
+    let mut slots = ChildSlots::default();
+    let mut attempt = 1;
+    loop {
+        let id = match &keyed {
+            Some(id) => id.clone(),
+            None => free_id(b, ctx, req, &mut snap, &mut slots, lost)?,
         };
-        if keyed.is_some() {
-            break candidate;
+        let mut seed = new_seed(&snap, ctx, req, id, title, run.clone())?;
+        seed.extra.extend(req.extra.iter().cloned());
+        if req.dry_run {
+            return Ok(Created {
+                seed,
+                tx: 0,
+                existed: false,
+            });
         }
+        let written = b.commit(
+            &WriteBatch {
+                seeds: vec![SeedWrite {
+                    seed: seed.clone(),
+                    expected_revision: None,
+                }],
+                comments: req
+                    .intake_comment
+                    .as_ref()
+                    .map(|text| Comment {
+                        seed: seed.id.clone(),
+                        index: 1,
+                        author: ctx.actor.clone(),
+                        text: text.clone(),
+                        created_at: ctx.now.clone(),
+                        extra: Default::default(),
+                    })
+                    .into_iter()
+                    .collect(),
+                source: "seeds:create".into(),
+                ..WriteBatch::default()
+            },
+            ctx,
+        );
+        let refused = match written {
+            Ok(tx) => {
+                return Ok(Created {
+                    seed,
+                    tx,
+                    existed: false,
+                })
+            }
+            Err(e) if e.kind == ErrorKind::Conflict => e,
+            Err(e) => return Err(e),
+        };
+        // A keyed create that lost a race: the other writer created the same
+        // seed between our read and our write, and the compare-and-set refused
+        // ours. That is the idempotent outcome, not a failure.
+        if let Some(id) = &keyed {
+            let snap = b.snapshot(None)?;
+            return match existing_keyed(&snap, id, run.as_deref())? {
+                Some(existing) => Ok(Created {
+                    seed: existing,
+                    tx: 0,
+                    existed: true,
+                }),
+                None => Err(refused),
+            };
+        }
+        // Another create took this id between our read and our write, and
+        // nothing of ours was stored: take the next one.
+        if let Some(parent) = &req.parent {
+            slots = ChildSlots::after(parent, &seed.id);
+        }
+        lost.push(seed.id);
+        if attempt == CREATE_ID_ATTEMPTS {
+            return Err(ids_exhausted(lost, &refused));
+        }
+        attempt += 1;
+    }
+}
+
+/// An id for an unkeyed create that is free when read and is not in `lost`.
+/// Lost ids are ruled out by name, because a read may not show the winner yet.
+fn free_id(
+    b: &dyn Backend,
+    ctx: &Ctx,
+    req: &CreateReq,
+    snap: &mut Snapshot,
+    slots: &mut ChildSlots,
+    lost: &[String],
+) -> Result<String> {
+    if let Some(p) = &req.parent {
+        snap.get(p)?;
+        return slots.allocate(b, p, snap);
+    }
+    let title = req.title.trim();
+    let mut reserved: BTreeSet<String> = lost.iter().cloned().collect();
+    loop {
+        let taken = |c: &str| snap.seeds.contains_key(c) || reserved.contains(c);
+        let candidate = match req.slug.as_deref().and_then(ids::slug) {
+            Some(slug) => ids::mint_slugged(&ctx.prefix, &slug, title, &ctx.now, taken),
+            None => ids::mint(&ctx.prefix, title, &ctx.now, taken),
+        };
         let mut occupied = b.snapshot_items(std::slice::from_ref(&candidate))?;
         if !occupied.seeds.contains_key(&candidate) {
-            // An archived seed still owns its id (aegis-n0wc.1): reusing it
-            // would put two seeds under one IRI, one live and one archived.
+            // An archived seed still owns its id: reusing it would put two
+            // seeds under one IRI, one live and one archived.
             occupied = b.snapshot_archived(std::slice::from_ref(&candidate))?;
             if !occupied.seeds.contains_key(&candidate) {
                 if b.id_reserved_elsewhere(&candidate)? {
                     reserved.insert(candidate);
                     continue;
                 }
-                break candidate;
+                return Ok(candidate);
             }
         }
         // Feed only observed collisions back into the unchanged ID generator.
         // Native commit still requires absence atomically under the write lock.
         snap.seeds.extend(occupied.seeds);
-    };
-    let mut seed = new_seed(&snap, ctx, req, id, title, run.clone())?;
-    seed.extra.extend(req.extra.iter().cloned());
-    if req.dry_run {
-        return Ok(Created {
-            seed,
-            tx: 0,
-            existed: false,
-        });
-    }
-    let written = b.commit(
-        &WriteBatch {
-            seeds: vec![SeedWrite {
-                seed: seed.clone(),
-                expected_revision: None,
-            }],
-            comments: req
-                .intake_comment
-                .as_ref()
-                .map(|text| Comment {
-                    seed: seed.id.clone(),
-                    index: 1,
-                    author: ctx.actor.clone(),
-                    text: text.clone(),
-                    created_at: ctx.now.clone(),
-                    extra: Default::default(),
-                })
-                .into_iter()
-                .collect(),
-            source: "seeds:create".into(),
-            ..WriteBatch::default()
-        },
-        ctx,
-    );
-    match (written, &keyed) {
-        (Ok(tx), _) => Ok(Created {
-            seed,
-            tx,
-            existed: false,
-        }),
-        // A keyed create that lost a race: the other writer created the same
-        // seed between our read and our write, and the compare-and-set refused
-        // ours. That is the idempotent outcome, not a failure.
-        (Err(e), Some(id)) if e.kind == ErrorKind::Conflict => {
-            let snap = b.snapshot(None)?;
-            match existing_keyed(&snap, id, run.as_deref())? {
-                Some(existing) => Ok(Created {
-                    seed: existing,
-                    tx: 0,
-                    existed: true,
-                }),
-                None => Err(e),
-            }
-        }
-        (Err(e), _) => Err(e),
     }
 }
 
@@ -5419,7 +5545,7 @@ pub fn dep_list(b: &dyn Backend, id: &str, up: bool, at: Option<u64>) -> Result<
 /// quipu answers 200 with nothing asserted, which sd reports as a conflict).
 /// A lost round means another comment LANDED, so every round makes progress
 /// and N concurrent writers need at most N attempts.
-const COMMENT_INDEX_ATTEMPTS: usize = 16;
+const COMMENT_INDEX_ATTEMPTS: usize = CREATE_ID_ATTEMPTS;
 
 /// `sd comments add`.
 ///

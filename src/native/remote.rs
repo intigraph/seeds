@@ -418,6 +418,11 @@ pub struct RemoteBackend {
     /// Custom trust roots always require a live store-identity read.
     cache_audience: bool,
     agent: ureq::Agent,
+    /// Random, one per connection, and part of every write marker's name. Two
+    /// processes that write the same thing in the same second must not share
+    /// a marker: the one the guard refused would read the other's marker as
+    /// proof that its own write landed.
+    writer: String,
     graph_registered: bool,
     /// The project file's `[lanes]` caps (aegis-8dda.3).
     lane_caps: crate::model::LaneCapSettings,
@@ -1046,6 +1051,7 @@ impl RemoteBackend {
             owner_pin: None,
             cache_audience: ca_file.is_none() && ca_sha256.is_none(),
             agent,
+            writer: writer_id()?,
             graph_registered: false,
             lane_caps: Default::default(),
             project_provenance: false,
@@ -1084,6 +1090,7 @@ impl RemoteBackend {
             audience: self.audience.clone(),
             cache_audience: self.cache_audience,
             agent: self.agent.clone(),
+            writer: self.writer.clone(),
             graph_registered: self.graph_registered,
             lane_caps: self.lane_caps.clone(),
             project_provenance: self.project_provenance,
@@ -2529,6 +2536,14 @@ fn form_encode(value: &str) -> String {
         }
     }
     out
+}
+
+/// A name for one connection's writes, see [`RemoteBackend::writer`].
+fn writer_id() -> Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| SdError::failed(format!("cannot name this writer: {e}")))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// `(asserted + retracted, tx)` from quipu's `/update` report, or `None` for a
@@ -4432,8 +4447,8 @@ impl RemoteBackend {
             "urn:seeds:write:{}",
             &crate::pendant::sha256(
                 format!(
-                    "{}\n{}\n{update}{}{}{}{}",
-                    ctx.now, ctx.actor, insert[0], insert[1], delete[0], delete[1]
+                    "{}\n{}\n{}\n{update}{}{}{}{}",
+                    self.writer, ctx.now, ctx.actor, insert[0], insert[1], delete[0], delete[1]
                 )
                 .as_bytes()
             )[7..31]
@@ -4514,45 +4529,77 @@ impl RemoteBackend {
                 "item_ids": written, "outcome": "UNKNOWN",
             }))
         };
-        let confirm = || {
-            self.unconfirmed(batch, &write_record).map_err(|read| {
-                let reason = match &sent {
-                    Err(e) => format!("the server's response was lost ({}) and ", e.message),
-                    Ok(_) => String::new(),
-                };
-                let failure = if read.kind == ErrorKind::Busy {
-                    "could not start".to_owned()
-                } else {
-                    format!("failed ({})", read.message)
-                };
-                unknown(format!(
-                    "the write's outcome is UNKNOWN: {reason}the read-back {failure}. Check {} \
-                     before doing anything; do not simply retry.",
-                    written.join(", ")
-                ))
-            })
+        let unread = |read: SdError| {
+            let reason = match &sent {
+                Err(e) => format!("the server's response was lost ({}) and ", e.message),
+                Ok(_) => String::new(),
+            };
+            let failure = if read.kind == ErrorKind::Busy {
+                "could not start".to_owned()
+            } else {
+                format!("failed ({})", read.message)
+            };
+            unknown(format!(
+                "the write's outcome is UNKNOWN: {reason}the read-back {failure}. Check {} \
+                 before doing anything; do not simply retry.",
+                written.join(", ")
+            ))
         };
+        let confirm = || self.unconfirmed(batch, &write_record).map_err(unread);
         if sent.is_ok() && !insert[1].is_empty() {
             // The server took a write inserting into the ephemeral graph. If
             // its guard did not match, the graph may still be empty, and the
             // remembered answer only makes a read look in it.
             self.ephemeral_seen.set(true);
         }
-        if let Ok(body) = &sent {
+        let report = sent.as_ref().ok().and_then(|body| update_report(body));
+        if batch.seeds.iter().any(|w| w.expected_revision.is_none())
+            && report.is_none_or(|(changed, _)| changed == 0)
+        {
+            // The caller of a create that conflicts takes another id, so
+            // "conflict" must mean this write never landed. The seed's facts
+            // cannot say that: someone may have edited it since, and a
+            // replayed request reports 0 changes for a write its first copy
+            // committed. The marker can. It is in the same transaction, no
+            // other write shares its name, and nothing edits it.
+            let landed = self.own_marker(&write_record).map_err(unread)?;
+            return match (&sent, landed) {
+                (Ok(_), true) => Ok(report.and_then(|(_, tx)| tx).unwrap_or(0)),
+                (Ok(_), false) => Err(SdError::conflict(self.lost_race(batch))),
+                (Err(e), true) => {
+                    eprintln!(
+                        "sd: the server's response was lost ({}); a read-back shows the write \
+                         landed",
+                        e.message
+                    );
+                    Ok(0)
+                }
+                // Without an answer the write may still be on its way.
+                (Err(e), false) => Err(unknown(format!(
+                    "the write's outcome is UNKNOWN: the server's response was lost ({}) and a \
+                     read-back does not yet show it for {}. It may still land. Check with \
+                     `sd show` on those ids before doing anything; do not simply retry.",
+                    e.message,
+                    written.join(", ")
+                ))),
+            };
+        }
+        if sent.is_ok() {
             // quipu >= #411 reports what it committed. Every seeds write also
             // inserts a fresh write-provenance record, so asserted > 0 exactly
             // when the WHERE guard matched: the count, not a full re-read of the
             // project graph, decides landed vs lost (aegis-w3k75d.15).
-            if let Some((changed, tx)) = update_report(body) {
+            if let Some((changed, tx)) = report {
                 if changed == 0 {
                     if children.is_some() {
                         return Err(SdError::conflict(
                             "guarded close preconditions failed; re-read parent and children",
                         ));
                     }
-                    // A byte-identical replay may legitimately be a no-op.
-                    // Matching comment fields alone cannot prove that: another
-                    // actor may have won the index with the same fields.
+                    // A replay of this connection's own write may legitimately
+                    // be a no-op. Matching comment fields alone cannot prove
+                    // that: another writer may have won the index with the same
+                    // fields, even in the same second under the same actor.
                     if !batch.comments.is_empty() && confirm()?.is_empty() {
                         return Ok(tx.unwrap_or(0));
                     }
@@ -4634,6 +4681,39 @@ impl RemoteBackend {
             "another writer changed it first {detail}; nothing was written. Re-read before \
              retrying."
         )
+    }
+
+    /// Whether this operation's own write marker is stored: the proof that a
+    /// create landed, whatever has happened to its seed since. An error means
+    /// UNKNOWN and never "absent": the read failed, the answer was cut short
+    /// or incomplete, or a read copy that may be behind the store did not
+    /// show the marker.
+    fn own_marker(&self, write_record: &[(String, Vec<Fact>)]) -> Result<bool> {
+        let subjects: Vec<&String> = write_record.iter().map(|(iri, _)| iri).collect();
+        let query = subjects_query(&self.write_record_graph(), &subjects);
+        let rows = self.select(&query, None)?;
+        if rows.is_empty() {
+            return match self.replica() {
+                None => Ok(false),
+                Some(_) => Err(SdError::failed(
+                    "a read copy, which may be behind, does not show the write marker",
+                )),
+            };
+        }
+        let whole = write_record.iter().all(|(iri, facts)| {
+            facts.iter().all(|(p, o)| {
+                rows.iter().any(|r| {
+                    matches!((r.get("s"), r.get("p")), (Some(Obj::Iri(s)), Some(Obj::Iri(q)))
+                        if s == iri && q == p)
+                        && r.get("o") == Some(o)
+                })
+            })
+        });
+        if whole {
+            Ok(true)
+        } else {
+            Err(SdError::failed("only part of the write marker was read"))
+        }
     }
 
     /// What of `batch` the server does NOT show (empty when all of it landed).

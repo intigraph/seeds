@@ -2786,3 +2786,587 @@ fn show_reads_spend_from_a_stored_query_only_when_configured() {
         assert!(spend["input_tokens"].is_null());
     }
 }
+
+/// Run every argument list at once and return the outputs in order.
+fn at_once(env: &Env, cwd: &Path, remote: &[(&str, &str)], argv: &[Vec<String>]) -> Vec<Output> {
+    let start = std::sync::Barrier::new(argv.len());
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = argv
+            .iter()
+            .map(|args| {
+                let start = &start;
+                scope.spawn(move || {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    start.wait();
+                    env.sd(cwd, &args, remote)
+                })
+            })
+            .collect();
+        runs.into_iter().map(|r| r.join().unwrap()).collect()
+    })
+}
+
+/// Creates at once against one server: each exits 0 with an id of its own,
+/// and that id holds the text of the create that printed it. The write that
+/// found its id taken used to exit 4 and leave its seed unwritten.
+#[test]
+fn creates_at_the_same_moment_each_store_their_own_seed() {
+    let mut env = Env::new("create-race");
+    let Some(url) = env.start_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER to a quipu-server binary to run this");
+        return;
+    };
+    let cwd = env.dir("work");
+    let remote = [
+        ("SEEDS_QUIPU_URL", url.as_str()),
+        ("SEEDS_GRAPH", "https://seeds.local/project/create-race"),
+        ("SEEDS_PREFIX", "cr"),
+    ];
+    let words = [
+        "apple", "bridge", "candle", "desert", "engine", "forest", "guitar", "harbor", "island",
+        "jungle", "kettle", "ladder", "magnet", "needle", "orange", "pepper", "quartz", "river",
+        "saddle", "temple",
+    ];
+    for n in [2, 8, 20] {
+        let title = format!("root {}", words[n - 1]);
+        let parent = env.ok(&cwd, &["create", &title, "--silent"], &remote);
+        // Under a parent the ids collide by number. Without one they collide
+        // when title and second are the same, so those share a title. `q` has
+        // no duplicate gate, so each of its creates must be stored. `create`
+        // may refuse a late one as a duplicate (exit 5) of one it can see.
+        for (verb, parent) in [
+            ("create", Some(parent.trim())),
+            ("q", None),
+            ("create", None),
+        ] {
+            let shared = format!("shared {verb} {n}");
+            let argv: Vec<Vec<String>> = (0..n)
+                .map(|i| {
+                    let title = match parent {
+                        Some(_) => format!("{} {n}", words[i]),
+                        None => shared.clone(),
+                    };
+                    let mut args = vec![verb.into(), title];
+                    args.extend(["-d".into(), format!("text of {n} {i}")]);
+                    if verb == "create" {
+                        args.push("--silent".into());
+                    }
+                    if let Some(p) = parent {
+                        args.extend(["--parent".into(), p.to_string()]);
+                    }
+                    args
+                })
+                .collect();
+            let mut claimed = std::collections::BTreeMap::new();
+            let mut refused = 0;
+            for (i, out) in at_once(&env, &cwd, &remote, &argv).iter().enumerate() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if verb == "create" && parent.is_none() && out.status.code() == Some(5) {
+                    assert!(out.stdout.is_empty(), "a refusal prints no id");
+                    assert!(stderr.contains("near-duplicate seed"), "{stderr}");
+                    refused += 1;
+                    continue;
+                }
+                assert!(out.status.success(), "{n} {verb} {parent:?} {i}: {stderr}");
+                let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if stderr.contains("another create took") {
+                    assert!(stderr.contains(&format!("stored as {id}")), "{stderr}");
+                }
+                let rival = claimed.insert(id.clone(), i);
+                assert_eq!(rival, None, "{id} was printed twice");
+            }
+            assert_eq!(claimed.len() + refused, n);
+            assert!(!claimed.is_empty(), "a refusal needs a stored duplicate");
+            // What is stored, read from the server and not from the outputs:
+            // one seed for each create that exited 0, and no other.
+            let board = seeds::native::remote::RemoteBackend::connect(
+                &url,
+                "https://seeds.local/project/create-race",
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+            let board = seeds::backend::Backend::snapshot(&board, None).unwrap();
+            let stored: Vec<&str> = board
+                .seeds
+                .values()
+                .filter(|s| match parent {
+                    Some(p) => s.parent.as_deref() == Some(p),
+                    None => s.title == shared,
+                })
+                .map(|s| s.id.as_str())
+                .collect();
+            let printed: Vec<&str> = claimed.keys().map(String::as_str).collect();
+            assert_eq!(stored, printed, "{n} {verb} {parent:?}");
+            for id in stored {
+                let seed = board.get(id).unwrap();
+                let text = format!("text of {n} {}", claimed[id]);
+                assert_eq!(seed.description.as_deref(), Some(text.as_str()));
+                assert_eq!(seed.revision, 1);
+            }
+        }
+    }
+}
+
+/// What happens to the first `/update` a create sends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reply {
+    /// 200 without a change count, as an older server answers.
+    NoCount,
+    /// The proxy sends the request twice and passes on the second answer,
+    /// which counts 0 changes (or nothing, on an older server).
+    Replayed,
+    /// The write is done and the answer never arrives.
+    Lost,
+}
+
+/// How the read of the create's own write marker is answered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Marker {
+    Real,
+    /// HTTP 500.
+    Fails,
+    /// Rows, marked as cut short.
+    Truncated,
+    /// Only one of the marker's facts.
+    Partial,
+    /// No rows, from a read copy.
+    StaleCopy,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CreateFault {
+    reply: Reply,
+    /// Another writer edits the new seeds before the create reads them back.
+    edited: bool,
+    /// Another writer stores the same batch under the same ids first.
+    rival: bool,
+    marker: Marker,
+}
+
+/// A proxy that puts `fault` on the first `/update` and on every read of a
+/// write marker, and forwards everything else as it is.
+fn create_proxy(upstream: &str, graph: &str, fault: CreateFault) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let (upstream, graph) = (upstream.to_string(), graph.to_string());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let updates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handle = move |stream: std::net::TcpStream| -> Option<()> {
+        let mut reader = BufReader::new(stream);
+        let mut first = String::new();
+        reader.read_line(&mut first).ok()?;
+        let mut parts = first.split_whitespace();
+        let (method, path) = (parts.next()?, parts.next()?);
+        let (mut headers, mut length) = (Vec::new(), 0);
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).ok()?;
+            let Some((key, value)) = line.trim().split_once(':') else {
+                break;
+            };
+            match key.to_ascii_lowercase().as_str() {
+                "content-length" => length = value.trim().parse().ok()?,
+                "host" | "connection" => {}
+                _ => headers.push((key.to_string(), value.trim().to_string())),
+            }
+        }
+        let mut data = vec![0; length];
+        reader.read_exact(&mut data).ok()?;
+        let body = String::from_utf8(data).ok()?;
+        let forward = |body: &str| {
+            let mut request = ureq::request(method, &format!("{upstream}{path}"));
+            for (key, value) in &headers {
+                request = request.set(key, value);
+            }
+            let sent = if method == "GET" {
+                request.call()
+            } else {
+                request.send_string(body)
+            };
+            match sent {
+                Ok(r) | Err(ureq::Error::Status(_, r)) => (r.status(), r.into_string().unwrap()),
+                Err(e) => panic!("forwarding failed: {e}"),
+            }
+        };
+        let faulty =
+            path == "/update" && updates.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        if faulty && fault.rival {
+            // The same write by somebody else: another text, another marker.
+            let rival = body
+                .replace("mine", "them")
+                .replace("urn%3Aseeds%3Awrite%3A", "urn%3Aseeds%3Awrite%3Arival");
+            assert_ne!(rival, body);
+            // 204 from a server that reports no count.
+            assert!((200..300).contains(&forward(&rival).0));
+        }
+        let (mut status, mut answer) = forward(&body);
+        let mut extra = "";
+        if faulty {
+            if fault.edited {
+                edit_mine(&upstream, &graph);
+            }
+            match fault.reply {
+                Reply::NoCount => answer.clear(),
+                Reply::Replayed => {
+                    (status, answer) = forward(&body);
+                    if !answer.is_empty() {
+                        let v: Value = serde_json::from_str(&answer).unwrap();
+                        assert_eq!(v["asserted"], 0, "a replay changes nothing: {answer}");
+                    }
+                }
+                Reply::Lost => return None,
+            }
+        }
+        if path == "/query" && body.contains("urn:seeds:write:") {
+            match fault.marker {
+                Marker::Real => {}
+                Marker::Fails => (status, answer) = (500, String::new()),
+                Marker::Truncated | Marker::Partial => {
+                    let mut v: Value = serde_json::from_str(&answer).unwrap();
+                    if fault.marker == Marker::Truncated {
+                        v["truncated"] = true.into();
+                    } else {
+                        let rows = v["results"]["bindings"].as_array_mut().unwrap();
+                        assert!(rows.len() > 1, "the marker is stored: {rows:?}");
+                        rows.truncate(1);
+                    }
+                    answer = v.to_string();
+                }
+                Marker::StaleCopy => {
+                    answer = r#"{"head":{"vars":["s","p","o"]},"results":{"bindings":[]}}"#.into();
+                    extra = "X-Quipu-Replica-Lag-Tx: 1\r\n";
+                }
+            }
+        }
+        let reply = format!(
+            "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\n{extra}\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+            answer.len()
+        );
+        reader.get_mut().write_all(reply.as_bytes()).ok()
+    };
+    let handle = std::sync::Arc::new(handle);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let handle = handle.clone();
+            std::thread::spawn(move || handle(stream));
+        }
+    });
+    base
+}
+
+fn connect(url: &str, graph: &str) -> seeds::native::remote::RemoteBackend {
+    seeds::native::remote::RemoteBackend::connect(url, graph, None, None, &[]).unwrap()
+}
+
+fn fault_ctx() -> seeds::backend::Ctx {
+    seeds::backend::Ctx {
+        now: "2026-01-02T03:04:05Z".into(),
+        actor: "somebody-else".into(),
+        prefix: "cf".into(),
+        claims: Default::default(),
+    }
+}
+
+/// Every seed titled `prefix ...`, as (id, title).
+fn titled(url: &str, graph: &str, prefix: &str) -> Vec<(String, String)> {
+    let snap = seeds::backend::Backend::snapshot(&connect(url, graph), None).unwrap();
+    snap.seeds
+        .values()
+        .filter(|s| s.title.starts_with(prefix))
+        .map(|s| (s.id.clone(), s.title.clone()))
+        .collect()
+}
+
+fn edit_mine(url: &str, graph: &str) {
+    let ids: Vec<String> = titled(url, graph, "mine")
+        .into_iter()
+        .map(|s| s.0)
+        .collect();
+    assert!(!ids.is_empty(), "the create landed before the edit");
+    let edit = seeds::engine::UpdateReq {
+        notes: Some("edited by somebody else".into()),
+        ..Default::default()
+    };
+    seeds::engine::update(&mut connect(url, graph), &fault_ctx(), &ids, &edit).unwrap();
+}
+
+/// Every verb that takes a new id, and how many seeds it stores.
+const CREATORS: [(&str, usize); 6] = [
+    ("child", 1),
+    ("top", 1),
+    ("q", 1),
+    ("file", 2),
+    ("haul", 1),
+    ("keyed", 1),
+];
+
+/// Run `check` for each creating verb at the same time. Every case has a
+/// graph of its own, so they do not touch each other.
+fn each(creators: &[(&'static str, usize)], check: impl Fn(&'static str, usize) + Sync) {
+    std::thread::scope(|scope| {
+        for &(verb, n) in creators {
+            let check = &check;
+            scope.spawn(move || check(verb, n));
+        }
+    });
+}
+
+/// Run one creating verb through `fault` on a graph of its own. Returns its
+/// output, the graph, and the seeds stored under its titles.
+fn create_through(
+    env: &Env,
+    url: &str,
+    verb: &str,
+    fault: CreateFault,
+) -> (Output, String, Vec<(String, String)>) {
+    static CASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let case = CASE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let graph = format!("https://seeds.local/project/create-fault-{case}");
+    let cwd = env.dir("work");
+    let mut direct = connect(url, &graph);
+    let mut existing = |title: &str| {
+        let req = seeds::engine::CreateReq {
+            title: title.into(),
+            labels: vec!["repo:o/x".into()],
+            ..Default::default()
+        };
+        seeds::engine::create(&mut direct, &fault_ctx(), &req)
+            .unwrap()
+            .0
+            .id
+    };
+    let (a, b) = (existing("orchard"), existing("lighthouse"));
+    let file = cwd.join(format!("bulk-{case}.md"));
+    std::fs::write(&file, "## mine apple harvest\n\n## mine bridge repair\n").unwrap();
+    let args: Vec<&str> = match verb {
+        "child" => vec!["create", "mine child", "--silent", "--parent", &a],
+        "top" => vec!["create", "mine top", "--silent"],
+        "q" => vec!["q", "mine quick"],
+        "file" => vec!["create", "--silent", "--file", file.to_str().unwrap()],
+        "haul" => vec!["haul", "create", "mine haul", &a, &b],
+        _ => vec![
+            "create",
+            "mine keyed",
+            "--silent",
+            "--workflow-run",
+            "run-1",
+            "--step",
+            "one",
+        ],
+    };
+    // A writer that says who it is has a marker of two nodes.
+    let agent = if matches!(verb, "child" | "haul") {
+        "tester"
+    } else {
+        ""
+    };
+    let remote = |url| {
+        [
+            ("SEEDS_QUIPU_URL", url),
+            ("SEEDS_GRAPH", graph.as_str()),
+            ("SEEDS_PREFIX", "cf"),
+            ("SEEDS_AGENT_NAME", agent),
+        ]
+    };
+    let proxy = create_proxy(url, &graph, fault);
+    let out = env.sd(&cwd, &args, &remote(proxy.as_str()));
+    if verb == "keyed" && !fault.rival {
+        // The same key again, without a fault, is the same seed.
+        let again = env.ok(&cwd, &args, &remote(url));
+        assert_eq!(again.trim(), titled(url, &graph, "mine")[0].0);
+    }
+    let stored = titled(url, &graph, "mine");
+    (out, graph, stored)
+}
+
+/// The create landed: exit 0, stored once, and its own id printed.
+fn landed_once(out: &Output, stored: &[(String, String)], n: usize, case: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stored.len(), n, "{case}: {stored:?}\n{stderr}");
+    assert_eq!(out.status.code(), Some(0), "{case}: {stderr}");
+    assert!(!stderr.contains("another create took"), "{case}: {stderr}");
+    for (id, _) in stored {
+        assert!(stdout.contains(id.as_str()), "{case}: {id} not in {stdout}");
+    }
+}
+
+/// Nobody can say what happened: exit 8, no id printed, no second try.
+fn unknown_once(out: &Output, stored: &[(String, String)], n: usize, case: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stored.len(), n, "{case}: {stored:?}\n{stderr}");
+    assert_eq!(out.status.code(), Some(8), "{case}: {stderr}");
+    assert!(
+        out.stdout.is_empty(),
+        "{case}: nothing is said to be created"
+    );
+    assert!(stderr.contains("UNKNOWN"), "{case}: {stderr}");
+}
+
+/// The seed's facts used to decide whether a create landed. An edit before
+/// the read-back, or a replay that counts 0 changes, then looked like a lost
+/// id: the create took the next one and its seed was stored twice.
+#[test]
+fn a_create_that_landed_is_never_stored_again() {
+    let mut env = Env::new("create-landed");
+    let Some(url) = env.start_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER to a quipu-server binary to run this");
+        return;
+    };
+    for (reply, edited) in [
+        (Reply::NoCount, false),
+        (Reply::NoCount, true),
+        (Reply::Replayed, false),
+        (Reply::Replayed, true),
+    ] {
+        each(&CREATORS, |verb, n| {
+            let fault = CreateFault {
+                reply,
+                edited,
+                rival: false,
+                marker: Marker::Real,
+            };
+            let (out, _, stored) = create_through(&env, &url, verb, fault);
+            landed_once(&out, &stored, n, &format!("{verb} {fault:?}"));
+        });
+    }
+}
+
+#[test]
+fn a_create_whose_marker_cannot_be_read_is_unknown_and_not_tried_again() {
+    let mut env = Env::new("create-marker");
+    let Some(url) = env.start_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER to a quipu-server binary to run this");
+        return;
+    };
+    for marker in [
+        Marker::Fails,
+        Marker::Truncated,
+        Marker::Partial,
+        Marker::StaleCopy,
+    ] {
+        each(&CREATORS, |verb, n| {
+            let fault = CreateFault {
+                reply: Reply::Replayed,
+                edited: false,
+                rival: false,
+                marker,
+            };
+            let (out, _, stored) = create_through(&env, &url, verb, fault);
+            unknown_once(&out, &stored, n, &format!("{verb} {fault:?}"));
+        });
+    }
+    // The id really is another create's, and that cannot be read either.
+    let fault = CreateFault {
+        reply: Reply::NoCount,
+        edited: false,
+        rival: true,
+        marker: Marker::Fails,
+    };
+    each(&CREATORS, |verb, _| {
+        let (out, _, stored) = create_through(&env, &url, verb, fault);
+        unknown_once(&out, &stored, 0, &format!("{verb} {fault:?}"));
+    });
+}
+
+#[test]
+fn a_create_whose_reply_is_lost_is_confirmed_by_its_marker_or_unknown() {
+    let mut env = Env::new("create-lost");
+    let Some(url) = env.start_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER to a quipu-server binary to run this");
+        return;
+    };
+    each(&CREATORS, |verb, n| {
+        let mut fault = CreateFault {
+            reply: Reply::Lost,
+            edited: false,
+            rival: false,
+            marker: Marker::Real,
+        };
+        for edited in [false, true] {
+            fault.edited = edited;
+            let (out, _, stored) = create_through(&env, &url, verb, fault);
+            landed_once(&out, &stored, n, &format!("{verb} {fault:?}"));
+        }
+        fault.marker = Marker::Fails;
+        let (out, _, stored) = create_through(&env, &url, verb, fault);
+        unknown_once(&out, &stored, n, &format!("{verb} {fault:?}"));
+        // Not there on read-back is not "refused": it may still land.
+        fault.marker = Marker::Real;
+        fault.rival = true;
+        let (out, _, stored) = create_through(&env, &url, verb, fault);
+        unknown_once(&out, &stored, 0, &format!("{verb} {fault:?}"));
+    });
+}
+
+/// CONTROL: a marker that is surely absent still means "take the next id",
+/// also on a server that reports no count.
+#[test]
+fn a_create_that_surely_lost_its_id_still_takes_the_next_one() {
+    let mut env = Env::new("create-lost-id");
+    let Some(url) = env.start_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER to a quipu-server binary to run this");
+        return;
+    };
+    for reply in [Reply::NoCount, Reply::Replayed] {
+        // A rival haul takes the members too, so its loser is refused; a
+        // keyed create answers with the seed that has its key.
+        each(&CREATORS[..4], |verb, n| {
+            let fault = CreateFault {
+                reply,
+                edited: false,
+                rival: true,
+                marker: Marker::Real,
+            };
+            let (out, graph, stored) = create_through(&env, &url, verb, fault);
+            let case = format!("{verb} {fault:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(0), "{case}: {stderr}");
+            assert!(stderr.contains("another create took"), "{case}: {stderr}");
+            assert_eq!(stored.len(), n, "{case}");
+            let theirs = titled(&url, &graph, "them");
+            assert_eq!(theirs.len(), n, "{case}: the rival's are untouched");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let printed: Vec<&str> = stdout.lines().collect();
+            for (id, _) in &stored {
+                assert!(printed.contains(&id.as_str()), "{case}: {stdout}");
+            }
+            assert_eq!(printed.len(), n, "{case}: {stdout}");
+        });
+    }
+}
+
+/// Comments with the same text, author and second used to share one write
+/// marker, so the ones the server refused read the winner's marker as their
+/// own and exited 0 without being stored.
+#[test]
+fn identical_comments_at_the_same_moment_are_all_stored() {
+    let mut env = Env::new("comment-race");
+    let Some(url) = env.start_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER to a quipu-server binary to run this");
+        return;
+    };
+    let cwd = env.dir("work");
+    let remote = [
+        ("SEEDS_QUIPU_URL", url.as_str()),
+        ("SEEDS_GRAPH", "https://seeds.local/project/comment-race"),
+        ("SEEDS_PREFIX", "cr"),
+    ];
+    let id = env.ok(&cwd, &["create", "contended", "--silent"], &remote);
+    let id = id.trim();
+    let mut stored = 0;
+    for n in [2, 8, 20] {
+        let args = ["comments", "add", id, "same note"].map(String::from);
+        for out in at_once(&env, &cwd, &remote, &vec![args.to_vec(); n]) {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{n}: {stderr}");
+        }
+        stored += n;
+        let list = env.ok(&cwd, &["comments", "list", id, "--json"], &remote);
+        let list: Value = serde_json::from_str(&list).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), stored, "{n} at once");
+    }
+}

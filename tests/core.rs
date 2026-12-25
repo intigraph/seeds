@@ -155,6 +155,180 @@ fn racing(wins: usize) -> (Racing, String) {
     (b, id)
 }
 
+/// A concurrent creator that wins the id: before each of the first `wins`
+/// creates reaches the store, a rival seed takes one of its ids. With `stale`
+/// no read shows the rivals, as when a read copy is behind the store, so only
+/// the write's own guard knows.
+struct Rivals {
+    inner: QuipuBackend,
+    wins: usize,
+    stale: bool,
+    taken: Vec<String>,
+}
+
+impl Rivals {
+    fn seen(&self, mut snap: seeds::model::Snapshot) -> seeds::model::Snapshot {
+        if self.stale {
+            snap.seeds.retain(|id, _| !self.taken.contains(id));
+        }
+        snap
+    }
+    /// Every rival still holds its own text: no create wrote over it.
+    fn intact(&self) {
+        let all = self.inner.snapshot(None).unwrap();
+        for id in &self.taken {
+            assert_eq!(all.get(id).unwrap().title, format!("rival {id}"));
+        }
+    }
+}
+
+impl Backend for Rivals {
+    fn snapshot(&self, at: Option<u64>) -> seeds::error::Result<seeds::model::Snapshot> {
+        self.inner.snapshot(at).map(|s| self.seen(s))
+    }
+    fn snapshot_items(&self, ids: &[String]) -> seeds::error::Result<seeds::model::Snapshot> {
+        self.inner.snapshot_items(ids).map(|s| self.seen(s))
+    }
+    fn ready_ids(&self, at: Option<u64>) -> seeds::error::Result<Vec<String>> {
+        self.inner.ready_ids(at)
+    }
+    fn claims_of(&self, id: &str) -> seeds::error::Result<Vec<(u64, seeds::backend::Claims)>> {
+        self.inner.claims_of(id)
+    }
+    fn commit(&mut self, batch: &WriteBatch, ctx: &Ctx) -> seeds::error::Result<u64> {
+        let new = batch.seeds.iter().find(|w| w.expected_revision.is_none());
+        if let (Some(w), true) = (new, self.taken.len() < self.wins) {
+            let mut rival = w.seed.clone();
+            rival.title = format!("rival {}", rival.id);
+            // A bulk item may name a parent that is only in the losing batch.
+            rival.parent = None;
+            rival.issue_type = "task".into();
+            rival.extra.clear();
+            self.taken.push(rival.id.clone());
+            let race = WriteBatch {
+                seeds: vec![SeedWrite {
+                    seed: rival,
+                    expected_revision: None,
+                }],
+                source: "seeds:create".into(),
+                ..WriteBatch::default()
+            };
+            self.inner.commit(&race, ctx)?;
+        }
+        self.inner.commit(batch, ctx)
+    }
+}
+
+fn rivals(wins: usize, stale: bool) -> (Rivals, String) {
+    let mut inner = backend();
+    let parent = mk(&mut inner, "parent", 1);
+    let b = Rivals {
+        inner,
+        wins,
+        stale,
+        taken: vec![],
+    };
+    (b, parent)
+}
+
+#[test]
+fn a_create_that_loses_its_id_takes_the_next_one_and_never_the_rivals() {
+    for stale in [false, true] {
+        for child in [true, false] {
+            let (mut b, parent) = rivals(3, stale);
+            let req = CreateReq {
+                title: "mine".into(),
+                parent: child.then(|| parent.clone()),
+                ..CreateReq::default()
+            };
+            let (seed, _) = engine::create(&mut b, &ctx(2), &req).unwrap();
+            assert_eq!(b.taken.len(), 3);
+            assert!(!b.taken.contains(&seed.id), "{} is a rival's", seed.id);
+            if child {
+                assert_eq!(seed.id, format!("{parent}.4"), "three were taken");
+            }
+            b.intact();
+            let all = b.inner.snapshot(None).unwrap();
+            assert_eq!(all.get(&seed.id).unwrap(), &seed, "what it says is stored");
+            assert_eq!(all.seeds.values().filter(|s| s.title == "mine").count(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_bulk_create_that_loses_an_id_moves_as_a_whole() {
+    for stale in [false, true] {
+        let (mut b, parent) = rivals(2, stale);
+        let item = |title: &str, parent: &str| engine::BulkItem {
+            req: CreateReq {
+                title: title.into(),
+                parent: Some(parent.into()),
+                ..CreateReq::default()
+            },
+            ..Default::default()
+        };
+        let items = [
+            item("one", &parent),
+            item("two", &parent),
+            item("sub", "@1"),
+        ];
+        let (seeds, _) = engine::create_many(&mut b, &ctx(2), &items, false).unwrap();
+        assert_eq!(seeds.len(), 3);
+        assert_eq!(seeds[2].parent.as_ref(), Some(&seeds[0].id));
+        b.intact();
+        let all = b.inner.snapshot(None).unwrap();
+        assert_eq!(all.seeds.len(), 1 + 2 + 3, "no lost round left a seed");
+        for seed in &seeds {
+            assert!(!b.taken.contains(&seed.id));
+            assert_eq!(all.get(&seed.id).unwrap(), seed);
+        }
+    }
+}
+
+#[test]
+fn a_create_that_never_wins_is_a_conflict_that_wrote_nothing() {
+    let (mut b, parent) = rivals(usize::MAX, true);
+    let req = CreateReq {
+        title: "mine".into(),
+        parent: Some(parent),
+        ..CreateReq::default()
+    };
+    let e = engine::create(&mut b, &ctx(2), &req).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Conflict);
+    assert!(e.message.contains("nothing was written"), "{}", e.message);
+    assert_eq!(
+        b.taken.len(),
+        64,
+        "bounded: it gives up rather than spinning"
+    );
+    b.intact();
+    let all = b.inner.snapshot(None).unwrap();
+    assert!(all.seeds.values().all(|s| s.title != "mine"));
+}
+
+#[test]
+fn a_haul_that_loses_its_id_takes_the_next_one() {
+    let (mut b, _) = rivals(1, false);
+    let members: Vec<String> = ["a", "b"]
+        .iter()
+        .map(|t| {
+            let req = CreateReq {
+                title: t.to_string(),
+                labels: vec!["repo:o/x".into()],
+                ..CreateReq::default()
+            };
+            engine::create(&mut b.inner, &ctx(2), &req).unwrap().0.id
+        })
+        .collect();
+    let plan = seeds::haul::Config::default().plan();
+    let haul = seeds::haul::create(&mut b, &ctx(3), "group", &members, &[], plan).unwrap();
+    assert_eq!(b.taken.len(), 1);
+    assert!(!b.taken.contains(&haul.id));
+    b.intact();
+    let all = b.inner.snapshot(None).unwrap();
+    assert_eq!(all.get(&haul.id).unwrap().title, "group");
+}
+
 #[test]
 fn a_comment_that_loses_its_index_takes_the_next_one() {
     let (mut b, id) = racing(3);
@@ -178,7 +352,7 @@ fn a_comment_that_never_wins_is_a_conflict_that_wrote_nothing() {
         "{}",
         e.message
     );
-    assert_eq!(b.commits, 16, "bounded: it gives up rather than spinning");
+    assert_eq!(b.commits, 64, "bounded: it gives up rather than spinning");
     let all = engine::comment_list(&b.inner, &id, None).unwrap();
     assert!(
         all.iter().all(|c| c.text != "mine"),
@@ -2415,7 +2589,8 @@ fn a_keyed_create_that_loses_the_race_returns_the_winners_seed() {
     assert!(snap.seeds.contains_key(&seed.id));
 
     // CONTROL: an UNKEYED create under the same race is not idempotent. It
-    // must surface the conflict, so the test above is not passing vacuously.
+    // must store a seed of its own and never answer with the winner's, so the
+    // test above is not passing vacuously.
     let mut b = RacedBackend {
         inner: backend(),
         raced: false,
@@ -2424,8 +2599,11 @@ fn a_keyed_create_that_loses_the_race_returns_the_winners_seed() {
         title: "raced".into(),
         ..CreateReq::default()
     };
-    let e = engine::create(&mut b, &ctx(1), &plain).unwrap_err();
-    assert_eq!(e.kind, ErrorKind::Conflict);
+    let (seed, tx) = engine::create(&mut b, &ctx(1), &plain).unwrap();
+    assert_ne!(tx, 0, "ours was written");
+    let snap = b.snapshot(None).unwrap();
+    assert_eq!(snap.seeds.len(), 2, "the winner's and ours");
+    assert_eq!(snap.get(&seed.id).unwrap(), &seed);
 }
 
 fn at_time(now: &str) -> Ctx {

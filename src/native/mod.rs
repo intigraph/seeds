@@ -2948,6 +2948,19 @@ fn ok(json: bool, value: Json, text: String, warnings: Vec<String>) -> Outcome {
     }
 }
 
+/// What a create says when other creates took ids it had read as free: which
+/// ones, so nobody reads them as this seed, and the id that is stored.
+fn lost_ids_note(lost: &[String], stored: &str) -> Option<String> {
+    let (first, last) = (lost.first()?, lost.last()?);
+    let taken = match lost.len() {
+        1 => first.clone(),
+        n => format!("{n} ids ({first} to {last})"),
+    };
+    Some(format!(
+        "another create took {taken} at the same moment; this one is stored as {stored}"
+    ))
+}
+
 /// Where the ledger lives, for a message: the remote and graph, or the
 /// store file and graph.
 fn ledger_label(cfg: &Resolved) -> String {
@@ -3190,7 +3203,10 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                     return Err(SdError::refused(format!("bulk item {} duplicates an earlier proposal; no create sent", index+1)));
                 }
             }
-            let (seeds, tx) = engine::create_many(b, ctx, &items, a.dry_run)?;
+            let mut lost = Vec::new();
+            let (seeds, tx) = engine::create_many_noting(b, ctx, &items, a.dry_run, &mut lost)?;
+            let stored = seeds.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(", ");
+            advice.extend(lost_ids_note(&lost, &stored));
             let verb = if a.dry_run { "would create" } else { "created" };
             let text = if a.silent {
                 seeds.iter().map(|s| s.id.clone()).collect::<Vec<_>>().join("\n")
@@ -3288,10 +3304,13 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                 };
                 dupes = intake::admit(b, &mut req, &a.new_despite, a.because.as_deref(), Some(&mode))?;
             }
+            let mut lost = Vec::new();
             let engine::Created { seed, tx, existed } = if validated.existed {
                 validated
             } else {
-                create_spans::phase("create", || engine::create_outcome(b, ctx, &req))?
+                create_spans::phase("create", || {
+                    engine::create_outcome_noting(b, ctx, &req, &mut lost)
+                })?
             };
             let text = if a.silent {
                 seed.id.clone()
@@ -3313,6 +3332,7 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                 (Some((found, unknown)), false) => crate::intake::hint_lines(found, unknown.as_deref(), crate::intake::HintContext::Create),
                 _ => vec![],
             };
+            hints.extend(lost_ids_note(&lost, &seed.id));
             let directive = create_spans::phase("directive_wait", || intake::finish_directive_hint(b, directive));
             if !(existed || a.silent) { hints.extend(directive); }
             if !existed {
@@ -3338,7 +3358,10 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             engine::create_outcome(b, ctx, &preview)?;
             let directive = intake::start_directive_hint(b, &req);
             let mut hints = intake::check(b, &mut req, &[], None)?;
-            let (seed, tx) = engine::create(b, ctx, &req)?;
+            let mut lost = Vec::new();
+            let engine::Created { seed, tx, .. } =
+                engine::create_outcome_noting(b, ctx, &req, &mut lost)?;
+            hints.extend(lost_ids_note(&lost, &seed.id));
             let value = serde_json::json!({"id": seed.id, "title": seed.title, "tx": tx});
             hints.extend(intake::finish_directive_hint(b, directive));
             Ok(ok(json, value, seed.id.clone(), hints))
@@ -4655,6 +4678,26 @@ mod remote_export_tests {
         assert!(outcome.stdout.contains("unchanged:"));
         assert!(outcome.stderr.contains("unpinned"));
         assert!(outcome.stderr.contains("local artifact"));
+    }
+}
+
+#[cfg(test)]
+mod lost_ids_tests {
+    use super::lost_ids_note;
+
+    #[test]
+    fn a_create_names_the_ids_it_lost_and_the_one_that_is_stored() {
+        let lost = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(lost_ids_note(&[], "sd-a.1"), None);
+        assert_eq!(
+            lost_ids_note(&lost(&["sd-a.1"]), "sd-a.2").unwrap(),
+            "another create took sd-a.1 at the same moment; this one is stored as sd-a.2"
+        );
+        assert_eq!(
+            lost_ids_note(&lost(&["sd-a.1", "sd-a.2", "sd-a.3"]), "sd-a.4").unwrap(),
+            "another create took 3 ids (sd-a.1 to sd-a.3) at the same moment; this one is stored \
+             as sd-a.4"
+        );
     }
 }
 

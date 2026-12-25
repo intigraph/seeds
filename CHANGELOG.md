@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.50.0] - 2026-12-25
+
+### Fixed
+
+- *(read-stream)* Say when a new copy is needed after a split goes back (#591) ([23f3a04](https://github.com/scbrown/seeds/commit/23f3a04a85085f599d3d6ab10678e9fa048f5f05))
+
 ## [0.49.2] - 2026-12-25
 
 ### Documentation

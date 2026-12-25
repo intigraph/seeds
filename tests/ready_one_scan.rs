@@ -48,10 +48,12 @@ fn task(title: &str) -> CreateReq {
     }
 }
 
-/// Current facts no `sd` verb writes: a missing, foreign or repeated status.
+/// Current facts no `sd` verb writes: a missing, foreign or repeated status. The
+/// shapes refuse them, so only this write skips the check.
 fn raw(b: &mut QuipuBackend, graph: &str, iri: &str, facts: Vec<(String, Value)>, op: Op) {
     let store = b.store_mut();
     let g = store.graph_create(graph).unwrap();
+    let checked = std::mem::replace(&mut store.shacl_config_mut().validate_on_write, false);
     let entity = store.intern(iri).unwrap();
     let datums: Vec<Datum> = facts
         .into_iter()
@@ -67,6 +69,7 @@ fn raw(b: &mut QuipuBackend, graph: &str, iri: &str, facts: Vec<(String, Value)>
     store
         .transact_to_graph(&datums, &ctx(0).now, None, None, g)
         .unwrap();
+    store.shacl_config_mut().validate_on_write = checked;
 }
 
 fn raw_item(b: &mut QuipuBackend, graph: &str, id: &str, kind: &str, statuses: &[&str]) {

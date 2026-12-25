@@ -2786,3 +2786,127 @@ fn show_reads_spend_from_a_stored_query_only_when_configured() {
         assert!(spend["input_tokens"].is_null());
     }
 }
+
+/// Run every argument list at once and return the outputs in order.
+fn at_once(env: &Env, cwd: &Path, remote: &[(&str, &str)], argv: &[Vec<String>]) -> Vec<Output> {
+    let start = std::sync::Barrier::new(argv.len());
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = argv
+            .iter()
+            .map(|args| {
+                let start = &start;
+                scope.spawn(move || {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    start.wait();
+                    env.sd(cwd, &args, remote)
+                })
+            })
+            .collect();
+        runs.into_iter().map(|r| r.join().unwrap()).collect()
+    })
+}
+
+/// Creates at once against one server: each exits 0 with an id of its own,
+/// and that id holds the text of the create that printed it. The write that
+/// found its id taken used to exit 4 and leave its seed unwritten.
+#[test]
+fn creates_at_the_same_moment_each_store_their_own_seed() {
+    let mut env = Env::new("create-race");
+    let Some(url) = env.start_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER to a quipu-server binary to run this");
+        return;
+    };
+    let cwd = env.dir("work");
+    let remote = [
+        ("SEEDS_QUIPU_URL", url.as_str()),
+        ("SEEDS_GRAPH", "https://seeds.local/project/create-race"),
+        ("SEEDS_PREFIX", "cr"),
+    ];
+    let words = [
+        "apple", "bridge", "candle", "desert", "engine", "forest", "guitar", "harbor", "island",
+        "jungle", "kettle", "ladder", "magnet", "needle", "orange", "pepper", "quartz", "river",
+        "saddle", "temple",
+    ];
+    for n in [2, 8, 20] {
+        let title = format!("root {}", words[n - 1]);
+        let parent = env.ok(&cwd, &["create", &title, "--silent"], &remote);
+        for parent in [Some(parent.trim()), None] {
+            let argv: Vec<Vec<String>> = (0..n)
+                .map(|i| {
+                    // Under a parent the ids collide by number. Without one
+                    // they collide when title and second are the same, so
+                    // these share a title and the duplicate gate may refuse
+                    // the late ones (exit 5).
+                    let title = match parent {
+                        Some(_) => format!("{} {n}", words[i]),
+                        None => format!("shared title {n}"),
+                    };
+                    let mut args = vec!["create".into(), title, "--silent".into()];
+                    args.extend(["-d".into(), format!("text of {n} {i}")]);
+                    if let Some(p) = parent {
+                        args.extend(["--parent".into(), p.to_string()]);
+                    }
+                    args
+                })
+                .collect();
+            let mut claimed = std::collections::BTreeMap::new();
+            for (i, out) in at_once(&env, &cwd, &remote, &argv).iter().enumerate() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if parent.is_none() && out.status.code() == Some(5) {
+                    assert!(out.stdout.is_empty(), "a refusal prints no id");
+                    continue;
+                }
+                assert!(out.status.success(), "{n} {parent:?} {i}: {stderr}");
+                let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if stderr.contains("another create took") {
+                    assert!(stderr.contains(&format!("stored as {id}")), "{stderr}");
+                }
+                let rival = claimed.insert(id.clone(), i);
+                assert_eq!(rival, None, "{id} was printed twice");
+            }
+            if parent.is_some() {
+                assert_eq!(claimed.len(), n);
+            }
+            let ids: Vec<&str> = claimed.keys().map(String::as_str).collect();
+            let args = [&["show", "--json"], &ids[..]].concat();
+            let shown: Value = serde_json::from_str(&env.ok(&cwd, &args, &remote)).unwrap();
+            for seed in shown.as_array().unwrap() {
+                let i = claimed[seed["id"].as_str().unwrap()];
+                assert_eq!(seed["description"], format!("text of {n} {i}"));
+                assert_eq!(seed["revision"], 1);
+            }
+        }
+    }
+}
+
+/// Comments with the same text, author and second used to share one write
+/// marker, so the ones the server refused read the winner's marker as their
+/// own and exited 0 without being stored.
+#[test]
+fn identical_comments_at_the_same_moment_are_all_stored() {
+    let mut env = Env::new("comment-race");
+    let Some(url) = env.start_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER to a quipu-server binary to run this");
+        return;
+    };
+    let cwd = env.dir("work");
+    let remote = [
+        ("SEEDS_QUIPU_URL", url.as_str()),
+        ("SEEDS_GRAPH", "https://seeds.local/project/comment-race"),
+        ("SEEDS_PREFIX", "cr"),
+    ];
+    let id = env.ok(&cwd, &["create", "contended", "--silent"], &remote);
+    let id = id.trim();
+    let mut stored = 0;
+    for n in [2, 8, 20] {
+        let args = ["comments", "add", id, "same note"].map(String::from);
+        for out in at_once(&env, &cwd, &remote, &vec![args.to_vec(); n]) {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{n}: {stderr}");
+        }
+        stored += n;
+        let list = env.ok(&cwd, &["comments", "list", id, "--json"], &remote);
+        let list: Value = serde_json::from_str(&list).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), stored, "{n} at once");
+    }
+}

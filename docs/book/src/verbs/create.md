@@ -99,6 +99,11 @@ Experimental acquisition keeps its separate whole-operation deadline.
 Writes are never automatically replayed: an uncertain write is reconciled
 by exact read-back, preserving the existing UNKNOWN/conflict contract.
 
+Creates may run at the same time. Each one stores its own seed: if another
+create takes the id first, this one takes the next id and names both on stderr
+([Concurrency](../storage.md#concurrency)). Read the id from stdout, not from
+the number you expected.
+
 ## Overseer Asks
 
 An `ask` is a decision requested from the operator, separate from executable

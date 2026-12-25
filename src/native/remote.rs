@@ -418,6 +418,11 @@ pub struct RemoteBackend {
     /// Custom trust roots always require a live store-identity read.
     cache_audience: bool,
     agent: ureq::Agent,
+    /// Random, one per connection, and part of every write marker's name. Two
+    /// processes that write the same thing in the same second must not share
+    /// a marker: the one the guard refused would read the other's marker as
+    /// proof that its own write landed.
+    writer: String,
     graph_registered: bool,
     /// The project file's `[lanes]` caps (aegis-8dda.3).
     lane_caps: crate::model::LaneCapSettings,
@@ -1046,6 +1051,7 @@ impl RemoteBackend {
             owner_pin: None,
             cache_audience: ca_file.is_none() && ca_sha256.is_none(),
             agent,
+            writer: writer_id()?,
             graph_registered: false,
             lane_caps: Default::default(),
             project_provenance: false,
@@ -1084,6 +1090,7 @@ impl RemoteBackend {
             audience: self.audience.clone(),
             cache_audience: self.cache_audience,
             agent: self.agent.clone(),
+            writer: self.writer.clone(),
             graph_registered: self.graph_registered,
             lane_caps: self.lane_caps.clone(),
             project_provenance: self.project_provenance,
@@ -2529,6 +2536,14 @@ fn form_encode(value: &str) -> String {
         }
     }
     out
+}
+
+/// A name for one connection's writes, see [`RemoteBackend::writer`].
+fn writer_id() -> Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| SdError::failed(format!("cannot name this writer: {e}")))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// `(asserted + retracted, tx)` from quipu's `/update` report, or `None` for a
@@ -4432,8 +4447,8 @@ impl RemoteBackend {
             "urn:seeds:write:{}",
             &crate::pendant::sha256(
                 format!(
-                    "{}\n{}\n{update}{}{}{}{}",
-                    ctx.now, ctx.actor, insert[0], insert[1], delete[0], delete[1]
+                    "{}\n{}\n{}\n{update}{}{}{}{}",
+                    self.writer, ctx.now, ctx.actor, insert[0], insert[1], delete[0], delete[1]
                 )
                 .as_bytes()
             )[7..31]
@@ -4550,9 +4565,10 @@ impl RemoteBackend {
                             "guarded close preconditions failed; re-read parent and children",
                         ));
                     }
-                    // A byte-identical replay may legitimately be a no-op.
-                    // Matching comment fields alone cannot prove that: another
-                    // actor may have won the index with the same fields.
+                    // A replay of this connection's own write may legitimately
+                    // be a no-op. Matching comment fields alone cannot prove
+                    // that: another writer may have won the index with the same
+                    // fields, even in the same second under the same actor.
                     if !batch.comments.is_empty() && confirm()?.is_empty() {
                         return Ok(tx.unwrap_or(0));
                     }

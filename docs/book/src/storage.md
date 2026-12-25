@@ -302,11 +302,27 @@ primitive the shared-server backend needs (below).
 Reads take no lock. quipu keeps the store in SQLite WAL mode, so a reader sees
 the last committed transaction while a write is in flight.
 
+A create reads which ids are free and claims one in the write itself: the
+write is guarded on that id still being unused, so it can never replace or
+merge with another seed. When two creates pick the same id, one lands and the
+other writes nothing, takes the next free id and says so on stderr:
+
+```text
+sd: another create took sd-a3f.2 at the same moment; this one is stored as sd-a3f.3
+```
+
+This holds for children, top-level seeds, `q`, `create --file` (the whole batch
+is planned again, so it still lands together) and `haul create`. An id is
+printed as created only when that seed is the one stored. A create that loses
+64 ids in a row stops with a conflict (exit 4) and nothing written. A create
+whose outcome is UNKNOWN (exit 8) is never tried again under another id.
+
 Remote comment writes distinguish a failed insertion from an exact replay.
 A zero-change response succeeds only when the intended comment and its
 existing write-provenance marker both match. An occupied index without that
 marker is a conflict; `comments add` rereads and renumbers within its bounded
-retry limit. If the response is lost, a matching comment from another writer
+retry limit. Each connection names its own markers, so two processes that add
+the same text in the same second store two comments. If the response is lost, a matching comment from another writer
 cannot confirm our write: the result stays UNKNOWN (exit 8) and is not retried.
 The marker records declared provenance; it does not authenticate the writer.
 

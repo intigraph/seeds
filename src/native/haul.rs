@@ -27,6 +27,7 @@ pub(super) fn run(
     if at.is_some() {
         return Err(SdError::usage("sd haul reads current membership only"));
     }
+    let mut lost = Vec::new();
     let group = match command {
         HaulCommand::Create {
             title,
@@ -47,7 +48,7 @@ pub(super) fn run(
             if let Some(k) = window_k {
                 plan.window_k = *k;
             }
-            haul::create(b, ctx, title, members, estimate_k, plan)?
+            haul::create_noting(b, ctx, title, members, estimate_k, plan, &mut lost)?
         }
         HaulCommand::Start { id, job } => haul::start(b, ctx, id, job)?,
         HaulCommand::Finish {
@@ -141,5 +142,6 @@ Actuals {}",
             if m.rider { " [rider]" } else { "" }
         ));
     }
-    Ok(ok(json, json!(group), text, vec![]))
+    let notes = super::lost_ids_note(&lost, &group.id);
+    Ok(ok(json, json!(group), text, notes.into_iter().collect()))
 }

@@ -464,8 +464,8 @@ fn an_external_blocker_is_still_evaluated_on_every_ready() {
     let reader = board.reader();
     let plain = board.uncached();
     reader.sync_read_memo().unwrap();
-    assert_eq!(ready_ids(&reader, 60), [id.clone()]);
-    assert_eq!(ready_ids(&plain, 60), [id.clone()]);
+    assert_eq!(ready_ids(&reader, 60), std::slice::from_ref(&id));
+    assert_eq!(ready_ids(&plain, 60), std::slice::from_ref(&id));
 
     // The recorded state still says done and the item still says open. Only a
     // fresh look at the condition can hold it back, and it must, even in a

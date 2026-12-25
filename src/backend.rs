@@ -835,6 +835,11 @@ pub trait Backend {
     /// Apply a batch atomically, checking every [`SeedWrite::expected_revision`]
     /// first. Returns the transaction id, or the current head when the batch
     /// changed nothing.
+    ///
+    /// For a batch that creates seeds, a [`crate::error::ErrorKind::Conflict`]
+    /// means the batch surely did not land: the caller takes another id. A
+    /// backend that cannot tell answers
+    /// [`crate::error::ErrorKind::Indeterminate`] instead.
     fn commit(&mut self, batch: &WriteBatch, ctx: &Ctx) -> Result<u64>;
 
     /// Atomically close one parent only if its direct children exactly match

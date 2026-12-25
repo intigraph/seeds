@@ -314,8 +314,22 @@ sd: another create took sd-a3f.2 at the same moment; this one is stored as sd-a3
 This holds for children, top-level seeds, `q`, `create --file` (the whole batch
 is planned again, so it still lands together) and `haul create`. An id is
 printed as created only when that seed is the one stored. A create that loses
-64 ids in a row stops with a conflict (exit 4) and nothing written. A create
-whose outcome is UNKNOWN (exit 8) is never tried again under another id.
+64 ids in a row stops with a conflict (exit 4) and nothing written.
+
+On a server, a create takes another id only when its write surely did not
+land. An answer that reports changes says it landed. Any other answer (no
+change count, or a count of 0, which a replayed request also gets) is decided
+by the create's own write marker, stored in the same transaction as the seed:
+
+| the marker | what the create does |
+|---|---|
+| is there | it landed: reports that id, exit 0, even if someone has edited the seed since |
+| is not there | the id is another create's: takes the next one |
+| cannot be read, is incomplete, or is missing from a read copy that may be behind | UNKNOWN, exit 8: prints no id as created and does not try again |
+
+When the server's answer is lost altogether, a marker that is there still
+confirms the create. One that is not there is UNKNOWN, because the write may
+still land.
 
 Remote comment writes distinguish a failed insertion from an exact replay.
 A zero-change response succeeds only when the intended comment and its

@@ -13,7 +13,10 @@ use std::{
 };
 
 const MOVED: &str = "a replication graph moved to another owner; this stream no longer covers it";
+const BOUNDARY_TEXT: &str =
+    "requested change range crosses a member migration boundary; rebootstrap the member graph";
 const CODE: &str = "[reason=source_moved]";
+const NEW_COPY: &str = "[reason=new_copy_needed]";
 const UNPROVEN: &str = "[reason=freshness_unknown]";
 /// The reader's recheck interval in these tests.
 const RECHECK_MS: u64 = 200;
@@ -51,6 +54,11 @@ struct Host {
     owner: QuipuBackend,
     identity: Arc<SigningIdentity>,
     split: bool,
+    /// The legacy store took the graphs back in the transaction before this
+    /// one, and does not continue from an older cursor.
+    restart_tx: i64,
+    /// Every legacy stream request gets this status and body instead.
+    refuse: Option<(u16, Value)>,
     /// Every request answers 503.
     down: bool,
     /// The source has this epoch instead: legacy sessions are signed with it,
@@ -112,6 +120,14 @@ impl Host {
         )
         .unwrap();
     }
+    /// The server gives the graphs back: the old store gets what the owner
+    /// wrote (here `title`), and streams only from after that.
+    fn take_back(&mut self, id: &str, title: &str) {
+        self.title(false, id, title);
+        self.restart_tx = self.head(false);
+        self.split = false;
+        self.open = None;
+    }
     fn head(&self, owner: bool) -> i64 {
         let store = if owner { &self.owner } else { &self.legacy };
         store.store().transaction_head().unwrap()
@@ -170,6 +186,14 @@ impl Host {
             return respond(&mut peer, 400, refusal);
         }
         let on_owner = cursor.is_some();
+        if !on_owner {
+            if let Some((status, body)) = &self.refuse {
+                return respond_with(&mut peer, *status, body);
+            }
+            if body["since"].as_i64().unwrap() < self.restart_tx {
+                return respond_with(&mut peer, 409, &boundary(self.restart_tx));
+            }
+        }
         let request = quipu::replicate_source::StreamRequest {
             graphs: serde_json::from_value(body["graphs"].clone()).unwrap(),
             context_graphs: serde_json::from_value(body["context_graphs"].clone()).unwrap(),
@@ -270,7 +294,22 @@ impl Host {
 }
 
 fn respond(peer: &mut TcpStream, status: u16, error: &str) {
-    let body = json!({ "error": error }).to_string();
+    respond_with(peer, status, &json!({ "error": error }));
+}
+
+/// The source's refusal of a cursor from before the graphs came back.
+fn boundary(restart_tx: i64) -> Value {
+    json!({
+        "code": "member_migration_boundary",
+        "error": BOUNDARY_TEXT,
+        "graph": GRAPH, "boundary_tx": restart_tx, "member_generation": 2,
+        "reason": "routed_reverse", "all_graphs": false,
+        "restart": {"graph": GRAPH, "since": restart_tx, "member_generation": 2},
+    })
+}
+
+fn respond_with(peer: &mut TcpStream, status: u16, body: &Value) {
+    let body = body.to_string();
     let _ = write!(
         peer,
         "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -355,6 +394,8 @@ impl World {
                 owner,
                 identity,
                 split: false,
+                restart_tx: 0,
+                refuse: None,
                 down: false,
                 epoch: None,
                 open: None,
@@ -442,6 +483,34 @@ impl World {
             assert!(started.elapsed() < PATIENCE, "never refused with {text}");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+    /// A new copy of the board from the legacy store as it is now, and the
+    /// packet that pins it.
+    fn new_copy(&self) -> PathBuf {
+        let dir = self.dir.path().to_path_buf();
+        let mut packet = self.host(move |h| {
+            let outward = quipu::share_scrub::ShareDestination::Outward;
+            pinned_packet(&dir, "returned-", &h.legacy, &h.identity, outward)
+        });
+        packet["snapshot"] = json!(self.dir.path().join("returned.image"));
+        packet["primary_url"] = self.packet(&self.legacy)["primary_url"].clone();
+        let path = self.dir.path().join("returned.json");
+        private_write(&path, &encode(&packet).unwrap());
+        path
+    }
+    /// Every read is refused at once with `code` across several rechecks, which
+    /// go on and stay bounded.
+    fn stays_refused(&self, packet: &Path, code: &str) {
+        let (asked, watching) = (self.bodies().len(), Instant::now());
+        while watching.elapsed() < Duration::from_millis(5 * RECHECK_MS) {
+            let read = Instant::now();
+            let e = self.list(packet).expect_err("served a moved board");
+            assert!(e.message.contains(code), "{}", e.message);
+            assert!(read.elapsed() < Duration::from_secs(1), "the read waited");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let rechecks = self.bodies().len() - asked;
+        assert!((2..=12).contains(&rechecks), "{code}: {rechecks}");
     }
     /// The packet's restart image, once the serving reader has written it.
     fn image(&self, packet: &Path) -> PathBuf {
@@ -564,27 +633,21 @@ fn the_board_moves_under_a_live_reader(ending: Ending) {
     w.host(move |h| h.split(ending));
     let reason = w.refused(&w.legacy, CODE);
     assert!(reason.contains("UNKNOWN"), "{reason}");
-    // Every later read, across several rechecks, at once and with the code.
-    let (asked, watching) = (w.bodies().len(), Instant::now());
-    while watching.elapsed() < Duration::from_millis(5 * RECHECK_MS) {
-        let read = Instant::now();
-        let e = w.list(&w.legacy).expect_err("served a moved board");
-        assert!(e.message.contains(CODE), "{ending:?}: {}", e.message);
-        assert!(read.elapsed() < Duration::from_secs(1), "the read waited");
-        thread::sleep(Duration::from_millis(5));
-    }
-    // The recheck goes on, and stays bounded.
-    let rechecks = w.bodies().len() - asked;
-    assert!((2..=12).contains(&rechecks), "{ending:?}: {rechecks}");
-    // The old store's log did not end: its image can still resume it.
+    w.stays_refused(&w.legacy, CODE);
+    // The old store's log did not end, so its image is kept.
     assert!(image.exists());
-    // The server rolls the split back: the same log continues, with a change.
+    // The server rolls the split back. The reader ran through the move: its
+    // cursor is from before it, and only a new copy helps.
     let id = w.legacy_id.clone();
-    w.host(move |h| {
-        h.split = false;
-        h.title(false, &id, "after the rollback");
-    });
-    w.answered(&w.legacy, "after the rollback");
+    w.host(move |h| h.take_back(&id, "after the rollback"));
+    let reason = w.refused(&w.legacy, NEW_COPY);
+    assert!(reason.contains("a new copy is needed"), "{reason}");
+    assert!(!reason.contains(BOUNDARY_TEXT), "{reason}");
+    w.stays_refused(&w.legacy, NEW_COPY);
+    reader.stop();
+    let returned = w.new_copy();
+    let reader = w.start(&returned);
+    w.answered(&returned, "after the rollback");
     let legacy_only = |b: &String| b.contains("\"since\"") && !b.contains("owner_cursor");
     assert!(w.bodies().iter().all(legacy_only));
     reader.stop();
@@ -603,6 +666,49 @@ fn a_challenge_conflict_for_moved_graphs_refuses_every_later_read() {
 #[test]
 fn a_dropped_stream_and_refused_reconnect_refuse_every_later_read() {
     the_board_moves_under_a_live_reader(Ending::Dropped);
+}
+
+/// A live reader whose next stream request gets `status` and `body`.
+fn refused_with(status: u16, body: Value) -> (World, Reader) {
+    let w = World::new();
+    let reader = w.start(&w.legacy);
+    w.answered(&w.legacy, "before");
+    w.host(move |h| {
+        h.refuse = Some((status, body));
+        h.open = None;
+    });
+    (w, reader)
+}
+
+#[test]
+fn a_409_with_the_boundary_code_says_that_a_new_copy_is_needed() {
+    let (w, reader) = refused_with(409, boundary(9));
+    let reason = w.refused(&w.legacy, NEW_COPY);
+    assert!(reason.contains("a new copy is needed"), "{reason}");
+    for shown in [BOUNDARY_TEXT, "member_migration_boundary", GRAPH] {
+        assert!(!reason.contains(shown), "{reason}");
+    }
+    w.stays_refused(&w.legacy, NEW_COPY);
+    // An outage says nothing new about the source.
+    w.host(|h| h.down = true);
+    w.stays_refused(&w.legacy, NEW_COPY);
+    reader.stop();
+}
+
+#[test]
+fn a_409_with_another_code_is_unknown_freshness_as_before() {
+    let mut body = boundary(9);
+    body["code"] = json!("member_migration_boundary_v2");
+    let (w, reader) = refused_with(409, body);
+    w.refused(&w.legacy, UNPROVEN);
+    let watching = Instant::now();
+    while watching.elapsed() < Duration::from_secs(2) {
+        let e = w.list(&w.legacy).expect_err("served without a proof");
+        assert!(e.message.contains(UNPROVEN), "{}", e.message);
+    }
+    w.host(|h| h.refuse = None);
+    w.answered(&w.legacy, "before");
+    reader.stop();
 }
 
 #[test]
@@ -737,7 +843,7 @@ fn a_replica_of_another_store_epoch_or_kind_is_refused_before_serving() {
 }
 
 /// The new checkpoint is made while the old reader serves. One restart takes
-/// the reader to the owner, and one takes it back.
+/// the reader to the owner, and one with a new copy takes it back.
 #[test]
 fn a_prepared_switch_and_its_way_back_take_one_restart_each() {
     let w = World::new();
@@ -769,23 +875,31 @@ fn a_prepared_switch_and_its_way_back_take_one_restart_each() {
     w.host(move |h| h.title(true, &id, "written on the owner"));
     w.answered(&w.owner, "written on the owner");
 
-    // Back, with the retained packet, manifest, bootstrap and image.
-    w.host(|h| {
-        h.split = false;
-        h.open = None;
-    });
+    // Back: the old store gets the owner's write.
+    let id = w.legacy_id.clone();
+    w.host(move |h| h.take_back(&id, "written on the owner"));
     w.refused(&w.owner, CODE);
     new.stop();
+    // The retained packet and image start, but the server does not continue
+    // from before the move.
     fs::rename(&retained, &image).unwrap();
     let c = Config::load(&w.legacy, &w.cfg).unwrap();
     assert!(matches!(
         c.startup_board().unwrap().1,
         snapshot::Origin::Snapshot
     ));
-    let back = w.start(&w.legacy);
-    let got = w.answered(&w.legacy, "before");
-    // The old copy never had the owner's write.
-    assert!(!got.stdout.contains("written on the owner"));
+    let retained = w.start(&w.legacy);
+    w.refused(&w.legacy, NEW_COPY);
+    w.stays_refused(&w.legacy, NEW_COPY);
+    retained.stop();
+    // A new copy has the owner's write, and its stream continues.
+    let returned = w.new_copy();
+    run(&w.cfg, &returned, true).unwrap();
+    let back = w.start(&returned);
+    w.answered(&returned, "written on the owner");
+    let id = w.legacy_id.clone();
+    w.host(move |h| h.title(false, &id, "written after the return"));
+    w.answered(&returned, "written after the return");
     back.stop();
 }
 

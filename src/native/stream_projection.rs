@@ -40,16 +40,23 @@ pub enum Moved {
     Graphs,
     Store,
     Epoch,
+    /// The graphs moved between stores after this replica's cursor, so the
+    /// admitted source never continues from it.
+    Boundary,
 }
 
 impl Moved {
-    fn message(self) -> &'static str {
+    pub(crate) fn message(self) -> &'static str {
         match self {
             Self::Graphs => {
                 "the board source moved: the admitted source no longer owns these graphs"
             }
             Self::Store => "the board source moved: the source is not the admitted store",
             Self::Epoch => "the board source moved: the source log is not in the admitted epoch",
+            Self::Boundary => {
+                "a new copy is needed: the board graphs moved between stores after this reader's \
+                 copy was made, and the source does not continue from it; waiting does not help"
+            }
         }
     }
 

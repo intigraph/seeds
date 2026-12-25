@@ -351,8 +351,18 @@ The reader refuses every board read at once, with the reason code
 
 Only the source's own statement counts: a signed stream frame, or the refusal
 that names the change, with HTTP 400 on the stream request or 409 on a
-challenge. A stream that just ends, a timeout, a lost grant or any other error
-is not evidence of a move. The reader then drops its proofs, refuses with
+challenge.
+
+One more answer has its own reason code, `new_copy_needed`: HTTP 409 on the
+stream request with the code `member_migration_boundary`. The graphs moved between
+stores after the reader's copy was made, and the source does not continue from it.
+Waiting does not help. Only this exact code counts. Any other 409 has the same
+effect as before.
+
+The reader logs each change once, and never shows the text of the source's answer.
+
+A stream that just ends, a timeout, a lost grant or any other error is not
+evidence of a move. The reader then drops its proofs, refuses with
 `freshness_unknown` and reconnects with backoff, as before.
 
 A moved source is not a network failure. The reader asks again every 30 to 60
@@ -361,8 +371,9 @@ after the admitted source answers a new challenge with a signed proof:
 
 - After a move of graphs that the server took back, that proof does not come. The
   reader's cursor is from before the move, and the server refuses to continue
-  from it. The reads stay refused until you [start the reader from a new
-  copy](#go-back-to-the-old-store).
+  from it. The reason code changes to `new_copy_needed` at the next request, and
+  the reads stay refused until you [start the reader from a new
+  copy](#go-back-to-the-old-store). The reader does not make that copy itself.
 - After a signed change of store or epoch, this replica has ended and its image
   is deleted. If the admitted source returns, the refusal says so and asks for a
   restart, which replays the pinned bootstrap. The reader stops asking then.
@@ -446,12 +457,17 @@ request with HTTP 409 and the code `member_migration_boundary`, because the old
 copy does not have the writes made on the owner. The new copy has them: the server
 writes them into the old store when it gives the graphs back.
 
-The reader does not show that code. With the old packet:
+With the old packet:
 
 - `--check` still passes, because it does not ask the server;
 - a start can still log `replay_load source=snapshot`;
-- every board read is refused with `freshness_unknown`, or with `source_moved` if
-  the reader has run since before the move. Waiting does not help.
+- every board read is refused with `new_copy_needed`, and the reader logs this
+  once. A reader that has run since before the move says `source_moved` first, and
+  `new_copy_needed` after its next request, 30 to 60 seconds later at most.
+  Waiting longer does not help: do steps 2 to 6.
+
+Releases before this reason code refuse with `freshness_unknown` or
+`source_moved` instead. The way back is the same.
 
 Keep the retained packet, manifest, bootstrap and image until the new reader works.
 They are evidence of the board before the move, not a way back.

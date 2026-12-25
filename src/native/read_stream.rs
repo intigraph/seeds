@@ -909,6 +909,8 @@ struct Liveness {
     backoff: u64,
     /// The source moved: reconnect at this fixed interval instead.
     recheck: Option<u64>,
+    /// The last change that the source named, until it returns.
+    moved: Option<Moved>,
     /// When this stream first applied a frame; None until it proves live.
     live_since: Option<u64>,
     /// A transaction committed since the last challenge reply.
@@ -932,6 +934,7 @@ impl Liveness {
             next_reconnect: 0,
             backoff: RECONNECT_INITIAL_MS,
             recheck: None,
+            moved: None,
             live_since: None,
             replay_progress: false,
             last_sent: None,
@@ -1018,16 +1021,19 @@ impl Liveness {
             self.backoff = self.backoff.saturating_mul(2).min(RECONNECT_MAX_MS);
         }
     }
-    /// The source said it moved, on this stream or after it closed.
-    fn source_moved(&mut self, now: u64, jitter_permille: u64, recheck: u64) {
+    /// The source said it moved, on this stream or after it closed. True if
+    /// it did not say the same before, so that each change is logged once.
+    fn source_moved(&mut self, why: Moved, now: u64, jitter_permille: u64, recheck: u64) -> bool {
         self.open = false;
         self.live_since = None;
         self.recheck = Some(recheck);
         self.schedule_reconnect(now, jitter_permille);
+        self.moved.replace(why) != Some(why)
     }
     /// The admitted source proved itself again.
     fn source_returned(&mut self) {
         self.recheck = None;
+        self.moved = None;
         self.backoff = RECONNECT_INITIAL_MS;
     }
     /// A long-lived stream resets even without new transactions.
@@ -1073,16 +1079,27 @@ fn jitter_permille() -> u64 {
 /// graph, store or epoch with 400 on open and 409 on a challenge); any other
 /// answer, or none, says nothing.
 fn moved_by(error: ureq::Error) -> Option<Moved> {
-    #[derive(Deserialize)]
-    struct Refusal {
-        error: String,
+    Moved::named(refusal_body(error)?.1["error"].as_str()?)
+}
+
+/// The same for a refused stream request, where the source can also say that
+/// the graphs moved between stores after this reader's cursor. Only its exact
+/// code with 409 says that; the body is never shown.
+fn stream_refused_by(error: ureq::Error) -> Option<Moved> {
+    let (status, body) = refusal_body(error)?;
+    if status == 409 && body["code"] == "member_migration_boundary" {
+        return Some(Moved::Boundary);
     }
-    let ureq::Error::Status(400 | 409, response) = error else {
+    Moved::named(body["error"].as_str()?)
+}
+
+/// The status and bounded JSON body of a refusal that can name a change.
+fn refusal_body(error: ureq::Error) -> Option<(u16, Value)> {
+    let ureq::Error::Status(status @ (400 | 409), response) = error else {
         return None;
     };
     let body = response.into_reader().take(MAX_REQUEST as u64);
-    let refusal: Refusal = serde_json::from_reader(body).ok()?;
-    Moved::named(&refusal.error)
+    Some((status, serde_json::from_reader(body).ok()?))
 }
 
 /// A stream frame with its arrival, or what the end of the stream proved.
@@ -1101,7 +1118,7 @@ fn open_stream(
         let mut moved = None;
         let result = (|| -> Result<()> {
             let response = request.send_bytes(&body).map_err(|e| {
-                moved = moved_by(e);
+                moved = stream_refused_by(e);
                 unknown("replication stream refused or disconnected")
             })?;
             if response
@@ -1513,12 +1530,14 @@ fn serve(cfg: &Resolved, c: &Config, recheck: u64, stopped: impl Fn() -> bool) -
             moved = moved.or(refused.filter(|_| generation == live.generation()));
         }
         if let Some(why) = moved {
-            if live.recheck.is_none() {
-                eprintln!("sd read-stream: source moved ({why:?}); every read is refused");
+            if live.source_moved(why, now, jitter_permille(), recheck) {
+                eprintln!(
+                    "sd read-stream: source moved ({why:?}); every read is refused: {}",
+                    why.message()
+                );
             }
             board.source_moved(why);
             incoming = None;
-            live.source_moved(now, jitter_permille(), recheck);
             dropped = true;
         } else if live.recheck.is_some() && board.moved().is_none() {
             eprintln!("sd read-stream: the admitted source proved itself again");

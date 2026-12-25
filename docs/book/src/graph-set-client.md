@@ -119,8 +119,13 @@ list, ready, blocked, search, count and history. Other commands refuse. Bulk cre
 stdin payloads and file-indirected agent context are outside this pilot.
 Description and comment files are bounded to 1 MiB and included by content in
 the intent digest; a changed file refuses before send. The global semantic
-resolver and advisory directive hints are not queried in this mode; creation
-uses the existing active-item intake corpus on the admitted owner view.
+resolver is not queried in this mode; creation uses the existing active-item
+intake corpus on the admitted owner view. `sd create` says so: it warns
+`duplicate check UNKNOWN (resolver not queried: ...)`, records that state and
+creates, and `--strict` refuses. See
+[Resolver not queried](duplicate-intake.md#resolver-not-queried). The advisory
+directive lookup is not sent either; a create that would have used it prints
+`directive hints UNKNOWN` (`--silent` hides that line, as always).
 Projection routes are not attempted; owner reads use explicit SPARQL.
 
 Before sending, the client publishes one 0600 attempt envelope using a fresh

@@ -96,6 +96,22 @@ canonical-name candidates are floored at 0.90, the same as local ones.
   so a failure is only a warning that the hints are UNKNOWN. Closed seeds, inbox pointers, ephemeral seeds and machine
   records are not re-hinted.
 
+### Resolver not queried
+
+A client that works with [split stores](graph-set-client.md) does not ask the
+resolver at all. That is a state of its own, never an empty answer:
+
+- `sd create` creates, and warns `duplicate check UNKNOWN (resolver not
+  queried: <reason>)`: the refusal gate compared only titles of active items.
+  The recorded state is `unknown` and `seeds:duplicateHint` holds the reason.
+- `--strict` refuses (exit 5) and sends nothing.
+- `sd q` and bulk creates have nothing that failed, so they print the same
+  warning and create. They record no hint facts, as before.
+- A title or description edit reports UNKNOWN and **keeps** the hints already
+  recorded, because titles alone cannot clear a pair found by meaning.
+- `sd dupes` lists the pairs it knows and names on stderr the live seeds whose
+  recorded check never asked the resolver.
+
 ### Where a slow create spends its time
 
 A single `sd create` that takes a second or more prints one

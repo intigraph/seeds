@@ -39,7 +39,7 @@ impl Backend for Fixture {
         &self,
         title: &str,
         description: Option<&str>,
-    ) -> Result<Option<Vec<EntityCandidate>>> {
+    ) -> Result<CreationResolution> {
         self.remote.creation_resolution(title, description)
     }
     fn spawn_duplicate_reads(

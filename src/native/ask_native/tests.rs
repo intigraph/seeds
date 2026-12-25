@@ -66,6 +66,65 @@ fn private_credential_refuses_broad_mode_and_symlink() {
     assert!(profile::checked_file(&key, 0, true).is_err());
 }
 
+const SEVEN: [&str; 7] = [
+    "scripts/verify-seeds-answer.mjs",
+    "scripts/admission/verify-seeds-answer.mjs",
+    "web/deck/value.mjs",
+    "web/deck/model.mjs",
+    "web/deck/evidence.mjs",
+    "web/deck/reader.mjs",
+    "web/deck/settlement.mjs",
+];
+const STATUS: &str = "web/deck/answer-status.mjs";
+
+/// The names whose digests would be checked, or None when the set is refused.
+fn admitted(names: &[&str]) -> Option<std::collections::BTreeSet<&'static str>> {
+    let pins = names
+        .iter()
+        .map(|n| (n.to_string(), "0".repeat(64)))
+        .collect();
+    let checked = profile::admitted_names(&pins).ok()?;
+    Some(checked.iter().copied().collect())
+}
+
+#[test]
+fn the_earlier_seven_modules_are_admitted() {
+    assert_eq!(admitted(&SEVEN), Some(SEVEN.into()));
+}
+
+#[test]
+fn the_seven_modules_with_answer_status_are_admitted_and_all_checked() {
+    let eight = [&SEVEN[..], &[STATUS]].concat();
+    assert_eq!(admitted(&eight), Some(eight.iter().copied().collect()));
+}
+
+#[test]
+fn every_other_module_set_is_refused() {
+    let eight = [&SEVEN[..], &[STATUS]].concat();
+    // Seven plus a file that is unknown, or the new file under a wrong name.
+    for wrong in [
+        "web/deck/extra.mjs",
+        "web/deck/answer_status.mjs",
+        "web/deck/Answer-status.mjs",
+        "answer-status.mjs",
+        "./web/deck/answer-status.mjs",
+    ] {
+        assert_eq!(admitted(&[&SEVEN[..], &[wrong]].concat()), None, "{wrong}");
+        assert_eq!(admitted(&[&eight[..], &[wrong]].concat()), None, "{wrong}");
+    }
+    // One of the original files missing, with and without the new one, or replaced.
+    for missing in SEVEN {
+        let without = |set: &[&'static str]| -> Vec<&'static str> {
+            set.iter().copied().filter(|n| *n != missing).collect()
+        };
+        assert_eq!(admitted(&without(&SEVEN)), None, "{missing}");
+        assert_eq!(admitted(&without(&eight)), None, "{missing}");
+        let replaced = [&without(&eight)[..], &["web/deck/extra.mjs"]].concat();
+        assert_eq!(admitted(&replaced), None, "{missing}");
+    }
+    assert_eq!(admitted(&[]), None);
+}
+
 /// # arming: agent-invoked with the explicit disposable native/TLS fixture.
 /// This bypasses ONLY root deployment selection inside a test binary. The
 /// release command has no such override; it always checks root custody/code.

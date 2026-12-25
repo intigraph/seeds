@@ -10,7 +10,9 @@ use serde_json::Value;
 
 use crate::error::{Result, SdError};
 
-pub(super) const ASSETS: [&str; 7] = [
+/// Every module the verifier may load, entry point first. The last one is new:
+/// a profile pins either all of them or the earlier set without it.
+pub(super) const ASSETS: [&str; 8] = [
     "scripts/verify-seeds-answer.mjs",
     "scripts/admission/verify-seeds-answer.mjs",
     "web/deck/value.mjs",
@@ -18,7 +20,17 @@ pub(super) const ASSETS: [&str; 7] = [
     "web/deck/evidence.mjs",
     "web/deck/reader.mjs",
     "web/deck/settlement.mjs",
+    "web/deck/answer-status.mjs",
 ];
+static ADMITTED: [&[&str]; 2] = [ASSETS.split_at(7).0, &ASSETS];
+
+/// The one admitted set that these pins name exactly. Every name in it is hashed.
+pub(super) fn admitted_names(assets: &BTreeMap<String, String>) -> Result<&'static [&'static str]> {
+    ADMITTED
+        .into_iter()
+        .find(|set| set.len() == assets.len() && set.iter().all(|n| assets.contains_key(*n)))
+        .ok_or_else(refused)
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,11 +185,7 @@ impl Profile {
         {
             return Err(refused());
         }
-        if self.assets.len() != ASSETS.len() || ASSETS.iter().any(|p| !self.assets.contains_key(*p))
-        {
-            return Err(refused());
-        }
-        for name in ASSETS {
+        for &name in admitted_names(&self.assets)? {
             verify_artifact(
                 &Artifact {
                     path: self.code_root.join(name),

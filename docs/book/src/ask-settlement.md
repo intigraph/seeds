@@ -55,8 +55,8 @@ source change.
 The bounded request contains only `graph`, `ask`, `ask_revision`, `target`,
 `target_revision` and `receipt`. Unknown keys, including `verified`, refuse.
 Admission never accepts a caller-supplied Answer or verification DTO. The native
-process verifies hashes and ownership of the selected Node executable and seven
-Rikuy modules, then supplies intent and the selected reader profile over a
+process verifies hashes and ownership of the selected Node executable and the
+pinned Rikuy modules, then supplies intent and the selected reader profile over a
 private pipe. That read-only program fetches the actual native point receipt,
 registered request/answer facts, complete signed proposal, graph instances and
 both item bindings. Its output is private process evidence, not a public
@@ -71,13 +71,25 @@ The profile schema is `seeds-ask-native-port/v1`; an inert envelope is:
 
 An admitted envelope additionally pins endpoint, project graph, store identity,
 machine principal, custody directory/UID, dedicated writer credential file,
-code root, Node SHA-256, all seven asset SHA-256 values, reader identity/query
+code root, Node SHA-256, the SHA-256 of every Rikuy module (below), reader identity/query
 hashes/three registrations, and optional public CA artifact/hash. The loader
 requires a root-owned private profile and root-owned non-writable code and
 parent directories. The writer runs as the non-root custody UID. There is no
 default endpoint, ambient bearer fallback or development override. Machine
 configuration requiring a different session-signature policy refuses rather
 than bypassing that policy.
+
+The profile's `assets` must name exactly one of two closed sets of modules:
+
+- the seven modules `scripts/verify-seeds-answer.mjs`,
+  `scripts/admission/verify-seeds-answer.mjs`, and `value.mjs`, `model.mjs`,
+  `evidence.mjs`, `reader.mjs` and `settlement.mjs` in `web/deck/`; or
+- those seven and `web/deck/answer-status.mjs`, for a Rikuy source whose reader
+  imports it.
+
+Any other set refuses: a missing, renamed or additional name. Pin the set that
+belongs to the installed Rikuy source. Seeds does not read the modules' imports,
+so it cannot notice that a seven-module profile was given a newer reader.
 
 Before the one Seeds CAS, custody reserves a stable filename derived from the
 store identity and full intent. The directory must belong to the current

@@ -2915,7 +2915,7 @@ enum Reply {
     /// 200 without a change count, as an older server answers.
     NoCount,
     /// The proxy sends the request twice and passes on the second answer,
-    /// which counts 0 changes.
+    /// which counts 0 changes (or nothing, on an older server).
     Replayed,
     /// The write is done and the answer never arrives.
     Lost,
@@ -2998,7 +2998,8 @@ fn create_proxy(upstream: &str, graph: &str, fault: CreateFault) -> String {
                 .replace("mine", "them")
                 .replace("urn%3Aseeds%3Awrite%3A", "urn%3Aseeds%3Awrite%3Arival");
             assert_ne!(rival, body);
-            assert_eq!(forward(&rival).0, 200);
+            // 204 from a server that reports no count.
+            assert!((200..300).contains(&forward(&rival).0));
         }
         let (mut status, mut answer) = forward(&body);
         let mut extra = "";
@@ -3010,8 +3011,10 @@ fn create_proxy(upstream: &str, graph: &str, fault: CreateFault) -> String {
                 Reply::NoCount => answer.clear(),
                 Reply::Replayed => {
                     (status, answer) = forward(&body);
-                    let v: Value = serde_json::from_str(&answer).unwrap();
-                    assert_eq!(v["asserted"], 0, "a replay changes nothing: {answer}");
+                    if !answer.is_empty() {
+                        let v: Value = serde_json::from_str(&answer).unwrap();
+                        assert_eq!(v["asserted"], 0, "a replay changes nothing: {answer}");
+                    }
                 }
                 Reply::Lost => return None,
             }

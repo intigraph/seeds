@@ -1280,11 +1280,15 @@ fn reconnect_backoff_is_jittered_capped_and_resets_after_a_quiet_live_minute() {
 
 #[test]
 fn a_moved_source_is_rechecked_at_a_fixed_slow_interval_until_it_returns() {
+    use super::Moved;
     let mut live = super::Liveness::new();
     let mut now = 1_000;
-    // Moved on the open stream, then refused again on every recheck.
+    // Moved on the open stream, then refused again on every recheck. Halfway,
+    // the source starts to refuse the cursor for good.
     for round in 0..20 {
-        live.source_moved(now, 999, super::MOVED_RECHECK_MS);
+        let why = [Moved::Graphs, Moved::Boundary][round / 10];
+        let news = live.source_moved(why, now, 999, super::MOVED_RECHECK_MS);
+        assert_eq!(news, round % 10 == 0, "round {round}: logged once each");
         assert!(!live.connected() && !live.in_flight(now) && !live.on_demand_due(now));
         let wait = live.next_reconnect - now;
         assert!((30_000..60_000).contains(&wait), "round {round}: {wait}");
@@ -1299,6 +1303,41 @@ fn a_moved_source_is_rechecked_at_a_fixed_slow_interval_until_it_returns() {
     live.source_returned();
     live.disconnected(now, 0);
     assert_eq!(live.next_reconnect - now, super::RECONNECT_INITIAL_MS / 2);
+    assert!(live.source_moved(Moved::Boundary, now, 0, super::MOVED_RECHECK_MS));
+}
+
+#[test]
+fn only_a_refused_stream_request_with_409_and_the_exact_code_needs_a_new_copy() {
+    use super::Moved;
+    let error = |status: u16, body: &Value| {
+        let body = body.to_string();
+        ureq::Error::Status(
+            status,
+            ureq::Response::new(status, "Status", &body).unwrap(),
+        )
+    };
+    let coded = |code: Value| json!({"code": code, "error": "text"});
+    let exact = coded(json!("member_migration_boundary"));
+    let on_stream = |status, body: &Value| super::stream_refused_by(error(status, body));
+    assert_eq!(on_stream(409, &exact), Some(Moved::Boundary));
+    assert_eq!(super::moved_by(error(409, &exact)), None, "a challenge");
+    for status in [400, 403, 503] {
+        assert_eq!(on_stream(status, &exact), None, "{status}");
+    }
+    for body in [
+        coded(json!("Member_migration_boundary")),
+        coded(json!("member_migration_boundary ")),
+        coded(json!(["member_migration_boundary"])),
+        coded(Value::Null),
+        json!({"error": "member_migration_boundary"}),
+        json!("member_migration_boundary"),
+    ] {
+        assert_eq!(on_stream(409, &body), None, "{body}");
+    }
+    // Another code beside a named move is still that move.
+    let mut named = coded(json!("other"));
+    named["error"] = json!("a replication graph moved to another owner");
+    assert_eq!(on_stream(409, &named), Some(Moved::Graphs));
 }
 
 #[test]

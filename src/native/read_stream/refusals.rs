@@ -4,7 +4,7 @@ use super::refusal_reason;
 const LOG_EVERY_MS: u64 = 60_000;
 // Stable client reason codes and journal counter labels. Do not derive labels
 // from free text; new producer messages use read_refused until classified.
-const CODES: [&str; 8] = [
+const CODES: [&str; 9] = [
     "freshness_unknown",
     "proof_budget",
     "binding_mismatch",
@@ -13,12 +13,15 @@ const CODES: [&str; 8] = [
     "replica_unavailable",
     "read_refused",
     "source_moved",
+    "new_copy_needed",
 ];
 
 // Existing error producers return text. Keep classification here, before the
 // bounded wire/journal rendering, rather than using variable text as labels.
 fn classify(message: &str) -> usize {
-    if message.contains("the board source moved") {
+    if message.contains("a new copy is needed") {
+        8
+    } else if message.contains("the board source moved") {
         7
     } else if message.contains("replica bounded freshness is UNKNOWN") {
         0
@@ -122,6 +125,10 @@ mod tests {
             (
                 "the board source moved: the admitted source no longer owns these graphs",
                 "source_moved",
+            ),
+            (
+                crate::native::stream_projection::Moved::Boundary.message(),
+                "new_copy_needed",
             ),
         ] {
             assert_eq!(CODES[classify(message)], code);

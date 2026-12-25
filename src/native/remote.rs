@@ -65,6 +65,8 @@ mod message_listing;
 mod message_store_tests;
 #[cfg(test)]
 mod message_tests;
+#[cfg(test)]
+mod moved_resolver_tests;
 mod owner_query;
 #[cfg(test)]
 mod priority_tests;
@@ -723,9 +725,27 @@ fn status_error(what: &str, code: u16, body: &str) -> SdError {
     } else {
         ""
     };
+    let mut details = json!({"http_status": code});
+    if what == "/resolve" && code == 400 {
+        // Read before the message below cuts the body short.
+        let typed = serde_json::from_str::<Json>(body).unwrap_or_default();
+        if typed["code"] == GRAPH_MOVED_CODE {
+            details["code"] = json!(GRAPH_MOVED_CODE);
+        }
+    }
     let body: String = body.chars().take(500).collect();
     SdError::failed(format!("quipu {what} failed (HTTP {code}): {body}{hint}"))
-        .with_details(json!({"http_status": code}))
+        .with_details(details)
+}
+
+/// The `code` of quipu's typed refusal when a graph now lives in its own store.
+const GRAPH_MOVED_CODE: &str = "graph_moved";
+
+/// Whether `/resolve` refused because a graph moved ([`status_error`]).
+fn refused_moved_graph(e: &SdError) -> bool {
+    e.details
+        .as_ref()
+        .is_some_and(|d| d["code"] == GRAPH_MOVED_CODE)
 }
 
 /// The longest server reason sd repeats, in characters.
@@ -3791,16 +3811,25 @@ impl Backend for RemoteBackend {
         // Never an empty answer: the caller must say the check was partial.
         #[cfg(unix)]
         if self.graph_sets.is_some() {
-            return Ok(CreationResolution::NotQueried(
-                "not available with split stores",
-            ));
+            return Ok(CreationResolution::NotQueried {
+                why: "not available with split stores",
+                candidates: vec![],
+            });
         }
         let input = serde_json::json!({
             "name": title.trim(), "properties": {"description": description.unwrap_or("")},
             "threshold": crate::intake::THRESHOLD, "top_k": crate::intake::CANDIDATE_CAP
         });
-        let body = self.post("/resolve", "application/json", &input.to_string(), false)?;
-        super::intake::decode_resolution(&body).map(CreationResolution::Candidates)
+        match self.post("/resolve", "application/json", &input.to_string(), false) {
+            Ok(body) => super::intake::decode_resolution(&body, &self.graph),
+            // The refusal names one moved graph, not all of them, and nothing
+            // was searched: whichever it names, this board was not checked.
+            Err(e) if refused_moved_graph(&e) => Ok(CreationResolution::NotQueried {
+                why: super::intake::GRAPH_MOVED,
+                candidates: vec![],
+            }),
+            Err(e) => Err(e),
+        }
     }
 
     /// Semantic ranking over the operator directives only: asserted

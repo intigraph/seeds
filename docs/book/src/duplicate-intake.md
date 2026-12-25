@@ -99,7 +99,19 @@ canonical-name candidates are floored at 0.90, the same as local ones.
 ### Resolver not queried
 
 A client that works with [split stores](graph-set-client.md) does not ask the
-resolver at all. That is a state of its own, never an empty answer:
+resolver at all. A client that does ask can learn that the server no longer
+searches this board, because its graph moved to a store of its own:
+
+- the answer lists the board's graph in `search_scope.moved_graphs`; candidates
+  it found in other graphs still count; or
+- the server refuses with HTTP 400 and `"code": "graph_moved"`. It searched
+  nothing, so this counts whichever moved graph the refusal names.
+
+An answer that leaves out only other graphs is a full check of this board. One
+that says `"complete": false` without naming a graph is an invalid response.
+
+A resolver that did not cover the board is a state of its own, never an empty
+answer:
 
 - `sd create` creates, and warns `duplicate check UNKNOWN (resolver not
   queried: <reason>)`: the refusal gate compared only titles of active items.

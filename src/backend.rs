@@ -257,8 +257,14 @@ pub enum CreationResolution {
     NoResolver,
     /// The resolver answered in full; an empty list means nothing was found.
     Candidates(Vec<quipu::resolution::EntityCandidate>),
-    /// The backend has a resolver but did not ask it, for this short reason.
-    NotQueried(&'static str),
+    /// The resolver did not cover this board, for the short reason `why`: the
+    /// backend did not ask it, or the server left the board's graph out.
+    /// `candidates` is what it did find in other graphs; an empty list says
+    /// nothing about duplicates.
+    NotQueried {
+        why: &'static str,
+        candidates: Vec<quipu::resolution::EntityCandidate>,
+    },
 }
 
 /// Storage for one project.

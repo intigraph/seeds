@@ -221,15 +221,16 @@ pub(super) fn admit(
     };
     // In hint mode an unavailable resolver is UNKNOWN, never "no duplicates",
     // and the create proceeds with a warning (aegis-8dda.12); without hint
-    // mode (quick and bulk creates) it still refuses. A resolver the backend
-    // did not ask is UNKNOWN in both, and refuses only with `--strict`.
+    // mode (quick and bulk creates) it still refuses. A resolver that did not
+    // cover this board is UNKNOWN in both, and refuses only with `--strict`;
+    // what it found in other graphs still counts.
     let mut unknown = None;
     let remote = match resolution {
         Ok(CreationResolution::Candidates(remote)) => remote,
         Ok(CreationResolution::NoResolver) => vec![],
-        Ok(CreationResolution::NotQueried(why)) => {
+        Ok(CreationResolution::NotQueried { why, candidates }) => {
             unknown = Some(format!("{}: {why}", crate::intake::HINT_NOT_QUERIED));
-            vec![]
+            candidates
         }
         Err(e) if hint.is_some() => {
             unknown = Some(e.message);
@@ -583,14 +584,43 @@ pub(super) fn finish_directive_hint(b: &dyn Backend, pending: DirectiveHint) -> 
     crate::intake::directive_hint_lines(hints)
 }
 
+/// Why the server's resolver did not cover this board.
+pub(super) const GRAPH_MOVED: &str = "this board moved to its own store, which it does not search";
+
+/// The part of a `/resolve` answer that names what was not searched. A server
+/// without moved graphs sends neither key.
+#[derive(serde::Deserialize)]
+struct ResolveCoverage {
+    complete: Option<bool>,
+    #[serde(default)]
+    search_scope: ResolveScope,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct ResolveScope {
+    complete: Option<bool>,
+    #[serde(default)]
+    moved_graphs: Vec<String>,
+}
+
 /// Validate coverage before filtering global matches to active project seeds.
-pub(super) fn decode_resolution(body: &str) -> Result<Vec<quipu::resolution::EntityCandidate>> {
-    let result: quipu::resolution::ResolutionResult = serde_json::from_str(body).map_err(|e| {
+/// An answer that left `board` out is not a check of it; one that left only
+/// other graphs out is.
+pub(super) fn decode_resolution(body: &str, board: &str) -> Result<CreationResolution> {
+    let unreadable = |e: serde_json::Error| {
         SdError::refused(format!(
             "duplicate intake resolution UNKNOWN: {e}; no create sent"
         ))
-    })?;
-    if result.vector_scope.is_partial()
+    };
+    let result: quipu::resolution::ResolutionResult =
+        serde_json::from_str(body).map_err(unreadable)?;
+    let coverage: ResolveCoverage = serde_json::from_str(body).map_err(unreadable)?;
+    let moved = coverage.search_scope.moved_graphs;
+    // Incomplete without saying what is missing: the board may be.
+    let unexplained = moved.is_empty()
+        && (coverage.complete == Some(false) || coverage.search_scope.complete == Some(false));
+    if unexplained
+        || result.vector_scope.is_partial()
         || result.candidates.len() >= crate::intake::CANDIDATE_CAP
         || result.has_matches == result.candidates.is_empty()
         || result.candidates.iter().any(|c| {
@@ -604,7 +634,14 @@ pub(super) fn decode_resolution(body: &str) -> Result<Vec<quipu::resolution::Ent
             "duplicate intake resolution incomplete or invalid; no create sent",
         ));
     }
-    Ok(result.candidates)
+    Ok(if moved.iter().any(|graph| graph == board) {
+        CreationResolution::NotQueried {
+            why: GRAPH_MOVED,
+            candidates: result.candidates,
+        }
+    } else {
+        CreationResolution::Candidates(result.candidates)
+    })
 }
 
 #[cfg(test)]
@@ -645,15 +682,22 @@ mod tests {
     #[test]
     fn incomplete_or_invalid_remote_results_never_admit_creation() {
         let good = serde_json::json!({"has_matches":false,"candidates":[],"vector_scope":{"kind":"whole_store"}});
-        assert!(decode_resolution(&good.to_string()).unwrap().is_empty());
+        let board = "https://seeds.local/project/fixture";
+        assert!(matches!(
+            decode_resolution(&good.to_string(), board).unwrap(),
+            CreationResolution::Candidates(found) if found.is_empty()
+        ));
         for change in [
             serde_json::json!({"error":"unavailable"}),
             serde_json::json!({"has_matches":true,"candidates":[],"vector_scope":{"kind":"whole_store"}}),
             serde_json::json!({"has_matches":false,"candidates":[],"vector_scope":{"kind":"local_only","attached_layers":1}}),
+            // Incomplete, but not saying which graphs were left out.
+            serde_json::json!({"has_matches":false,"candidates":[],"vector_scope":{"kind":"whole_store"},"complete":false}),
+            serde_json::json!({"has_matches":false,"candidates":[],"vector_scope":{"kind":"whole_store"},"complete":false,"search_scope":{"complete":false,"moved_graphs":[]}}),
             serde_json::json!({"has_matches":true,"candidates":[{"iri":"https://seeds.local/item/test-1","score":1.01,"matched_on":"embedding"}],"vector_scope":{"kind":"whole_store"}}),
             serde_json::json!({"has_matches":true,"candidates": vec![serde_json::json!({"iri":"https://seeds.local/item/test-1","score":0.99,"matched_on":"embedding"}); crate::intake::CANDIDATE_CAP],"vector_scope":{"kind":"whole_store"}}),
         ] {
-            assert!(decode_resolution(&change.to_string()).is_err());
+            assert!(decode_resolution(&change.to_string(), board).is_err());
         }
     }
     struct Remote {
@@ -700,7 +744,10 @@ mod tests {
         ) -> Result<CreationResolution> {
             assert_eq!(description, Some("same underlying problem"));
             if self.not_queried {
-                return Ok(CreationResolution::NotQueried("fixture reason"));
+                return Ok(CreationResolution::NotQueried {
+                    why: "fixture reason",
+                    candidates: vec![],
+                });
             }
             if self.fail {
                 return Err(SdError::refused("resolver unavailable"));
@@ -720,6 +767,55 @@ mod tests {
                 },
             ]))
         }
+    }
+    /// A board whose resolver answers with this `/resolve` body.
+    struct Answering(QuipuBackend, String);
+    impl Backend for Answering {
+        fn ready_ids(&self, at: Option<u64>) -> Result<Vec<String>> {
+            self.0.ready_ids(at)
+        }
+        fn claims_of(&self, id: &str) -> Result<Vec<(u64, crate::backend::Claims)>> {
+            self.0.claims_of(id)
+        }
+        fn snapshot(&self, at: Option<u64>) -> Result<Snapshot> {
+            self.0.snapshot(at)
+        }
+        fn commit(&mut self, batch: &WriteBatch, ctx: &Ctx) -> Result<u64> {
+            self.0.commit(batch, ctx)
+        }
+        fn creation_resolution(&self, _: &str, _: Option<&str>) -> Result<CreationResolution> {
+            decode_resolution(&self.1, "https://seeds.local/project/fixture")
+        }
+    }
+    #[test]
+    fn candidates_of_an_answer_without_the_board_still_refuse_a_duplicate() {
+        let (b, ids) = board(&["Database connection pool exhaustion"]);
+        let answer = serde_json::json!({
+            "has_matches":true, "vector_scope":{"kind":"whole_store"},
+            "candidates":[{"iri":vocab::item_iri(&ids[0]),"score":0.96,"matched_on":"embedding:0.96"}],
+            "complete":false,
+            "search_scope":{"complete":false,"moved_graphs":["https://seeds.local/project/fixture"]},
+        });
+        let b = Answering(b, answer.to_string());
+        let mut req = CreateReq {
+            title: "Requests hang under load".into(),
+            ..Default::default()
+        };
+        let quick = check(&b, &mut req.clone(), &[], None).unwrap_err();
+        assert!(quick.message.contains(&ids[0]), "{}", quick.message);
+        let hinted = admit(&b, &mut req, &[], None, Some(&mode(&[], false))).unwrap_err();
+        assert!(hinted.message.contains(&ids[0]), "{}", hinted.message);
+        // Excused, it still leaves the check itself UNKNOWN.
+        let (_, unknown) = admit(
+            &b,
+            &mut req,
+            &ids,
+            Some("other cause"),
+            Some(&mode(&[], false)),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(crate::intake::not_queried(unknown.as_deref()));
     }
     #[test]
     fn semantic_candidate_refuses_even_when_title_is_different_and_failure_stays_unknown() {

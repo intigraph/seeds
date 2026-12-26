@@ -4904,7 +4904,10 @@ mod tests {
             ("/update", 401, REFUSED_INVALID),
             ("/update", 401, r#"{"message":"replay"}"#),
         ] {
-            assert_ne!(status_error(path, code, body).kind, ErrorKind::Indeterminate);
+            assert_ne!(
+                status_error(path, code, body).kind,
+                ErrorKind::Indeterminate
+            );
         }
     }
 

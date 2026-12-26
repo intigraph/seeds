@@ -9,10 +9,11 @@ use quipu::store::{Datum, Store};
 use quipu::types::{Op, Value};
 use seeds::backend::{Backend, Ctx, SeedQuery};
 use seeds::blockers::{self, Blocker, State};
-use seeds::engine::{self, CreateReq, Filter, HiddenKindReq, ReadyReq, UpdateReq};
+use seeds::engine::{self, CreateReq, Filter, HiddenKindReq, ListReq, ReadyReq, UpdateReq};
 use seeds::quipu_backend::{QuipuBackend, ReadPhase};
 use seeds::vocab::{self, term};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 
 const GRAPH: &str = "urn:test:one-scan";
 const FOREIGN: &str = "urn:test:foreign-work";
@@ -20,11 +21,15 @@ const FOREIGN_GRAPH: &str = "urn:test:foreign-project";
 
 thread_local! {
     static SCANS: Cell<usize> = const { Cell::new(0) };
+    static QUERIES: Cell<usize> = const { Cell::new(0) };
 }
 
 fn observe(phase: ReadPhase, begin: bool) {
     if begin && matches!(phase, ReadPhase::SelectionQuery) {
         SCANS.with(|n| n.set(n.get() + 1));
+    }
+    if begin && matches!(phase, ReadPhase::SelectionQuery | ReadPhase::WholeQuery) {
+        QUERIES.with(|n| n.set(n.get() + 1));
     }
 }
 
@@ -237,10 +242,10 @@ fn answer(b: &QuipuBackend, now: u32, req: &ReadyReq) -> String {
     let footer = HiddenKindReq::Ready(req.clone(), ctx(now).now);
     let hidden = engine::hidden_kind_count(b, &footer, None).unwrap();
     format!(
-        "{}\n{:?}\n{:?}\ntotal={} more={} partial={} hidden={hidden}",
+        "{}\n{}\n{:?}\ntotal={} more={} partial={} hidden={hidden}",
         seeds::output::page_text(&page, "ready"),
+        seeds::output::seeds_json(&page.issues),
         page.issues,
-        page.dependent_counts,
         page.total,
         page.has_more,
         page.directive_partial,
@@ -478,4 +483,91 @@ fn an_external_blocker_is_still_evaluated_on_every_ready() {
     assert!(ready_ids(&reader, 60).is_empty(), "before the memo syncs");
     reader.sync_read_memo().unwrap();
     assert!(ready_ids(&reader, 60).is_empty(), "after the memo syncs");
+}
+
+/// Ready items that others depend on, one per dependency type in turn.
+fn add_ready_with_dependents(b: &mut QuipuBackend, from: u32, count: u32) {
+    let kinds = ["blocks", "parent-child", "related", "discovered-from"];
+    for n in from..from + count {
+        let target = mk(b, n, task(&format!("target {n}")));
+        let source = mk(b, n, task(&format!("source {n}")));
+        let kind = kinds[n as usize % kinds.len()];
+        engine::dep_add(b, &ctx(n), &source, &target, kind).unwrap();
+    }
+}
+
+/// Queries one uncached `ready` sends, as text (with its footer) or as JSON.
+fn ready_queries(reader: &QuipuBackend, board: &Board, text: bool) -> (usize, usize) {
+    drop_memo(reader, board);
+    QUERIES.with(|n| n.set(0));
+    let req = ReadyReq::default();
+    let page = engine::ready(reader, &ctx(900), &req, None).unwrap();
+    if text {
+        let footer = HiddenKindReq::Ready(req, ctx(900).now);
+        engine::hidden_kind_count(reader, &footer, None).unwrap();
+    }
+    (QUERIES.with(Cell::get), page.issues.len())
+}
+
+#[test]
+fn the_queries_of_an_uncached_ready_do_not_grow_with_the_ready_items() {
+    let mut board = Board::new();
+    // Both board graphs exist from the start, so only the items grow.
+    mk(
+        &mut board.writer,
+        1,
+        CreateReq {
+            ephemeral: true,
+            ..task("side")
+        },
+    );
+    add_ready_with_dependents(&mut board.writer, 2, 4);
+    let reader = board.reader();
+    let small = [true, false].map(|text| ready_queries(&reader, &board, text));
+    add_ready_with_dependents(&mut board.writer, 6, 60);
+    let large = [true, false].map(|text| ready_queries(&reader, &board, text));
+    for ((few, before), (many, after)) in small.into_iter().zip(large) {
+        assert!(few > 0, "the observer counts queries");
+        assert!(after >= before + 60, "{before} -> {after} ready items");
+        assert_eq!(many, few, "{before} -> {after} ready items");
+    }
+}
+
+/// `list` still counts what `ready` leaves out, also from the same memo, and a
+/// `ready --json` row is the `list --json` row without that one key.
+#[test]
+fn only_list_prints_dependent_counts() {
+    let mut board = Board::new();
+    add_ready_with_dependents(&mut board.writer, 1, 12);
+    let reader = board.reader();
+    let all = ListReq {
+        limit: Some(0),
+        ..Default::default()
+    };
+    let list = |b: &QuipuBackend| {
+        let page = engine::list(b, &all, None).unwrap();
+        seeds::output::list_json(&page)
+    };
+    let expected = list(&board.uncached());
+    drop_memo(&reader, &board);
+    let page = engine::ready(&reader, &ctx(900), &ReadyReq::default(), None).unwrap();
+    assert!(page.dependent_counts.is_empty());
+    assert_eq!(list(&reader), expected, "list after ready");
+
+    let mut listed: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut counted = 0;
+    for row in expected["issues"].as_array().unwrap() {
+        let mut row = row.clone();
+        let count = row.as_object_mut().unwrap().remove("dependent_count");
+        counted += count.unwrap().as_u64().unwrap();
+        listed.insert(row["id"].as_str().unwrap().to_string(), row);
+    }
+    assert_eq!(counted, 12, "one dependent for each target");
+    let rows = seeds::output::seeds_json(&page.issues);
+    let rows = rows.as_array().unwrap();
+    // Three of the twelve sources wait on their target.
+    assert_eq!(rows.len(), 21);
+    for row in rows {
+        assert_eq!(row, &listed[row["id"].as_str().unwrap()]);
+    }
 }

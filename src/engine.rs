@@ -1309,6 +1309,8 @@ pub struct Page {
     pub has_more: bool,
     /// For each seed on the page, how many seeds declare any dependency on it
     /// (br's `dependent_count`: blocks, parent-child, related, discovered-from, in-haul).
+    /// Empty when they were not read: always on a [`ready`] page, and with
+    /// [`ListReq::skip_dependent_counts`].
     pub dependent_counts: BTreeMap<String, usize>,
     /// The directive tiebreak used label and parent evidence only, because
     /// typed operator Directive links were UNKNOWN. Ready only.
@@ -2949,19 +2951,9 @@ fn ready_inner(
             }
         });
     }
-    let limit = req.limit.unwrap_or(0);
-    let counts = if scoped {
-        b.dependent_counts(&page_ids(&seeds, 0, limit))?
-    } else {
-        None
-    };
-    if scoped && counts.is_none() {
-        with_dependents(b, &mut snap, &page_ids(&seeds, 0, limit))?;
-    }
-    let mut page = page(seeds, limit, &snap);
-    if let Some(counts) = counts {
-        page.dependent_counts = counts;
-    }
+    // `ready` prints no dependent counts, as text or JSON, and never sorts by
+    // them. Reading them cost a query for every few ready seeds.
+    let mut page = page_at_counted(seeds, 0, req.limit.unwrap_or(0), &snap, false);
     page.directive_partial = directive_partial;
     page.directive_typed_age_s = directive_typed_age_s;
     Ok(page)

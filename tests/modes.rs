@@ -3427,8 +3427,9 @@ actor_principal_mode="off"
     )
     .unwrap();
     let cwd = env.dir("work");
-    let graph = "urn:test:signed-replay";
     for marker in [Marker::Real, Marker::Absent, Marker::Fails] {
+        let graph = format!("urn:test:signed-replay:{marker:?}");
+        let graph = graph.as_str();
         let run = |args: &[&str]| {
             let fault = CreateFault {
                 reply: Reply::CheckAttestation,
@@ -3468,6 +3469,7 @@ actor_principal_mode="off"
                 Some(if marker == Marker::Real { 0 } else { 8 }),
                 "{args:?} {marker:?}: {err}"
             );
+            assert!(err.contains("replay"), "{err}");
             assert!(!err.contains("nothing was written"), "{err}");
             if marker != Marker::Real {
                 assert!(err.contains("UNKNOWN"), "{err}");
@@ -3478,7 +3480,7 @@ actor_principal_mode="off"
         let stored = titled(&url, graph, &title);
         assert_eq!(stored.len(), 1);
         let id = &stored[0].0;
-        run(&["update", id, "--notes", "changed"]);
+        run(&["update", id, "--priority", "1"]);
         run(&["comments", "add", id, "note"]);
     }
 }

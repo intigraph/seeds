@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.50.2] - 2026-12-26
+
+### Perf
+
+- *(ready)* Answer every ready selection from one board scan (#590) ([5ae7f22](https://github.com/scbrown/seeds/commit/5ae7f2232802be6dc95428327c2f6ed09087529f))
+- *(ready)* Stop counting dependents that ready never prints (#600) ([6df7f67](https://github.com/scbrown/seeds/commit/6df7f67b5074fc11c3c7a7c04ea8769ce08027ec))
+
 ## [0.50.1] - 2026-12-25
 
 ### Fixed

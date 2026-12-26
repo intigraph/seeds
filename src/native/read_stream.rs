@@ -1254,19 +1254,64 @@ fn head_request(c: &Config) -> Request {
     }
 }
 
-/// The live head as the serving reader proves it: one bounded query over the
-/// admitted socket, accepted only when the reply carries this exact binding
-/// and its end-to-end freshness fits the admitted bound.
-fn serving_head(c: &Config) -> Result<u64> {
+fn reader_socket(c: &Config) -> Result<UnixStream> {
     let meta = fs::symlink_metadata(&c.socket)
         .map_err(|_| unknown("live head: serving reader socket unavailable"))?;
     if !meta.file_type().is_socket() || meta.uid() != uid() || meta.mode() & 0o077 != 0 {
         return Err(unknown("socket is not private to its admitted UID"));
     }
-    let started = Instant::now();
-    let mut stream = UnixStream::connect(&c.socket)
+    let stream = UnixStream::connect(&c.socket)
         .map_err(|_| unknown("live head: serving reader socket unavailable"))?;
     timeout(&stream)?;
+    Ok(stream)
+}
+
+const STATUS: &str = "snapshot-status";
+
+fn status_binding(c: &Config) -> Value {
+    json!([c.store_id, c.log_epoch, c.scope_digest, c.policy_digest])
+}
+
+// Local diagnostics carry no facts or proof of freshness. Keep them available
+// while disconnected, without issuing a challenge or parking a read.
+fn status_reply(
+    c: &Config,
+    request: &Request,
+    refresh: &snapshot::Refresh,
+    head: Option<i64>,
+) -> Result<snapshot::Status> {
+    if request.version != 1
+        || request.primary_url != c.primary_url
+        || request.graph != c.graph
+        || request.principal != c.principal
+        || request.args != status_binding(c)
+    {
+        return Err(unknown("snapshot status binding mismatch"));
+    }
+    Ok(refresh.status(SystemTime::now(), head))
+}
+
+pub fn status(cfg: &Resolved, path: &Path) -> Result<Outcome> {
+    let c = Config::load(path, cfg)?;
+    let mut stream = reader_socket(&c)?;
+    let request = Request {
+        command: STATUS.into(),
+        args: status_binding(&c),
+        actor: STATUS.into(),
+        ..head_request(&c)
+    };
+    send(&mut stream, &request, MAX_REQUEST)?;
+    let reply: std::result::Result<snapshot::Status, String> = receive(&mut stream, MAX_REPLY)?;
+    let status = reply.map_err(|reason| relayed_refusal(&reason))?;
+    Ok(super::ok(true, json!(status), status.log(), vec![]))
+}
+
+/// The live head as the serving reader proves it: one bounded query over the
+/// admitted socket, accepted only when the reply carries this exact binding
+/// and its end-to-end freshness fits the admitted bound.
+fn serving_head(c: &Config) -> Result<u64> {
+    let started = Instant::now();
+    let mut stream = reader_socket(c)?;
     // The request names no park, so the reader may hold it for the default
     // one while it waits for a fresh proof.
     io(stream.set_read_timeout(Some(reply_timeout(super::config::DEFAULT_READ_PARK_MS))))?;
@@ -1614,14 +1659,15 @@ fn serve(cfg: &Resolved, c: &Config, recheck: u64, stopped: impl Fn() -> bool) -
         if now.saturating_sub(stats_at) >= STATS_EVERY_MS {
             stats_at = now;
             eprintln!("sd read-stream: {}", refusals.counters());
-            eprint!("{}", refusals.freshness.histograms());
+            let status = refresh.status(SystemTime::now(), board.applied_source_tx());
+            eprint!("{}{}", refusals.freshness.histograms(), status.metrics());
             eprintln!(
                 "sd read-stream: challenges scheduled={} on_demand={} parked_reads={} as_of_fallbacks={} (since start) {} {}",
                 live.scheduled_sent,
                 live.on_demand_sent,
                 parked_total,
                 query_scope::AS_OF_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed),
-                refresh.stats(SystemTime::now(), board.applied_source_tx()),
+                refresh.stats(&status),
                 memory_line(&fs::read_to_string("/proc/self/status").unwrap_or_default())
             );
             for line in pauses.report() {
@@ -1649,6 +1695,11 @@ fn serve(cfg: &Resolved, c: &Config, recheck: u64, stopped: impl Fn() -> bool) -
                             &Err::<Reply, _>(refusals.report(accepted, &e.message)),
                             MAX_REPLY,
                         );
+                    }
+                    Ok(request) if request.command == STATUS => {
+                        let result = status_reply(c, &request, &refresh, board.applied_source_tx())
+                            .map_err(|e| refusals.report(accepted, &e.message));
+                        let _ = send(&mut stream, &result, MAX_REPLY);
                     }
                     Ok(mut request) => {
                         if request.debug_phases {

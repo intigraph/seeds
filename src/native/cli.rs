@@ -156,6 +156,9 @@ pub enum Command {
         /// Validate the pinned input packet without network or socket activity
         #[arg(long)]
         check: bool,
+        /// Show the serving reader's restart image and write failures over local IPC
+        #[arg(long, conflicts_with_all = ["check", "write_snapshot", "check_snapshot"])]
+        status: bool,
         /// Replay the pinned cut once, write its restart image to this staged
         /// path (never the packet's active `snapshot`), verify it resumes, then
         /// exit: no network, socket, stream or credential read

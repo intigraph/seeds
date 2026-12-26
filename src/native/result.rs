@@ -86,7 +86,7 @@ pub(super) fn usage_failure(code: i32) -> Outcome {
     Outcome { code, stdout: json!({"schema":"tracker-result/v1", "ok":false,
         "operation_id":operation_id(), "operation":null, "tasks":[], "graph":null,
         "phase":"INPUT", "mutation_outcome":"NOT_WRITTEN", "exit_code":code, "recovery":null,
-        "data":null, "error":{"category":"VALIDATION","code":"USAGE","http_status":null,
+        "data":null, "error":{"category":"VALIDATION","code":"USAGE","reason":null,"http_status":null,
         "message":"Invalid command; arguments omitted"}, "reconcile":"Correct input; no automatic retry"}).to_string(),
         stderr:"sd: invalid command; see result envelope".into() }
 }
@@ -191,6 +191,15 @@ pub(super) fn capture(
         Err(_) => Value::Null,
     };
     let error = &value["error"].clone();
+    #[cfg(unix)]
+    let reason = match error["code"].as_str() {
+        Some("REFUSED") => error["message"]
+            .as_str()
+            .and_then(super::read_stream::result_reason),
+        _ => None,
+    };
+    #[cfg(not(unix))]
+    let reason: Option<&str> = None;
     let planned = match &cli.command {
         Command::Create(a) => a.dry_run,
         Command::Delete(a) => a.dry_run,
@@ -223,6 +232,7 @@ pub(super) fn capture(
         "error": if o.code == 0 { Value::Null } else { json!({
             "category": category(o.code, error),
             "code": error["code"].as_str().unwrap_or("UNKNOWN"),
+            "reason": reason,
             "http_status": error["details"]["http_status"],
             "message": "Operation failed; private diagnostics omitted"
         }) },
@@ -252,6 +262,43 @@ mod tests {
         assert!(cli.wants_json());
         assert_eq!(tasks(&cli.command), vec!["absent"]);
         assert_eq!(operation_id().unwrap().len(), 32);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn result_exposes_only_known_read_refusal_reasons() {
+        use crate::error::SdError;
+        let cli = Cli::try_parse_from(["sd", "--result-json", "list"]).unwrap();
+        for (message, expected) in [
+            (
+                "push read UNKNOWN [reason=proof_budget]: secret",
+                Some("proof_budget"),
+            ),
+            (
+                "push read UNKNOWN [reason=freshness_unknown]: secret",
+                Some("freshness_unknown"),
+            ),
+            (
+                "push read UNKNOWN [reason=private/path]: secret",
+                Some("other"),
+            ),
+            ("policy denied secret [reason=proof_budget]", None),
+        ] {
+            let out = capture(&cli, None, || {
+                super::super::error_outcome(true, &SdError::refused(message), vec![])
+            });
+            assert_eq!(out.code, 5);
+            assert_eq!(out.stderr, "sd: operation failed; see result envelope");
+            assert!(!out.stdout.contains("secret"));
+            assert!(!out.stdout.contains("private/path"));
+            let envelope: Value = serde_json::from_str(&out.stdout).unwrap();
+            assert_eq!(envelope["exit_code"], 5);
+            assert_eq!(envelope["error"].get("reason"), Some(&json!(expected)));
+            assert_eq!(envelope["error"]["category"], "POLICY");
+            assert_eq!(envelope["error"]["code"], "REFUSED");
+        }
+        let usage: Value = serde_json::from_str(&usage_failure(2).stdout).unwrap();
+        assert_eq!(usage["error"].get("reason"), Some(&Value::Null));
     }
 
     #[test]

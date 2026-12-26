@@ -262,6 +262,8 @@ show, update, close, delete and comments; other commands may report none.
 
 Errors distinguish AUTH, POLICY, TIMEOUT, TRANSPORT, VALIDATION, MISSING_INPUT,
 NOT_FOUND, CONFLICT, MALFORMED_RESPONSE, PARTIAL, CONFIG, INDETERMINATE and UNKNOWN.
+On failure, `error.reason` is the fixed read refusal code (such as `proof_budget`
+or `freshness_unknown`), `other` for an unrecognized code, or null without a tagged read refusal.
 Known HTTP status is retained. Failure envelopes omit raw server bodies, private
 arguments and credentials. Ordinary human diagnostics remain in legacy mode.
 

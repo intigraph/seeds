@@ -33,6 +33,7 @@ mod pauses;
 mod query_scope;
 mod query_terms;
 mod refusals;
+pub(super) use refusals::result_reason;
 mod snapshot;
 mod spans;
 mod starting;

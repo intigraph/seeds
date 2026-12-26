@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.51.0] - 2026-12-26
+
+### Added
+
+- *(reader)* Report saved snapshot progress and failed writes (#605) ([2bdd51d](https://github.com/scbrown/seeds/commit/2bdd51d9cbdddc12820d85d3f3218ca6ad4ba932))
+
 ## [0.50.3] - 2026-12-26
 
 ### Fixed

@@ -1,0 +1,143 @@
+# Throwaway: compares the ready scan before and after. Never merge this.
+name: measure
+on:
+  pull_request:
+concurrency:
+  group: measure-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  OLD: 4e2cae58a5cd84260840dd22a50d5cb95f863937
+  NEW: bc1bed720825de704eba7cbc0f82f879c2564885
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      # One target directory: both builds link the same dependency objects.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.OLD }}', path: old, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.NEW }}', path: new, persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: old -> ../target
+          cache-on-failure: true
+      - name: Build both, release, same settings
+        run: |
+          set -euo pipefail
+          rustc -Vv; nproc; grep -m1 'model name' /proc/cpuinfo
+          diff old/Cargo.lock new/Cargo.lock && diff old/Cargo.toml new/Cargo.toml
+          mkdir -p out
+          cp new/tests/ready_one_scan.rs old/tests/ready_one_scan.rs
+          for side in old new; do
+            cp measure/*.rs "$side/tests/"
+            (cd "$side" && cargo test --locked --release --no-run --message-format=json-render-diagnostics \
+              --test ready_one_scan --test ready_cpu_bench --test ready_fuzz --test ready_mem) > "out/$side.json"
+            for t in ready_one_scan ready_cpu_bench ready_fuzz ready_mem; do
+              exe=$(jq -r --arg t "$t" 'select(.reason=="compiler-artifact" and .target.name==$t and .executable!=null) | .executable' "out/$side.json")
+              test -x "$exe" && cp "$exe" "out/$side-$t"
+            done
+          done
+          ls -l out
+      - name: Scan tests on the new code
+        if: ${{ !cancelled() }}
+        run: out/new-ready_one_scan --test-threads=1
+      - name: Scan tests on the old code (failures expected)
+        if: ${{ !cancelled() }}
+        run: |
+          test -x out/old-ready_one_scan
+          if out/old-ready_one_scan --test-threads=1; then echo "OLD CODE PASSES ALL"; else echo "OLD CODE FAILS SOME, see above"; fi
+      - name: Random commits, also inside a read, memo against no memo
+        if: ${{ !cancelled() }}
+        run: |
+          for side in old new; do
+            echo "== $side"
+            FUZZ_SEEDS=10 "out/$side-ready_fuzz" --nocapture random_commits || echo "FUZZ FAILED $side" | tee -a out/fail
+          done
+          test ! -e out/fail
+      - name: Random commits, old output against new output
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          for side in old new; do
+            FUZZ_QUIET=1 FUZZ_SEEDS=10 "out/$side-ready_fuzz" --nocapture random_commits | tee "out/$side.quiet"
+          done
+          for side in old new; do grep -o 'FUZZ quiet=true .*' "out/$side.quiet" > "out/$side.digest"; done
+          diff out/old.digest out/new.digest && echo "SAME DIGEST"
+      - name: Synthetic board
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          BENCH_DB="$PWD/out/board.db" BENCH_ITEMS=6000 out/old-ready_cpu_bench --ignored --nocapture --exact build
+          python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute('pragma wal_checkpoint(truncate)').fetchall())" out/board.db
+          ls -l out/board.db*
+      - name: Same answers on the big board
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          for side in old new; do
+            BENCH_DB="$PWD/out/board.db" "out/$side-ready_cpu_bench" --ignored --nocapture --exact parity | tee "out/$side.parity"
+          done
+          for side in old new; do grep -o 'PARITY .*' "out/$side.parity" > "out/$side.answers"; done
+          wc -l out/old.answers
+          diff out/old.answers out/new.answers && echo "SAME ANSWERS"
+      - name: CPU time, alternating
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          export BENCH_DB="$PWD/out/board.db" BENCH_RUNS=3
+          for round in $(seq 1 12); do
+            if (( round % 2 )); then order="old new"; else order="new old"; fi
+            for side in $order; do
+              "out/$side-ready_cpu_bench" --ignored --nocapture --exact bench | sed -nE "s/^(test bench \.\.\. )?(RUN|WARMUP) /$side \2 /p" >> out/runs.txt
+            done
+          done
+          cat out/runs.txt
+          python3 measure/summary.py out/runs.txt | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Memory
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          for round in 1 2 3; do
+            for side in old new; do
+              cp out/board.db "out/mem.db"; rm -f out/mem.db-*
+              echo "== $side"
+              BENCH_DB="$PWD/out/mem.db" "out/$side-ready_mem" --ignored --nocapture --exact held | grep MEM
+              BENCH_DB="$PWD/out/board.db" BENCH_RUNS=1 /usr/bin/time -f "$side bench max_rss_kb=%M" "out/$side-ready_cpu_bench" --ignored --exact bench > /dev/null
+            done
+          done
+
+  merged:
+    name: The change on today's main
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: main, path: merged, fetch-depth: 0, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { path: harness, persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: merged
+          cache-on-failure: true
+      - name: Merge and run every test
+        working-directory: merged
+        run: |
+          set -euo pipefail
+          git log --oneline -1
+          git -c user.name=x -c user.email=x@example.invalid merge --no-edit "$NEW"
+          cp ../harness/measure/ready_fuzz.rs tests/
+          cargo test --locked

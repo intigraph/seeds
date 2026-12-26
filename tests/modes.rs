@@ -3433,7 +3433,7 @@ actor_principal_mode="off"
         let run = |args: &[&str]| {
             let fault = CreateFault {
                 reply: Reply::CheckAttestation,
-                edited: false,
+                edited: args[0] == "update",
                 rival: false,
                 marker: Marker::Real,
             };
@@ -3443,7 +3443,7 @@ actor_principal_mode="off"
                 graph,
                 CreateFault {
                     reply: Reply::SignedReplay,
-                    edited: args[0] == "update",
+                    edited: false,
                     marker,
                     ..fault
                 },

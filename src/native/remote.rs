@@ -4893,6 +4893,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_structured_replay_refusal_leaves_the_update_in_doubt() {
+        let replay = r#"{"reason":"attestation_refused","verdict":"replay"}"#;
+        let error = status_error("/update", 401, replay);
+        assert_eq!(error.kind, ErrorKind::Indeterminate);
+        assert!(!error.message.contains("nothing was written"));
+        for (path, code, body) in [
+            ("/query", 401, replay),
+            ("/update", 403, replay),
+            ("/update", 401, REFUSED_INVALID),
+            ("/update", 401, r#"{"message":"replay"}"#),
+        ] {
+            assert_ne!(status_error(path, code, body).kind, ErrorKind::Indeterminate);
+        }
+    }
+
+    #[test]
     fn a_refused_signed_write_says_why() {
         // aegis-wn3: only "(invalid)" was printed. The reason that named the
         // #687 check was in the body and sd dropped it.

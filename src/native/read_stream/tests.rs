@@ -4422,16 +4422,16 @@ impl WriteRun {
     }
 }
 
-/// Image writes beside a board that commits `every_ms` (0: every pass), with
+/// Image writes beside a board that commits `every_ms` (0: scripted), with
 /// a challenge every scheduled interval and a read every 25 ms, run like
 /// the serving loop. Returns how many of `attempts` writes succeeded. Each
 /// written image must hold a transaction the board had while it was written;
-/// the last one is resumed and must catch up with the source. Each backup
-/// step takes at least `step_ms` (the copy only).
+/// the last one is resumed and must catch up with the source. Scripted runs
+/// commit once to start each write and `during` times while it is in flight.
 fn image_writes_beside_commits(
     mib: usize,
     every_ms: u64,
-    step_ms: u64,
+    during: usize,
     attempts: usize,
     writes: Writes,
 ) -> WriteRun {
@@ -4472,18 +4472,28 @@ fn image_writes_beside_commits(
             }
             _ => snapshot::Refresh::new(snapshot::Origin::Bootstrap),
         };
-        if step_ms > 0 {
-            refresh.step_hook = Some(Box::new(move |_| {
-                thread::sleep(Duration::from_millis(step_ms));
-            }));
-        }
-        refresh
+        let steps =
+            (writes == Writes::Copy && during > 0).then(|| pause_steps(&mut refresh, during));
+        (refresh, steps)
     };
-    let mut refresh = fresh(&follower, &f.board);
+    let (mut refresh, mut steps) = fresh(&follower, &f.board);
+    let mut remaining = 0;
     let started = Instant::now();
     while done < attempts {
         let now = clock();
-        if now >= next_commit {
+        // An unbounded commit per pass makes the next refresh chase a
+        // scheduler-dependent backlog, which can outgrow the restart poll.
+        let commit = if every_ms == 0 {
+            writing.is_none() || remaining > 0
+        } else {
+            now >= next_commit
+        };
+        if commit {
+            if remaining > 0 {
+                if let Some((waiting, _)) = &steps {
+                    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }
             run.commits += 1;
             engine::update(
                 &mut f.source,
@@ -4495,11 +4505,7 @@ fn image_writes_beside_commits(
                 },
             )
             .unwrap();
-            next_commit = if every_ms == 0 {
-                now
-            } else {
-                next_commit + every_ms
-            };
+            next_commit += every_ms;
         }
         if now >= next_challenge && pending.is_none() {
             nonce += 1;
@@ -4516,7 +4522,16 @@ fn image_writes_beside_commits(
             f.board.apply_frame(frame.event, &frame.data, now).unwrap();
             refresh.applied();
         }
-        served.pump(&f);
+        if remaining > 0 {
+            if let Some((_, resume)) = &steps {
+                resume.send(()).unwrap();
+            }
+            remaining -= 1;
+        }
+        // Keep the refresh open across the same commits as the copy.
+        if remaining == 0 {
+            served.pump(&f);
+        }
         if now >= next_read {
             next_read = now + 25;
             let read = Instant::now();
@@ -4538,6 +4553,7 @@ fn image_writes_beside_commits(
             match snapshot::refresh_if_due(&f.board, &path, &mut refresh, now) {
                 None if writing.is_none() && refresh.writing() => {
                     resident_at_start = resident_bytes().unwrap_or(0);
+                    remaining = during;
                     writing = Some((f.board.applied_source_tx().unwrap(), Instant::now()));
                 }
                 None => {}
@@ -4550,7 +4566,7 @@ fn image_writes_beside_commits(
                         let tx = snapshot::image_tx(&path).unwrap();
                         assert!(from <= tx && tx <= f.board.applied_source_tx().unwrap());
                     }
-                    refresh = fresh(&follower, &f.board);
+                    (refresh, steps) = fresh(&follower, &f.board);
                 }
             }
         }
@@ -4614,12 +4630,11 @@ fn image_writes_beside_commits(
 /// commits all the time every refresh is written and the copy is not.
 #[test]
 fn snapshot_writes_on_a_busy_board() {
-    assert_eq!(
-        image_writes_beside_commits(4, 0, 50, 10, Writes::Refresh).written,
-        10
-    );
-    // Each copy step takes 50 ms, so a copy spans several commits.
-    assert!(image_writes_beside_commits(4, 0, 50, 10, Writes::Copy).written < 9);
+    // Three intervening commits exhaust the copy's restart budget.
+    let refreshed = image_writes_beside_commits(4, 0, 3, 10, Writes::Refresh);
+    let copied = image_writes_beside_commits(4, 0, 3, 10, Writes::Copy);
+    assert_eq!((refreshed.commits, refreshed.written), (40, 10));
+    assert_eq!((copied.commits, copied.written), (40, 0));
 }
 
 /// The same at 15 and 60 commits a minute on a board of real size, against

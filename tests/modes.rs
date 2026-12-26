@@ -2917,6 +2917,8 @@ enum Reply {
     /// The proxy sends the request twice and passes on the second answer,
     /// which counts 0 changes (or nothing, on an older server).
     Replayed,
+    SignedReplay,
+    CheckAttestation,
     /// The write is done and the answer never arrives.
     Lost,
 }
@@ -2933,6 +2935,7 @@ enum Marker {
     Partial,
     /// No rows, from a read copy.
     StaleCopy,
+    Absent,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2947,12 +2950,18 @@ struct CreateFault {
 
 /// A proxy that puts `fault` on the first `/update` and on every read of a
 /// write marker, and forwards everything else as it is.
-fn create_proxy(upstream: &str, graph: &str, fault: CreateFault) -> String {
+fn create_proxy(
+    upstream: &str,
+    graph: &str,
+    fault: CreateFault,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let (upstream, graph) = (upstream.to_string(), graph.to_string());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let updates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = updates.clone();
+    let seen = std::sync::Mutex::new(None);
     let handle = move |stream: std::net::TcpStream| -> Option<()> {
         let mut reader = BufReader::new(stream);
         let mut first = String::new();
@@ -2975,6 +2984,26 @@ fn create_proxy(upstream: &str, graph: &str, fault: CreateFault) -> String {
         let mut data = vec![0; length];
         reader.read_exact(&mut data).ok()?;
         let body = String::from_utf8(data).ok()?;
+        let faulty =
+            path == "/update" && updates.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        // Stand in for the attestation layer in front of the unsigned test store.
+        if fault.reply == Reply::CheckAttestation {
+            if path == "/update" {
+                let (_, signature) = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(seeds::native::attest::HEADER))
+                    .expect("signed update");
+                let mut seen = seen.lock().unwrap();
+                let signed = (signature.clone(), body.clone());
+                if let Some(first) = &*seen {
+                    assert_eq!(first, &signed);
+                    let replay = r#"{"reason":"attestation_refused","verdict":"replay"}"#;
+                    return write!(reader.get_mut(), "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{replay}", replay.len()).ok();
+                }
+                *seen = Some(signed);
+            }
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case(seeds::native::attest::HEADER));
+        }
         let forward = |body: &str| {
             let mut request = ureq::request(method, &format!("{upstream}{path}"));
             for (key, value) in &headers {
@@ -2990,8 +3019,6 @@ fn create_proxy(upstream: &str, graph: &str, fault: CreateFault) -> String {
                 Err(e) => panic!("forwarding failed: {e}"),
             }
         };
-        let faulty =
-            path == "/update" && updates.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
         if faulty && fault.rival {
             // The same write by somebody else: another text, another marker.
             let rival = body
@@ -3016,6 +3043,12 @@ fn create_proxy(upstream: &str, graph: &str, fault: CreateFault) -> String {
                         assert_eq!(v["asserted"], 0, "a replay changes nothing: {answer}");
                     }
                 }
+                Reply::CheckAttestation => {}
+                Reply::SignedReplay => {
+                    assert!((200..300).contains(&status), "{answer}");
+                    (status, answer) = forward(&body);
+                    assert_eq!(status, 401, "{answer}");
+                }
                 Reply::Lost => return None,
             }
         }
@@ -3034,9 +3067,11 @@ fn create_proxy(upstream: &str, graph: &str, fault: CreateFault) -> String {
                     }
                     answer = v.to_string();
                 }
-                Marker::StaleCopy => {
+                Marker::Absent | Marker::StaleCopy => {
                     answer = r#"{"head":{"vars":["s","p","o"]},"results":{"bindings":[]}}"#.into();
-                    extra = "X-Quipu-Replica-Lag-Tx: 1\r\n";
+                    if fault.marker == Marker::StaleCopy {
+                        extra = "X-Quipu-Replica-Lag-Tx: 1\r\n";
+                    }
                 }
             }
         }
@@ -3054,7 +3089,7 @@ fn create_proxy(upstream: &str, graph: &str, fault: CreateFault) -> String {
             std::thread::spawn(move || handle(stream));
         }
     });
-    base
+    (base, count)
 }
 
 fn connect(url: &str, graph: &str) -> seeds::native::remote::RemoteBackend {
@@ -3171,7 +3206,7 @@ fn create_through(
             ("SEEDS_AGENT_NAME", agent),
         ]
     };
-    let proxy = create_proxy(url, &graph, fault);
+    let (proxy, _) = create_proxy(url, &graph, fault);
     let out = env.sd(&cwd, &args, &remote(proxy.as_str()));
     if verb == "keyed" && !fault.rival {
         // The same key again, without a fault, is the same seed.
@@ -3368,5 +3403,84 @@ fn identical_comments_at_the_same_moment_are_all_stored() {
         let list = env.ok(&cwd, &["comments", "list", id, "--json"], &remote);
         let list: Value = serde_json::from_str(&list).unwrap();
         assert_eq!(list.as_array().unwrap().len(), stored, "{n} at once");
+    }
+}
+
+#[test]
+fn signed_replay_requires_the_operations_own_marker() {
+    let mut env = Env::new("signed-replay");
+    let Some(url) = env.start_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER for signed replay");
+        return;
+    };
+    let config = env.dir("home/.config/seeds");
+    seeds::native::attest::generate(&config.join("key")).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        r#"[quipu]
+signing_key_file="key"
+signing_session="fixture"
+signing_introducer="reviewer"
+signing_version="v1-legacy"
+actor_principal_mode="off"
+"#,
+    )
+    .unwrap();
+    let cwd = env.dir("work");
+    for marker in [Marker::Real, Marker::Absent, Marker::Fails] {
+        let graph = format!("urn:test:signed-replay:{marker:?}");
+        let graph = graph.as_str();
+        let run = |args: &[&str]| {
+            let fault = CreateFault {
+                reply: Reply::CheckAttestation,
+                edited: args[0] == "update",
+                rival: false,
+                marker: Marker::Real,
+            };
+            let (guard, forwarded) = create_proxy(&url, graph, fault);
+            let (proxy, attempts) = create_proxy(
+                &guard,
+                graph,
+                CreateFault {
+                    reply: Reply::SignedReplay,
+                    edited: false,
+                    marker,
+                    ..fault
+                },
+            );
+            let out = env.sd(
+                &cwd,
+                args,
+                &[("SEEDS_QUIPU_URL", &proxy), ("SEEDS_GRAPH", graph)],
+            );
+            assert_eq!(
+                attempts.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{out:?}"
+            );
+            assert_eq!(
+                forwarded.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "{out:?}"
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(if marker == Marker::Real { 0 } else { 8 }),
+                "{args:?} {marker:?}: {err}"
+            );
+            assert!(err.contains("replay"), "{err}");
+            assert!(!err.contains("nothing was written"), "{err}");
+            if marker != Marker::Real {
+                assert!(err.contains("UNKNOWN"), "{err}");
+            }
+        };
+        let title = format!("mine {marker:?}");
+        run(&["create", &title, "--silent"]);
+        let stored = titled(&url, graph, &title);
+        assert_eq!(stored.len(), 1);
+        let id = &stored[0].0;
+        run(&["update", id, "--priority", "1"]);
+        run(&["comments", "add", id, "note"]);
     }
 }

@@ -7,8 +7,9 @@
 //! behind that cost in the socket backlog.
 //!
 //! The memo holds store-level answers only (an entity's current facts, a
-//! current-state query's rows, a status selection), never an engine result,
-//! so nothing time-dependent (deferral expiry, due dates) is cached. It is
+//! current-state query's rows, a status selection, one decoded status index per
+//! board graph), never an engine result, so nothing time-dependent (deferral
+//! expiry, due dates) is cached. It is
 //! keyed by the store's transaction head. Replica frames without a commit
 //! preserve it. General mutable store access still clears it immediately.
 use std::collections::{BTreeSet, HashMap};
@@ -16,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use quipu::sparql::QueryResult;
 
+use super::status_defaults::StatusIndex;
 use crate::model::Fact;
 
 /// Entries the memo holds. A full memo stops taking new answers (they are still
@@ -30,11 +32,16 @@ pub(super) struct Memo {
     facts: HashMap<(i64, String), Option<Arc<Vec<Fact>>>>,
     rows: HashMap<String, Arc<QueryResult>>,
     status: HashMap<(String, String), Arc<BTreeSet<String>>>,
+    index: HashMap<String, Arc<StatusIndex>>,
 }
 
 impl Memo {
     fn len(&self) -> usize {
-        self.facts.len() + self.rows.len() + self.status.len() + usize::from(self.ready.is_some())
+        self.facts.len()
+            + self.rows.len()
+            + self.status.len()
+            + self.index.len()
+            + usize::from(self.ready.is_some())
     }
 
     fn has_room(&self) -> bool {
@@ -90,6 +97,24 @@ impl Memo {
     pub(super) fn status(&self, key: &(String, String)) -> Option<Arc<BTreeSet<String>>> {
         self.head?;
         self.status.get(key).cloned()
+    }
+
+    /// The head the held status indexes were read at; `None` while a ready read
+    /// has not scanned the board yet, so other reads keep their own plan.
+    pub(super) fn index_head(&self) -> Option<i64> {
+        self.head.filter(|_| !self.index.is_empty())
+    }
+
+    pub(super) fn index(&self, graph: &str) -> Option<Arc<StatusIndex>> {
+        self.head?;
+        self.index.get(graph).cloned()
+    }
+
+    /// Take an index read at `head`, and only at this memo's own head.
+    pub(super) fn put_index(&mut self, head: i64, graph: &str, index: Arc<StatusIndex>) {
+        if self.head == Some(head) && self.has_room() {
+            self.index.insert(graph.to_string(), index);
+        }
     }
 
     pub(super) fn put_status(&mut self, key: (String, String), subjects: Arc<BTreeSet<String>>) {

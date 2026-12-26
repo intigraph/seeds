@@ -135,10 +135,34 @@ Each completed image contains the facts and cursor of one committed state.
 The image format does not change. A failed attempt logs `snapshot not
 written`, removes its own temporary file and keeps the previous image.
 
-The periodic statistics report `snapshot_age_s` since the image was modified
-and `snapshot_age_tx` behind the reader's applied source transaction.
-Unavailable ages show `UNKNOWN`. The counters `snapshot_attempts` and
-`snapshot_restart_limits` cover the current reader process.
+Run `sd read-stream --config reader.json --status` for the local reader's
+snapshot diagnostics as JSON. This uses the private socket even while
+disconnected. It gives no assurance of freshness against the server.
+The ten-minute log and Prometheus text output report the same sample.
+Each gauge name is the field below prefixed with `seeds_push_read_`.
+
+| Field | Meaning |
+|---|---|
+| `snapshot_age_tx` | Last transaction applied locally minus the saved image's source transaction. **Watch this for restart replay cost.** |
+| `snapshot_source_tx` | Source transaction committed in the saved image. |
+| `snapshot_age_s` | Seconds since the saved file's last modification. A recent partial refresh can still leave many transactions to replay. |
+| `snapshot_last_success_seconds` | Unix time in seconds of the last successful image write, taken from that file's modification time. |
+| `snapshot_failed_writes` | Failed attempts since the last successful write, or since startup before the first image. |
+
+A missing or unrecognized image gives unknown ages, transaction and write
+time (`null` in JSON, `UNKNOWN` in the log, `NaN` in gauges). A saved cursor
+ahead of the local reader also gives unknown lag. The reader recovers the
+cursor and time on restart. It saves the failure count in the image's
+`user.seeds.snapshot_failed_writes` extended attribute. Where attributes
+cannot be saved or are stripped during copying, the count starts over on
+restart. The log counters `snapshot_attempts` and `snapshot_restart_limits`
+cover the current process.
+
+For example, alert when `seeds_push_read_snapshot_age_tx > 50000` holds
+for two hours, choosing the threshold from the replay budget. Also alert
+when `time() - seeds_push_read_snapshot_last_success_seconds > 10800`
+on an active reader. An idle reader can legitimately skip writes. Monitor
+missing or NaN samples separately because threshold comparisons miss them.
 
 Shutdown cancels the worker without joining it. Ending the lineage cancels
 publication and removes the previous image too.

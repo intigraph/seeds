@@ -2739,6 +2739,7 @@ dependencies = [
  "ureq",
  "url",
  "wasm-bindgen-test",
+ "xattr",
  "yaml-rust2",
 ]
 

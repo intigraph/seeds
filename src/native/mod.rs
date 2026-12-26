@@ -1431,11 +1431,15 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
     if let Command::ReadStream {
         config,
         check,
+        status,
         write_snapshot,
         check_snapshot,
         max_lag_tx,
     } = &cli.command
     {
+        if *status {
+            return read_stream::status(cfg, config);
+        }
         if let (Some(staged), Some(max_lag_tx)) = (check_snapshot, max_lag_tx) {
             return read_stream::check_snapshot(cfg, config, staged, *max_lag_tx);
         }

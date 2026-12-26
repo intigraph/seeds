@@ -706,7 +706,7 @@ fn status_error(what: &str, code: u16, body: &str) -> SdError {
             "revoked" | "expired" => {
                 " This key's binding is no longer valid: `sd key init` a new key and register it."
             }
-            "replay" => " The server had already seen this request's nonce; nothing was written.",
+            "replay" => " The server had already seen this request's nonce.",
             "scope" => {
                 " The key is registered for trusting shares only, not for writing: have your \
                  introducer run `quipu attest allow-write <session>` on the quipu host."
@@ -719,6 +719,13 @@ fn status_error(what: &str, code: u16, body: &str) -> SdError {
         // The server says WHICH check refused; the verdict alone does not
         // (aegis-wn3: "invalid" hid the #687 declared-identity check).
         let reason = reason.map(|r| format!(": {r}")).unwrap_or_default();
+        if what == "/update" && verdict == "replay" {
+            return SdError::new(
+                ErrorKind::Indeterminate,
+                "quipu /update refused a replay (HTTP 401). The first copy may have landed.",
+            )
+            .with_details(json!({"http_status": code}));
+        }
         return SdError::failed(format!(
             "quipu {what}: signed write refused ({verdict}){reason}.{hint}"
         ))
@@ -1342,8 +1349,8 @@ impl RemoteBackend {
 
     /// POST, and say whether a failure leaves the outcome UNKNOWN: a
     /// transport error (the request may have reached the server) or a 5xx
-    /// (the server or a proxy failed, possibly after the write). A 4xx is a
-    /// definite refusal.
+    /// (the server or a proxy failed, possibly after the write), or a replay
+    /// refusal that tells us nothing about the first copy.
     fn send(
         &self,
         path: &str,
@@ -1546,10 +1553,10 @@ impl RemoteBackend {
             }
             // A write is never replayed blindly; a 429 stays a definite
             // refusal carrying its status (status_error's details).
-            Err(ureq::Error::Status(code, r)) => Err((
-                code >= 500,
-                status_error(path, code, &r.into_string().unwrap_or_default()),
-            )),
+            Err(ureq::Error::Status(code, r)) => {
+                let error = status_error(path, code, &r.into_string().unwrap_or_default());
+                Err((code >= 500 || error.kind == ErrorKind::Indeterminate, error))
+            }
         }
     }
 
@@ -4529,9 +4536,17 @@ impl RemoteBackend {
                 "item_ids": written, "outcome": "UNKNOWN",
             }))
         };
+        let replay = matches!(&sent, Err(e) if e.kind == ErrorKind::Indeterminate);
+        let failure_reason = |e: &SdError| {
+            if replay {
+                "the server refused a replay".to_owned()
+            } else {
+                format!("the server's response was lost ({})", e.message)
+            }
+        };
         let unread = |read: SdError| {
             let reason = match &sent {
-                Err(e) => format!("the server's response was lost ({}) and ", e.message),
+                Err(e) => format!("{} and ", failure_reason(e)),
                 Ok(_) => String::new(),
             };
             let failure = if read.kind == ErrorKind::Busy {
@@ -4553,8 +4568,11 @@ impl RemoteBackend {
             self.ephemeral_seen.set(true);
         }
         let report = sent.as_ref().ok().and_then(|body| update_report(body));
-        if batch.seeds.iter().any(|w| w.expected_revision.is_none())
-            && report.is_none_or(|(changed, _)| changed == 0)
+        // A replay refusal concerns only the second copy. For every verb,
+        // the first copy may have committed and been edited since.
+        if replay
+            || (batch.seeds.iter().any(|w| w.expected_revision.is_none())
+                && report.is_none_or(|(changed, _)| changed == 0))
         {
             // The caller of a create that conflicts takes another id, so
             // "conflict" must mean this write never landed. The seed's facts
@@ -4568,18 +4586,17 @@ impl RemoteBackend {
                 (Ok(_), false) => Err(SdError::conflict(self.lost_race(batch))),
                 (Err(e), true) => {
                     eprintln!(
-                        "sd: the server's response was lost ({}); a read-back shows the write \
-                         landed",
-                        e.message
+                        "sd: {}; a read-back shows the write landed",
+                        failure_reason(e)
                     );
                     Ok(0)
                 }
                 // Without an answer the write may still be on its way.
                 (Err(e), false) => Err(unknown(format!(
-                    "the write's outcome is UNKNOWN: the server's response was lost ({}) and a \
-                     read-back does not yet show it for {}. It may still land. Check with \
-                     `sd show` on those ids before doing anything; do not simply retry.",
-                    e.message,
+                    "the write's outcome is UNKNOWN: {} and a read-back does not yet show it \
+                     for {}. It may still land. Check with `sd show` on those ids before doing \
+                     anything; do not simply retry.",
+                    failure_reason(e),
                     written.join(", ")
                 ))),
             };

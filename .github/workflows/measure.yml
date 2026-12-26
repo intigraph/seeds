@@ -19,9 +19,6 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      # One target directory: both builds link the same dependency objects.
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
@@ -32,7 +29,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: old -> ../target
+          workspaces: |
+            old -> ../target-old
+            new -> ../target-new
           cache-on-failure: true
       - name: Build both, release, same settings
         run: |
@@ -43,14 +42,19 @@ jobs:
           cp new/tests/ready_one_scan.rs old/tests/ready_one_scan.rs
           for side in old new; do
             cp measure/*.rs "$side/tests/"
-            (cd "$side" && cargo test --locked --release --no-run --message-format=json-render-diagnostics \
+            # Own target directories: cargo gives both checkouts the same crate
+            # hash, so in a shared one the second build can reuse the first.
+            (cd "$side" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-$side" cargo test --locked --release --no-run --message-format=json-render-diagnostics \
               --test ready_one_scan --test ready_cpu_bench --test ready_fuzz --test ready_mem) > "out/$side.json"
             for t in ready_one_scan ready_cpu_bench ready_fuzz ready_mem; do
               exe=$(jq -r --arg t "$t" 'select(.reason=="compiler-artifact" and .target.name==$t and .executable!=null) | .executable' "out/$side.json")
               test -x "$exe" && cp "$exe" "out/$side-$t"
             done
           done
-          ls -l out
+          sha256sum out/{old,new}-*
+          for t in ready_one_scan ready_cpu_bench ready_fuzz ready_mem; do
+            if cmp -s "out/old-$t" "out/new-$t"; then echo "same binary: $t"; exit 1; fi
+          done
       - name: Scan tests on the new code
         if: ${{ !cancelled() }}
         run: out/new-ready_one_scan --test-threads=1

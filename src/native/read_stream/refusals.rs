@@ -16,6 +16,19 @@ const CODES: [&str; 9] = [
     "new_copy_needed",
 ];
 
+/// Only the leading wire tag identifies a reason. Never relay diagnostic text.
+pub(in crate::native) fn result_reason(message: &str) -> Option<&'static str> {
+    let (tag, _) = message
+        .strip_prefix("push read UNKNOWN [reason=")?
+        .split_once("]:")?;
+    Some(
+        CODES
+            .into_iter()
+            .find(|&code| code == tag)
+            .unwrap_or("other"),
+    )
+}
+
 // Existing error producers return text. Keep classification here, before the
 // bounded wire/journal rendering, rather than using variable text as labels.
 fn classify(message: &str) -> usize {

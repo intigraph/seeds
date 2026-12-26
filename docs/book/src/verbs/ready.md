@@ -39,7 +39,8 @@ scripted sequence of dependency changes, closes and reopens.
 Only `blocks` dependencies gate readiness; `related`, `parent-child` and
 `discovered-from` do not.
 
-**`--json`**: a bare array of seed objects, as br prints it.
+**`--json`**: a bare array of seed objects, as br prints it. The rows carry no
+`dependent_count`, so `ready` does not read it; `list --json` has it.
 
 Remote enumeration refuses a ready set that reaches the server's bounded row
 ceiling rather than treating it as a complete result. Narrow the filters if

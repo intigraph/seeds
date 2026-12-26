@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.50.3] - 2026-12-26
+
+### Fixed
+
+- *(remote)* Confirm replayed signed writes by their own marker (#603) ([8c0d118](https://github.com/scbrown/seeds/commit/8c0d118080bab598f28e20f75d943c122f4cf0da))
+- *(cli)* Preserve bounded read refusal reasons in result JSON (#604) ([971bc99](https://github.com/scbrown/seeds/commit/971bc99358f9305c5d6b7ef838afb2a122eddc9b))
+
+### Testing
+
+- *(snapshot)* Synchronize busy board commits with image writes (#601) ([56e979b](https://github.com/scbrown/seeds/commit/56e979bfa3621c7e1ceb254071f949314a3ec024))
+
 ## [0.50.2] - 2026-12-26
 
 ### Perf

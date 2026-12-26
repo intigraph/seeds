@@ -2,34 +2,80 @@
 
 import json
 import unittest
-from unittest.mock import patch
+from http.client import HTTPResponse, IncompleteRead
+from io import BytesIO
+from unittest.mock import Mock, patch
 
 import apt_canary
 
 
+def packages(arch):
+    return "\n\n".join(
+        f"Package: seeds\nArchitecture: {arch}\nVersion: 1.0.{i}-2\n"
+        f"Filename: pool/seeds_1.0.{i}-2_{arch}.deb\nSize: 123\nSHA256: {'a' * 64}"
+        for i in (1, 2, 3)
+    )
+
+
 class Canary(unittest.TestCase):
-    def test_missing_version_per_architecture(self):
+    def setUp(self):
         releases = [
             dict(tag_name=f"seeds-ai-v1.0.{i}", draft=i == 5, prerelease=i == 4,
                  published_at="2026-01-01T00:00:00Z")
             for i in reversed(range(6))
         ]
-        responses = {apt_canary.RELEASES: json.dumps(releases)}
-        for arch in ("amd64", "arm64"):
-            responses[f"{apt_canary.CANARY}/binary-{arch}/Packages"] = "\n\n".join(
-                f"Package: {package}\nArchitecture: {arch}\nVersion: 1.0.{i}-2"
-                for i in (1, 2, 3)
-                for package in ["other" if arch == "arm64" and i == 2 else "seeds"]
-            )
+        self.releases = json.dumps(releases)
+
+    def collect(self, arm64):
+        responses = {apt_canary.RELEASES: self.releases,
+                     f"{apt_canary.CANARY}/binary-amd64/Packages": packages("amd64"),
+                     f"{apt_canary.CANARY}/binary-arm64/Packages": arm64}
         with patch.object(apt_canary, "fetch", responses.__getitem__):
-            lag, heartbeat = apt_canary.collect().splitlines()
-        self.assertEqual(lag, 'seeds_apt_missing_release_timestamp_seconds'
-                              '{arch="arm64",version="1.0.2"} 1767225600')
+            return apt_canary.collect().splitlines()
+
+    def test_complete_indexes_emit_only_heartbeat(self):
+        heartbeat, = self.collect(packages("arm64"))
         self.assertTrue(heartbeat.startswith("seeds_apt_check_timestamp_seconds "))
 
+    def test_missing_version_per_architecture(self):
+        lag, heartbeat = self.collect(packages("arm64").replace("Package: seeds", "Package: other", 1))
+        self.assertEqual(lag, 'seeds_apt_missing_release_timestamp_seconds'
+                              '{arch="arm64",version="1.0.1"} 1767225600')
+        self.assertTrue(heartbeat.startswith("seeds_apt_check_timestamp_seconds "))
+
+    def test_incomplete_last_entry_reports_missing_release(self):
+        for field in ("Filename", "Size", "SHA256"):
+            with self.subTest(field=field):
+                index = packages("arm64").rsplit("\n" + field + ":", 1)[0]
+                lag, heartbeat = self.collect(index)
+                self.assertEqual(lag, 'seeds_apt_missing_release_timestamp_seconds'
+                                      '{arch="arm64",version="1.0.3"} 1767225600')
+                self.assertTrue(heartbeat.startswith("seeds_apt_check_timestamp_seconds "))
+
+    def test_each_metadata_field_is_required(self):
+        entry = packages("arm64").split("\n\n")[0]
+        for field in ("Filename", "Size", "SHA256"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                apt_canary.indexed_versions(entry.replace(field + ":", "Other:"), "arm64")
+
+    def test_unusable_index_does_not_refresh_heartbeat(self):
+        for index in ("", "<html>Unavailable</html>", "Package: seeds\nArchitecture: arm64\nVersion: 1.0.3-2"):
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, "arm64"):
+                self.collect(index)
+
+    def test_short_transfer_does_not_refresh_heartbeat(self):
+        body = packages("amd64").encode()
+        header = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+        sock = Mock()
+        sock.makefile.return_value = BytesIO(header + body[:len(body) // 2])
+        response = HTTPResponse(sock)
+        response.begin()
+        with patch.object(apt_canary, "urlopen", side_effect=[BytesIO(self.releases.encode()), response]):
+            with self.assertRaises(IncompleteRead):
+                apt_canary.collect()
+
     def test_unavailable_index_does_not_refresh_heartbeat(self):
-        release = dict(tag_name="seeds-ai-v1.0.0", draft=False, prerelease=False)
-        with patch.object(apt_canary, "fetch", side_effect=[json.dumps([release]), TimeoutError]):
+        with patch.object(apt_canary, "fetch", side_effect=[self.releases, TimeoutError]):
             with self.assertRaises(TimeoutError):
                 apt_canary.collect()
 

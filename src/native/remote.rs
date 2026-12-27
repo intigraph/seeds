@@ -6210,6 +6210,62 @@ mod tests {
     }
 
     #[test]
+    fn bounded_search_selects_cross_field_hits_before_capping() {
+        use quipu::sparql::{query_temporal, TemporalContext};
+        use quipu::store::Datum;
+        use quipu::types::{Op, Value};
+
+        let (base, _) = recording_server_with_replies(Some("v6"), vec![]);
+        let backend = RemoteBackend::connect(&base, "urn:search", None, None, &[]).unwrap();
+        let graphs = backend.both_graphs();
+        let mut store = quipu::Store::open_in_memory().unwrap();
+        let mut batches = Vec::new();
+        for (i, graph) in graphs.iter().enumerate() {
+            let mut facts = vec![];
+            for n in 0..100 {
+                let id = format!("urn:hit-{i}-{n}");
+                let entity = store.intern(&id).unwrap();
+                let title = if n >= 80 { "Gemini" } else { "other" };
+                for (predicate, value) in [
+                    (
+                        vocab::RDF_TYPE.into(),
+                        Value::Ref(store.intern(&term::work_item()).unwrap()),
+                    ),
+                    (term::identifier(), Value::Str(id.clone())),
+                    (term::name(), Value::Str(title.into())),
+                    (term::description(), Value::Str("application".into())),
+                ] {
+                    facts.push(Datum {
+                        entity,
+                        attribute: store.intern(&predicate).unwrap(),
+                        value,
+                        valid_from: "2026-01-01T00:00:00Z".into(),
+                        valid_to: None,
+                        op: Op::Assert,
+                    });
+                }
+            }
+            batches.push((store.graph_create(graph).unwrap(), facts));
+        }
+        store
+            .transact_graph_batches(&batches, "2026-01-01T00:00:00Z", None, None)
+            .unwrap();
+        for (any, expected) in [(false, 40), (true, 41)] {
+            let req = crate::engine::SearchReq {
+                query: "Gemini app".into(),
+                any,
+                limit: Some(40),
+                ..Default::default()
+            };
+            let query = backend.search_candidate_query(&req, &graphs, 41).unwrap();
+            assert!(!query.contains("ORDER BY"));
+            assert_eq!(query.matches("LIMIT").count(), 1);
+            let result = query_temporal(&store, &query, &TemporalContext::default()).unwrap();
+            assert_eq!(result.rows().len(), expected);
+        }
+    }
+
+    #[test]
     fn bounded_search_has_one_identity_request_and_refuses_more() {
         for (full, any) in [(false, false), (false, true), (true, false), (true, true)] {
             let (base, seen) = recording_server_with_replies(
@@ -6250,6 +6306,12 @@ mod tests {
             assert_eq!(bodies.len(), 1, "{requests:?}");
             assert!(bodies[0].ends_with("LIMIT 2"), "{}", bodies[0]);
             assert_eq!(bodies[0].contains(&term::comment_on()), full);
+            // An empty ephemeral graph needs no second set of text probes.
+            assert_eq!(
+                bodies[0].matches("CONTAINS(").count(),
+                if full { 10 } else { 6 }
+            );
+            assert!(!bodies[0].contains("ORDER BY"));
             for term in ["beads", "retired"] {
                 assert!(bodies[0].contains(&format!("\"{term}\"")), "{}", bodies[0]);
             }

@@ -186,18 +186,12 @@ impl RemoteBackend {
         predicates
     }
 
-    /// Read matching metadata as wide, ordered rows, not one triple per field
-    /// and one UNION branch per subject. Bodies and comments never enter this
-    /// projection unless an explicit metadata filter needs a body field.
-    fn search_metadata_snapshot(&self, req: &engine::SearchReq) -> Result<(Snapshot, bool)> {
-        let predicates = Self::metadata_predicates(&req.filter, req.sort.as_deref(), false);
-        let mut main = Facts::new();
-        let mut eph = Facts::new();
-        let has_ephemeral = self.ephemeral_may_hold_facts()?;
-        // Matching comments can live in either graph while their effective
-        // parent lives in the other. Select identities across both graphs
-        // before reading either version of their metadata.
-        let graphs = self.both_graphs();
+    pub(super) fn search_candidate_query(
+        &self,
+        req: &engine::SearchReq,
+        graphs: &[String],
+        cap: usize,
+    ) -> Result<String> {
         let matching = engine::search_terms(&req.query)?
             .iter()
             .map(|term| {
@@ -216,10 +210,33 @@ impl RemoteBackend {
             })
             .collect::<Vec<_>>()
             .join(if req.any { " UNION " } else { " " });
+        // Any cap distinct identities prove overflow. Otherwise the core
+        // receives the entire set and sorts it after applying filters.
+        Ok(format!(
+            "SELECT DISTINCT ?s WHERE {{ {matching} FILTER(isIRI(?s)) }} LIMIT {cap}"
+        ))
+    }
+
+    /// Read matching metadata as wide, ordered rows, not one triple per field
+    /// and one UNION branch per subject. Bodies and comments never enter this
+    /// projection unless an explicit metadata filter needs a body field.
+    fn search_metadata_snapshot(&self, req: &engine::SearchReq) -> Result<(Snapshot, bool)> {
+        let predicates = Self::metadata_predicates(&req.filter, req.sort.as_deref(), false);
+        let mut main = Facts::new();
+        let mut eph = Facts::new();
+        let has_ephemeral = self.ephemeral_may_hold_facts()?;
+        // Matching comments can live in either graph while their effective
+        // parent lives in the other. Select identities across both graphs
+        // before reading either version of their metadata.
+        let graphs = self.both_graphs();
         let limit = req.limit.unwrap_or(20);
         let cap = limit + 1;
-        let query = format!(
-            "SELECT DISTINCT ?s WHERE {{ {matching} FILTER(isIRI(?s)) }} ORDER BY STR(?s) LIMIT {cap}");
+        let sources = if has_ephemeral {
+            &graphs[..]
+        } else {
+            &graphs[..1]
+        };
+        let query = self.search_candidate_query(req, sources, cap)?;
         let (rows, truncated) = self.select_marked(&query, None)?;
         if truncated {
             return Err(SdError::failed(format!(

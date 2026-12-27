@@ -237,7 +237,10 @@ impl RemoteBackend {
             &graphs[..1]
         };
         let query = self.search_candidate_query(req, sources, cap)?;
-        let (rows, truncated) = self.select_marked(&query, None)?;
+        let (rows, truncated) = self.select_marked(&query, None).map_err(|mut error| {
+            error.message.push_str(" (search candidate selection)");
+            error
+        })?;
         if truncated {
             return Err(SdError::failed(format!(
                 "UNKNOWN: server truncated search candidates at limit {cap}; no retry"

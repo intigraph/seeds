@@ -6402,6 +6402,42 @@ mod tests {
     }
 
     #[test]
+    fn bounded_search_candidate_timeout_stops_before_metadata() {
+        let (base, seen) = recording_server_with_replies(
+            Some("v6"),
+            vec![
+                ("200 OK", r#"{"boolean":true}"#),
+                ("200 OK", r#"{"boolean":false}"#),
+                ("408 Request Timeout", r#"{"error":"query timeout"}"#),
+            ],
+        );
+        let backend = RemoteBackend::connect(&base, "urn:g", None, None, &[]).unwrap();
+        let error = backend
+            .search_page(&crate::engine::SearchReq {
+                query: "Gemini app".into(),
+                limit: Some(40),
+                ..Default::default()
+            })
+            .unwrap_err();
+        for expected in [
+            "UNKNOWN",
+            "client deadline",
+            "no retry",
+            "search candidate selection",
+        ] {
+            assert!(error.message.contains(expected), "{error:?}");
+        }
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 4, "health, readiness, overlay, candidates");
+        assert!(requests[3]
+            .1
+            .iter()
+            .any(|(key, body)| key == "test-body" && body.contains("LIMIT 41")));
+        assert!(backend.search_deadline.get().is_none());
+        assert!(!backend.require_substring.get());
+    }
+
+    #[test]
     fn bounded_search_timeout_is_unknown_without_retry() {
         let (base, seen) = recording_server_with_replies(
             Some("v6"),

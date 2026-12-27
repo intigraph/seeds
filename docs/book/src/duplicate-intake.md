@@ -91,10 +91,15 @@ canonical-name candidates are floored at 0.90, the same as local ones.
   UNKNOWN one that says the refusal gate was degraded, is not advisory noise.
 - `--distinct-from <id>` (repeatable; each id must exist) records `quipu:distinctFrom` on the new
   seed. That pair is never hinted again, whichever side carries it.
-- A title or description edit (`sd update`) re-runs the hints and replaces
-  the recorded hint facts. The edit is already written and there is no gate,
-  so a failure is only a warning that the hints are UNKNOWN. Closed seeds, inbox pointers, ephemeral seeds and machine
-  records are not re-hinted.
+- After saving a title or description edit, `sd update` checks that seed
+  again. A complete check replaces its hint state, candidate links and JSON
+  detail in one transaction. If it finds no candidates, `sd dupes` stops
+  listing those pairs and any earlier “resolver not queried” warning for
+  that seed.
+- An incomplete or refused check warns UNKNOWN and keeps earlier hints.
+  New candidates can still appear alongside them. Neither kind of check
+  changes a person's `distinctFrom` decisions. Closed seeds, inbox pointers,
+  ephemeral seeds and machine records are skipped.
 
 ### Resolver not queried
 

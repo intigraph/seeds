@@ -874,7 +874,7 @@ impl Seed {
         Err(SdError::refused("observed deferral writes require one positive integer and one canonical dateTime origin"))
     }
 
-    /// Bridge-owned carry stays in `extra` on reads, but replaces old values on writes.
+    /// Owned carry stays in `extra` on reads, but replaces old values on writes.
     pub(crate) fn owned_extra_predicates() -> Vec<String> {
         [
             vocab::seeds("beadsJson"),
@@ -889,6 +889,9 @@ impl Seed {
             crate::blockers::edge_predicate(),
             crate::waits::state_predicate(),
             crate::waits::edge_predicate(),
+            crate::intake::hint_state(),
+            crate::intake::possible_duplicate_of(),
+            crate::intake::hint_detail(),
         ]
         .into_iter()
         .chain(

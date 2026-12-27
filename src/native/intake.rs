@@ -406,11 +406,13 @@ pub(super) fn rehint(b: &mut dyn Backend, ctx: &Ctx, seed: &Seed) -> Result<Vec<
     if crate::intake::not_queried(unknown.as_deref()) {
         crate::intake::keep_recorded_hints(seed, &mut req.extra);
     }
+    // Partial results can add evidence, but only a complete check can
+    // retract earlier pairs, states and details.
     crate::engine::amend_extra(
         b,
         ctx,
         &seed.id,
-        &|p, _| crate::intake::is_hint_predicate(p),
+        &|p, _| unknown.is_none() && crate::intake::is_hint_predicate(p),
         req.extra,
         "seeds:duplicate-hint",
     )?;
@@ -949,6 +951,8 @@ mod tests {
         assert!(crate::intake::open_hint_pairs(&b.snapshot(None).unwrap()).is_empty());
         let after = b.snapshot(None).unwrap().get(&new.id).unwrap().clone();
         assert!(rehint(&mut b, &ctx(), &after).unwrap().is_empty());
+        let snap = b.snapshot(None).unwrap();
+        assert!(distinct_partners(snap.seeds.values(), &new.id).contains(&ids[0]));
     }
 
     #[test]
@@ -1164,6 +1168,55 @@ mod tests {
         );
         let mut strict = req.clone();
         assert!(admit(&remote, &mut strict, &[], None, Some(&mode(&[], true))).is_err());
+    }
+
+    #[test]
+    fn edit_recheck_keeps_a_pair_on_refusal_until_a_complete_check() {
+        let (mut inner, ids) = board(&[OLD]);
+        let (mut req, _) = hinted(&inner, &[], false).unwrap();
+        req.description = Some("same underlying problem".into());
+        let (new, _) = crate::engine::create(&mut inner, &ctx(), &req).unwrap();
+        let mut remote = Remote {
+            inner,
+            candidate: vocab::item_iri(&ids[0]),
+            name_score: None,
+            fail: true,
+            not_queried: false,
+            closed_reads: Default::default(),
+            closed_over_cap: false,
+        };
+        let edit = crate::engine::UpdateReq {
+            title: Some("Rotate database credentials".into()),
+            force: true,
+            ..Default::default()
+        };
+        let (edited, _) =
+            crate::engine::update(&mut remote, &ctx(), std::slice::from_ref(&new.id), &edit)
+                .unwrap();
+        let lines = rehint(&mut remote, &ctx(), &edited[0]).unwrap();
+        assert!(dupes(&mut remote, &ctx(), None, true)
+            .unwrap()
+            .stdout
+            .contains(&ids[0]));
+        assert!(lines[0].contains("earlier hints are kept"), "{lines:?}");
+
+        remote.fail = false;
+        remote.not_queried = true;
+        rehint(&mut remote, &ctx(), &edited[0]).unwrap();
+        assert!(dupes(&mut remote, &ctx(), None, true)
+            .unwrap()
+            .stderr
+            .contains(&new.id));
+        rehint(&mut remote.inner, &ctx(), &edited[0]).unwrap();
+        let list = dupes(&mut remote, &ctx(), None, true).unwrap();
+        assert_eq!(list.stderr, "");
+        assert_eq!(list.stdout.trim(), "[]");
+        let snap = remote.snapshot(None).unwrap();
+        let facts = &snap.get(&new.id).unwrap().extra;
+        assert_eq!(
+            facts,
+            &crate::intake::hint_facts(&[], None).into_iter().collect()
+        );
     }
 
     #[test]

@@ -5614,8 +5614,30 @@ pub fn amend_extra(
     add: Vec<(String, model::Obj)>,
     source: &str,
 ) -> Result<(Seed, u64)> {
+    amend_extra_at(b, ctx, id, None, remove, add, source)
+}
+
+/// When facts depend on a prior read, pin both the amendment and its
+/// no-op check to that revision. The commit guards any subsequent race.
+pub(crate) fn amend_extra_at(
+    b: &mut dyn Backend,
+    ctx: &Ctx,
+    id: &str,
+    expected_revision: Option<u64>,
+    remove: &dyn Fn(&str, &model::Obj) -> bool,
+    add: Vec<(String, model::Obj)>,
+    source: &str,
+) -> Result<(Seed, u64)> {
     let snap = b.snapshot_items(&[id.to_string()])?;
     let before = snap.get(id)?.clone();
+    if let Some(expected) = expected_revision {
+        if before.revision != expected {
+            return Err(SdError::conflict(format!(
+                "{id} changed since revision {expected} (now at revision {})",
+                before.revision
+            )));
+        }
+    }
     let mut s = before.clone();
     s.extra.retain(|(p, o)| !remove(p, o));
     s.extra.extend(add);

@@ -358,7 +358,7 @@ pub fn hint_lines(hints: &[Hint], unknown: Option<&str>, at: HintContext) -> Vec
                 "duplicate check UNKNOWN ({why}): the embedding half of the refusal gate was not applied, only the local name gate, and no duplicate hints were found; the create proceeded, run `sd dupes` later or use --strict to refuse"
             ),
             HintContext::Edit => format!(
-                "duplicate hints UNKNOWN ({why}); the edit is saved and its old hints are cleared, run `sd dupes` later"
+                "duplicate hints UNKNOWN ({why}); the edit is saved and its earlier hints are kept"
             ),
         });
     }
@@ -558,7 +558,7 @@ mod hint_line_tests {
         );
         assert_eq!(
             line("HTTP 503", HintContext::Edit),
-            "duplicate hints UNKNOWN (HTTP 503); the edit is saved and its old hints are cleared, run `sd dupes` later"
+            "duplicate hints UNKNOWN (HTTP 503); the edit is saved and its earlier hints are kept"
         );
         assert!(line(HINT_CLOSED_PARTIAL, HintContext::Create)
             .starts_with("duplicate hints PARTIAL, UNKNOWN for recently closed seeds"));

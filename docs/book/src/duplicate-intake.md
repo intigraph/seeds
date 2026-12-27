@@ -95,7 +95,9 @@ canonical-name candidates are floored at 0.90, the same as local ones.
   again. A complete check replaces its hint state, candidate links and JSON
   detail in one transaction. If it finds no candidates, `sd dupes` stops
   listing those pairs and any earlier “resolver not queried” warning for
-  that seed.
+  that seed. If the seed changes while the check runs, `sd update` warns
+  UNKNOWN and discards the stale result, preserving the newer revision and
+  its hints.
 - An incomplete or refused check warns UNKNOWN and keeps earlier hints.
   New candidates can still appear alongside them. Neither kind of check
   changes a person's `distinctFrom` decisions. Closed seeds, inbox pointers,

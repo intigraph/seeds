@@ -408,10 +408,11 @@ pub(super) fn rehint(b: &mut dyn Backend, ctx: &Ctx, seed: &Seed) -> Result<Vec<
     }
     // Partial results can add evidence, but only a complete check can
     // retract earlier pairs, states and details.
-    crate::engine::amend_extra(
+    crate::engine::amend_extra_at(
         b,
         ctx,
         &seed.id,
+        Some(seed.revision),
         &|p, _| unknown.is_none() && crate::intake::is_hint_predicate(p),
         req.extra,
         "seeds:duplicate-hint",
@@ -1171,6 +1172,26 @@ mod tests {
     }
 
     #[test]
+    fn stale_empty_recheck_preserves_the_newer_edit_and_pair() {
+        let (mut b, ids) = board(&[OLD, "Rotate database credentials"]);
+        let stale = b.snapshot(None).unwrap().get(&ids[1]).unwrap().clone();
+        let edit = crate::engine::UpdateReq {
+            title: Some(NEW.into()),
+            force: true,
+            ..Default::default()
+        };
+        let (edited, _) = crate::engine::update(&mut b, &ctx(), &ids[1..], &edit).unwrap();
+        rehint(&mut b, &ctx(), &edited[0]).unwrap();
+        let before = dupes(&mut b, &ctx(), None, true).unwrap().stdout;
+        assert!(before.contains(&ids[0]) && before.contains(&ids[1]));
+
+        let result = rehint(&mut b, &ctx(), &stale);
+        assert_eq!(b.snapshot(None).unwrap().get(&ids[1]).unwrap().title, NEW);
+        assert_eq!(dupes(&mut b, &ctx(), None, true).unwrap().stdout, before);
+        assert_eq!(result.unwrap_err().kind, crate::error::ErrorKind::Conflict);
+    }
+
+    #[test]
     fn edit_recheck_keeps_a_pair_on_refusal_until_a_complete_check() {
         let (mut inner, ids) = board(&[OLD]);
         let (mut req, _) = hinted(&inner, &[], false).unwrap();
@@ -1202,12 +1223,14 @@ mod tests {
 
         remote.fail = false;
         remote.not_queried = true;
-        rehint(&mut remote, &ctx(), &edited[0]).unwrap();
+        let current = remote.snapshot(None).unwrap().get(&new.id).unwrap().clone();
+        rehint(&mut remote, &ctx(), &current).unwrap();
         assert!(dupes(&mut remote, &ctx(), None, true)
             .unwrap()
             .stderr
             .contains(&new.id));
-        rehint(&mut remote.inner, &ctx(), &edited[0]).unwrap();
+        let current = remote.snapshot(None).unwrap().get(&new.id).unwrap().clone();
+        rehint(&mut remote.inner, &ctx(), &current).unwrap();
         let list = dupes(&mut remote, &ctx(), None, true).unwrap();
         assert_eq!(list.stderr, "");
         assert_eq!(list.stdout.trim(), "[]");

@@ -52,6 +52,27 @@ class Canary(unittest.TestCase):
                                       '{arch="arm64",version="1.0.3"} 1767225600')
                 self.assertTrue(heartbeat.startswith("seeds_apt_check_timestamp_seconds "))
 
+    def test_last_entry_requires_full_sha256(self):
+        index = packages("arm64")[:-64]
+        digest = "aB09" * 16
+        for length in range(64):
+            with self.subTest(length=length):
+                self.assertEqual(apt_canary.indexed_versions(index + digest[:length], "arm64"),
+                                 {"1.0.1", "1.0.2"})
+        self.assertEqual(apt_canary.indexed_versions(index + digest, "arm64"),
+                         {"1.0.1", "1.0.2", "1.0.3"})
+
+    def test_invalid_sha256_cannot_make_an_index_usable(self):
+        entry = packages("arm64").split("\n\n")[0]
+        for suffix in ("g", "０", "aa"):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, "arm64"):
+                self.collect(entry[:-1] + suffix)
+
+    def test_complete_unrelated_package_keeps_index_usable(self):
+        other = packages("arm64").split("\n\n")[0].replace("Package: seeds", "Package: other")
+        index = other + "\n\n" + packages("arm64").replace("a" * 64, "a")
+        self.assertEqual(apt_canary.indexed_versions(index, "arm64"), set())
+
     def test_each_metadata_field_is_required(self):
         entry = packages("arm64").split("\n\n")[0]
         for field in ("Filename", "Size", "SHA256"):

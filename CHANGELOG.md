@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.51.2] - 2026-12-28
+
+### Fixed
+
+- *(apt)* Ignore incomplete package entries and reject unusable indexes (#607) ([522deef](https://github.com/scbrown/seeds/commit/522deef9cfdf034044ba0faf4957abf4759c717e))
+
 ## [0.51.1] - 2026-12-27
 
 ### Fixed

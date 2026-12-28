@@ -18,6 +18,7 @@
 use super::super::stream_projection::SNAPSHOT_RESTART_LIMIT;
 use super::*;
 use std::sync::{Arc, Mutex};
+use xattr::FileExt;
 
 /// Normal refresh interval after bootstrap or a completed write. A refresh
 /// rewrites the whole image, so the interval sets the bytes written per day.
@@ -385,10 +386,27 @@ const SIBLINGS: [&str; 3] = ["-wal", "-shm", ".writer-lease"];
 
 #[derive(Default)]
 struct Image {
+    identity: Option<(u64, u64)>,
     modified: Option<SystemTime>,
     tx: Option<i64>,
     /// Set when the image was refreshed from the previous one.
     refreshed: Option<Refreshed>,
+}
+
+impl Image {
+    fn sample(file: &fs::File, tx: Option<i64>) -> Self {
+        let meta = file.metadata().ok();
+        Self {
+            identity: meta.as_ref().map(|m| (m.dev(), m.ino())),
+            modified: meta.and_then(|m| m.modified().ok()),
+            tx,
+            refreshed: None,
+        }
+    }
+
+    fn matches(&self, meta: &fs::Metadata) -> bool {
+        self.identity == Some((meta.dev(), meta.ino())) && self.modified == meta.modified().ok()
+    }
 }
 
 /// What one refresh of the image file did, for its log line.
@@ -432,13 +450,65 @@ impl Drop for Refresh {
     }
 }
 
+// A replacement inode starts a new failure streak. Metadata errors must
+// never prevent a snapshot from being written or resumed.
+const FAILURES: &str = "user.seeds.snapshot_failed_writes";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Status {
+    snapshot_age_s: Option<u64>,
+    snapshot_age_tx: Option<u64>,
+    snapshot_source_tx: Option<u64>,
+    snapshot_last_success_seconds: Option<u64>,
+    snapshot_failed_writes: u64,
+}
+
+impl Status {
+    fn fields(&self) -> [(&'static str, Option<u64>); 5] {
+        [
+            ("snapshot_age_s", self.snapshot_age_s),
+            ("snapshot_age_tx", self.snapshot_age_tx),
+            ("snapshot_source_tx", self.snapshot_source_tx),
+            (
+                "snapshot_last_success_seconds",
+                self.snapshot_last_success_seconds,
+            ),
+            ("snapshot_failed_writes", Some(self.snapshot_failed_writes)),
+        ]
+    }
+
+    pub(super) fn log(&self) -> String {
+        self.fields()
+            .map(|(key, v)| {
+                format!(
+                    "{key}={}",
+                    v.map_or_else(|| "UNKNOWN".into(), |n| n.to_string())
+                )
+            })
+            .join(" ")
+    }
+
+    pub(super) fn metrics(&self) -> String {
+        self.fields()
+            .into_iter()
+            .map(|(key, v)| {
+                let value = v.map_or_else(|| "NaN".into(), |n| n.to_string());
+                format!("# TYPE seeds_push_read_{key} gauge\nseeds_push_read_{key} {value}\n")
+            })
+            .collect()
+    }
+}
+
 pub(super) struct Refresh {
     at: u64,
     delay: u64,
     next_retry: u64,
     attempts: u64,
     restart_limits: u64,
+    path: Option<PathBuf>,
     image: Image,
+    failures: u64,
     dirty: bool,
     initial: bool,
     ended: bool,
@@ -457,7 +527,9 @@ impl Refresh {
             next_retry: FIRST_RETRY_MS,
             attempts: 0,
             restart_limits: 0,
+            path: None,
             image: Image::default(),
+            failures: 0,
             dirty: false,
             ended: false,
             running: None,
@@ -470,13 +542,21 @@ impl Refresh {
         let mut refresh = Self::new(origin);
         if let Some(path) = path {
             sweep(path);
+            refresh.path = Some(path.to_owned());
         }
-        if !refresh.initial {
-            refresh.image = Image {
-                modified: path.and_then(|p| fs::symlink_metadata(p).ok()?.modified().ok()),
-                tx: board.applied_source_tx(),
-                refreshed: None,
-            };
+        if let Some((file, _)) = path
+            .filter(|_| !refresh.initial)
+            .and_then(|p| private_open(p, MAX_BOOTSTRAP).ok())
+        {
+            // The board has just resumed this image, before any stream frames.
+            refresh.image = Image::sample(&file, board.applied_source_tx());
+            refresh.failures = file
+                .get_xattr(FAILURES)
+                .ok()
+                .flatten()
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u64::from_le_bytes)
+                .unwrap_or_default();
         }
         refresh
     }
@@ -488,20 +568,34 @@ impl Refresh {
         self.follower = Some(follower);
     }
 
-    pub(super) fn stats(&self, now: SystemTime, head: Option<i64>) -> String {
-        let age = self
+    pub(super) fn status(&self, now: SystemTime, head: Option<i64>) -> Status {
+        // A removed or externally replaced image no longer backs our sample.
+        let current = self.path.as_ref().is_none_or(|path| {
+            fs::symlink_metadata(path).is_ok_and(|meta| self.image.matches(&meta))
+        });
+        let modified = self.image.modified.filter(|_| current);
+        let tx = self
             .image
-            .modified
-            .and_then(|t| now.duration_since(t).ok())
-            .map(|d| d.as_secs());
-        let lag = head
-            .zip(self.image.tx)
-            .and_then(|(h, t)| u64::try_from(h.checked_sub(t)?).ok());
-        let display = |v: Option<u64>| v.map_or_else(|| "UNKNOWN".into(), |n| n.to_string());
+            .tx
+            .filter(|_| current)
+            .and_then(|t| u64::try_from(t).ok());
+        Status {
+            snapshot_age_s: modified
+                .and_then(|t| now.duration_since(t).ok())
+                .map(|d| d.as_secs()),
+            snapshot_age_tx: head.and_then(|h| u64::try_from(h).ok()?.checked_sub(tx?)),
+            snapshot_source_tx: tx,
+            snapshot_last_success_seconds: modified
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()),
+            snapshot_failed_writes: self.failures,
+        }
+    }
+
+    pub(super) fn stats(&self, status: &Status) -> String {
         format!(
-            "snapshot_age_s={} snapshot_age_tx={} snapshot_attempts={} snapshot_restart_limits={}",
-            display(age),
-            display(lag),
+            "{} snapshot_attempts={} snapshot_restart_limits={}",
+            status.log(),
             self.attempts,
             self.restart_limits
         )
@@ -515,10 +609,12 @@ impl Refresh {
                 self.next_retry = FIRST_RETRY_MS;
                 if !self.ended {
                     self.image = image;
+                    self.failures = 0;
                 }
                 "written".into()
             }
             Err(e) => {
+                self.failures = self.failures.saturating_add(1);
                 self.dirty = true;
                 if e.message == SNAPSHOT_RESTART_LIMIT {
                     self.restart_limits += 1;
@@ -622,11 +718,7 @@ impl Refresh {
                     })?;
                     drop(cancel.check()?);
                     io(file.sync_all())?;
-                    let image = Image {
-                        modified: file.metadata().ok().and_then(|m| m.modified().ok()),
-                        tx: image_tx(&temp.path),
-                        refreshed: None,
-                    };
+                    let image = Image::sample(&file, image_tx(&temp.path));
                     drop(file);
                     let _publish = cancel.check()?;
                     io(fs::rename(&temp.path, &path))?;
@@ -775,7 +867,7 @@ fn refresh_file(f: &Follower, path: &Path, target: i64, cancel: &Gate) -> Result
     }
     let file = io(OpenOptions::new().read(true).open(&temp.path))?;
     io(file.sync_all())?;
-    let modified = file.metadata().ok().and_then(|m| m.modified().ok());
+    let image = Image::sample(&file, Some(tx));
     drop(file);
     let _publish = cancel.check()?;
     io(fs::rename(&temp.path, path))?;
@@ -789,12 +881,11 @@ fn refresh_file(f: &Follower, path: &Path, target: i64, cancel: &Gate) -> Result
         .zip(written_by_thread())
         .map_or(copied, |(before, after)| after.saturating_sub(before));
     Ok(Image {
-        modified,
-        tx: Some(tx),
         refreshed: Some(Refreshed {
             txs: tx - from,
             bytes,
         }),
+        ..image
     })
 }
 
@@ -925,6 +1016,21 @@ pub(super) fn refresh_if_due(
     let success = result.is_ok();
     let refreshed = result.as_ref().ok().and_then(|image| image.refreshed);
     let status = refresh.finished(now, result);
+    if !success && refresh.image.tx.is_some() {
+        if let Some((file, _)) = private_open(path, MAX_BOOTSTRAP).ok().filter(|(file, _)| {
+            file.metadata()
+                .is_ok_and(|meta| refresh.image.matches(&meta))
+        }) {
+            if file
+                .set_xattr(FAILURES, &refresh.failures.to_le_bytes())
+                .is_err()
+            {
+                eprintln!("sd read-stream: snapshot failure count could not be saved");
+            }
+        } else {
+            refresh.image = Image::default();
+        }
+    }
     let ms = started.elapsed().as_millis();
     let refreshed = refreshed.map_or_else(String::new, |r| {
         format!(" refresh_ms={ms} txs={} bytes={}", r.txs, r.bytes)
@@ -981,7 +1087,12 @@ mod tests {
     fn snapshot_retry_and_age() {
         let mut r = Refresh::new(Origin::Snapshot);
         let time = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
-        assert_eq!(r.stats(time, Some(15)), "snapshot_age_s=UNKNOWN snapshot_age_tx=UNKNOWN snapshot_attempts=0 snapshot_restart_limits=0");
+        assert_eq!(r.stats(&r.status(time, Some(15))), "snapshot_age_s=UNKNOWN snapshot_age_tx=UNKNOWN snapshot_source_tx=UNKNOWN snapshot_last_success_seconds=UNKNOWN snapshot_failed_writes=0 snapshot_attempts=0 snapshot_restart_limits=0");
+        let absent = r.status(time, Some(15));
+        assert!(absent
+            .metrics()
+            .contains("seeds_push_read_snapshot_age_tx NaN\n"));
+        assert_eq!(json!(absent)["snapshot_source_tx"], Value::Null);
         let limit = || Err(SdError::refused(SNAPSHOT_RESTART_LIMIT));
         for minutes in [1, 2, 4, 8, 15, 15] {
             r.finished(10, limit());
@@ -991,6 +1102,7 @@ mod tests {
         r.finished(
             20,
             Ok(Image {
+                identity: None,
                 modified: Some(time),
                 tx: Some(11),
                 refreshed: None,
@@ -999,15 +1111,20 @@ mod tests {
         r.applied();
         assert!(!r.due(19 + REFRESH_EVERY_MS));
         assert!(r.due(20 + REFRESH_EVERY_MS));
+        let saved = r.status(time, Some(13));
+        assert_eq!(saved.snapshot_failed_writes, 0);
+        assert_eq!(saved.snapshot_age_tx, Some(2));
+        assert_eq!(r.status(time, Some(10)).snapshot_age_tx, None);
         r.finished(30, limit());
+        assert_eq!(r.status(time, Some(14)).snapshot_failed_writes, 1);
         assert!(!r.due(60_029));
         assert!(r.due(60_030));
         r.finished(40, Err(unknown("snapshot source busy")));
         assert!(!r.due(39 + REFRESH_EVERY_MS));
         assert!(r.due(40 + REFRESH_EVERY_MS));
         assert_eq!(
-            r.stats(time + Duration::from_secs(27), Some(15)),
-            "snapshot_age_s=27 snapshot_age_tx=4 snapshot_attempts=0 snapshot_restart_limits=7"
+            r.stats(&r.status(time + Duration::from_secs(27), Some(15))),
+            "snapshot_age_s=27 snapshot_age_tx=4 snapshot_source_tx=11 snapshot_last_success_seconds=100 snapshot_failed_writes=2 snapshot_attempts=0 snapshot_restart_limits=7"
         );
     }
 }

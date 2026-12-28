@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.51.1] - 2026-12-27
+
+### Fixed
+
+- *(intake)* Replace duplicate hints only after complete edit checks ([fa9a49f](https://github.com/scbrown/seeds/commit/fa9a49fdba981fca9a485464fdc93239ecd761a9))
+- *(intake)* Discard duplicate checks for superseded revisions ([989fe3b](https://github.com/scbrown/seeds/commit/989fe3bc355fdd4a2dde4135f120ae0e0e84e15b))
+
+## [0.51.0] - 2026-12-26
+
+### Added
+
+- *(reader)* Report saved snapshot progress and failed writes (#605) ([2bdd51d](https://github.com/scbrown/seeds/commit/2bdd51d9cbdddc12820d85d3f3218ca6ad4ba932))
+
 ## [0.50.3] - 2026-12-26
 
 ### Fixed

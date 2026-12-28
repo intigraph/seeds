@@ -246,3 +246,28 @@ fn quiet_create_keeps_timing_on_duplicate_refusal() {
         "{stderr}"
     );
 }
+
+#[test]
+fn edit_recheck_removes_a_pair_after_a_complete_check() {
+    let s = Sandbox::new();
+    let old = s.ok(&[
+        "create",
+        "StopFailure hook drops the session report",
+        "--silent",
+    ]);
+    let new = s.ok(&[
+        "create",
+        "StopFailure hook drops session reports",
+        "--silent",
+    ]);
+    let pairs = || serde_json::from_str::<Value>(&s.ok(&["dupes", "--json"])).unwrap();
+    assert_eq!(pairs()[0]["duplicate_of"], old.trim());
+    s.ok(&[
+        "update",
+        new.trim(),
+        "--title",
+        "Rotate database credentials",
+        "--force",
+    ]);
+    assert_eq!(pairs(), serde_json::json!([]));
+}

@@ -3670,6 +3670,9 @@ fn an_error_from_a_replaced_image_is_retried_and_a_settled_one_is_not() {
 fn check_snapshot_needs_a_lag_bound_and_excludes_the_other_modes() {
     let base = ["sd", "read-stream", "--config", "/p/reader.json"];
     let parse = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra));
+    assert!(parse(&["--status"]).is_ok());
+    assert!(parse(&["--status", "--check"]).is_err());
+    assert!(parse(&["--status", "--write-snapshot", "/s/i"]).is_err());
     assert!(parse(&["--check-snapshot", "/s/i"]).is_err(), "no bound");
     assert!(
         parse(&["--max-lag-tx", "5"]).is_err(),
@@ -3979,8 +3982,8 @@ fn slow_snapshot_does_not_pause_reads() {
     assert!(finish_refresh(&f.board, &path, &mut refresh, 2));
     assert!(refresh.due(2 + snapshot::REFRESH_EVERY_MS));
     assert!(refresh
-        .stats(SystemTime::now(), Some(tx + 3))
-        .contains("snapshot_age_tx=3 snapshot_attempts=1 snapshot_restart_limits=0"));
+        .stats(&refresh.status(SystemTime::now(), Some(tx + 3)))
+        .contains("snapshot_age_tx=3 snapshot_source_tx="));
     f.board = f.config.resume(&path).unwrap();
     assert_eq!(f.board.applied_source_tx(), Some(tx));
     let (session, open) = Session::open(
@@ -4003,6 +4006,76 @@ fn slow_snapshot_does_not_pause_reads() {
 }
 
 #[test]
+fn snapshot_status_survives_failed_refresh_and_restart() {
+    let mut f = Fixture::new();
+    let path = staging(&f).join("image");
+    write_snapshot(&f.cfg, &f.config_path, &path).unwrap();
+    update_during_copy(&mut f, 2);
+    let restart = || {
+        let board = f.config.resume(&path).unwrap();
+        snapshot::Refresh::startup(snapshot::Origin::Snapshot, Some(&path), &board)
+    };
+    let mut refresh = restart();
+    let before = json!(refresh.status(SystemTime::now(), None));
+    let saved = before["snapshot_source_tx"].as_i64().unwrap();
+    refresh.follow_with(snapshot::Follower::new(
+        f.config.clone(),
+        Arc::new(|_| Err(unknown("stream unavailable"))),
+        Duration::from_secs(1),
+    ));
+    for attempt in 1..=2 {
+        refresh.force_due();
+        assert!(!finish_refresh(&f.board, &path, &mut refresh, attempt));
+        let status = refresh.status(SystemTime::now(), Some(saved + attempt as i64));
+        assert_eq!(json!(status)["snapshot_failed_writes"], attempt);
+        assert_eq!(json!(status)["snapshot_age_tx"], attempt);
+    }
+    let resumed = restart();
+    let head = Some(saved + 5);
+    let status = resumed.status(SystemTime::now(), head);
+    let after = json!(status);
+    assert_eq!(after["snapshot_source_tx"], saved);
+    assert_eq!(
+        after["snapshot_last_success_seconds"],
+        before["snapshot_last_success_seconds"]
+    );
+    assert!(status
+        .metrics()
+        .contains("seeds_push_read_snapshot_age_tx 5\n"));
+    if xattr::list(&path).is_ok() {
+        assert_eq!(after["snapshot_failed_writes"], 2);
+    }
+    fs::remove_file(&path).unwrap();
+    assert!(json!(resumed.status(SystemTime::now(), head))["snapshot_age_tx"].is_null());
+}
+
+#[test]
+fn snapshot_status_over_private_socket_needs_no_freshness_proof() {
+    let f = Fixture::new();
+    let listener = UnixListener::bind(&f.config.socket).unwrap();
+    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = f.config.clone();
+    let worker = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request: Request = receive(&mut socket, MAX_REQUEST).unwrap();
+        assert_eq!(request.command, STATUS);
+        let refresh = snapshot::Refresh::new(snapshot::Origin::Bootstrap);
+        let result = status_reply(&config, &request, &refresh, Some(12)).map_err(|e| e.message);
+        send(&mut socket, &result, MAX_REPLY).unwrap();
+        request.graph.clear();
+        assert!(status_reply(&config, &request, &refresh, None).is_err());
+    });
+    let out = status(&f.cfg, &f.config_path).unwrap();
+    worker.join().unwrap();
+    let value: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(
+        value,
+        json!({"snapshot_age_s":null,"snapshot_age_tx":null,
+        "snapshot_source_tx":null,"snapshot_last_success_seconds":null,"snapshot_failed_writes":0})
+    );
+}
+
+#[test]
 fn snapshot_restart_limit_preserves_previous_image() {
     let mut f = Fixture::new();
     let dir = staging(&f);
@@ -4022,7 +4095,7 @@ fn snapshot_restart_limit_preserves_previous_image() {
     assert!(!refresh.due(now + 59_999));
     assert!(refresh.due(now + 60_000));
     assert!(refresh
-        .stats(SystemTime::now(), None)
+        .stats(&refresh.status(SystemTime::now(), None))
         .contains("snapshot_attempts=1 snapshot_restart_limits=1"));
     assert_eq!(fs::read(path).unwrap(), kept);
     no_temps(&dir, "restart limit");

@@ -1,6 +1,6 @@
 [package]
 name = "seeds-ai"
-version = "0.50.3"
+version = "0.51.1"
 edition = "2021"
 description = "A beads-compatible issue tracker for AI agents that stores work items as facts in a quipu knowledge graph"
 license = "Apache-2.0"
@@ -31,7 +31,7 @@ default = ["native"]
 # Real projection parity is a separate released-server CI contract. Enabling
 # it requires SEEDS_TEST_PROJECTIONS_SERVER; missing fixtures fail the test.
 projection-contract-tests = ["native"]
-native = ["dep:spargebra", "dep:libc", "dep:url", "dep:rusqlite", "dep:clap", "dep:clap_complete", "dep:toml", "dep:ureq", "dep:ed25519-dalek", "dep:getrandom", "dep:base64", "dep:jiff", "dep:yaml-rust2", "shacl"]
+native = ["dep:spargebra", "dep:libc", "dep:xattr", "dep:url", "dep:rusqlite", "dep:clap", "dep:clap_complete", "dep:toml", "dep:ureq", "dep:ed25519-dalek", "dep:getrandom", "dep:base64", "dep:jiff", "dep:yaml-rust2", "shacl"]
 # Validate every write against the WorkItem shapes (camayoc's, plus the seeds
 # shape). quipu's SHACL engine is not part of quipu's own wasm32 gate, so the
 # wasm build leaves it out and says so rather than claiming a check it did not
@@ -75,6 +75,9 @@ jiff = { version = "0.2", optional = true }
 yaml-rust2 = { version = "0.10", optional = true }
 # Match the pinned shared-applier release's SHACL engine.
 shacl-pin = { package = "shacl", version = "=0.3.42", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+xattr = { version = "1.6", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"

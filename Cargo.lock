@@ -2713,7 +2713,7 @@ dependencies = [
 
 [[package]]
 name = "seeds-ai"
-version = "0.50.3"
+version = "0.51.1"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2739,6 +2739,7 @@ dependencies = [
  "ureq",
  "url",
  "wasm-bindgen-test",
+ "xattr",
  "yaml-rust2",
 ]
 

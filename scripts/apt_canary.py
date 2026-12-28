@@ -17,13 +17,22 @@ def fetch(url):
 
 
 def indexed_versions(packages, arch):
+    required = ("Package", "Architecture", "Version", "Filename", "Size")
+    has_complete_entry = False
     versions = set()
     for stanza in packages.split("\n\n"):
         fields = Parser().parsestr(stanza)
+        if not all(fields.get(key, "").strip() for key in required):
+            continue
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", fields.get("SHA256", "")):
+            continue
+        has_complete_entry = True
         if fields["Package"] == "seeds" and fields["Architecture"] == arch:
-            match = re.fullmatch(r"(.+)-[0-9]+", fields["Version"] or "")
+            match = re.fullmatch(r"(.+)-[0-9]+", fields["Version"])
             if match:
                 versions.add(match[1])
+    if not has_complete_entry:
+        raise ValueError(f"No complete entries in {arch} Packages index")
     return versions
 
 

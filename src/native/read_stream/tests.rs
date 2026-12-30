@@ -4064,26 +4064,9 @@ fn snapshot_status_survives_failed_refresh_and_restart() {
     let path = staging(&f).join("image");
     write_snapshot(&f.cfg, &f.config_path, &path).unwrap();
     update_during_copy(&mut f, 2);
-    let restart = || {
-        let board = f.config.resume(&path).unwrap();
-        snapshot::Refresh::startup(snapshot::Origin::Snapshot, Some(&path), &board)
-    };
-    let mut refresh = restart();
-    let before = json!(refresh.status(SystemTime::now(), None));
+    let before = fail_two_refreshes(&f, &path);
     let saved = before["snapshot_source_tx"].as_i64().unwrap();
-    refresh.follow_with(snapshot::Follower::new(
-        f.config.clone(),
-        Arc::new(|_| Err(unknown("stream unavailable"))),
-        Duration::from_secs(1),
-    ));
-    for attempt in 1..=2 {
-        refresh.force_due();
-        assert!(!finish_refresh(&f.board, &path, &mut refresh, attempt));
-        let status = refresh.status(SystemTime::now(), Some(saved + attempt as i64));
-        assert_eq!(json!(status)["snapshot_failed_writes"], attempt);
-        assert_eq!(json!(status)["snapshot_age_tx"], attempt);
-    }
-    let resumed = restart();
+    let resumed = restart_refresh(&f, &path);
     let head = Some(saved + 5);
     let status = resumed.status(SystemTime::now(), head);
     let after = json!(status);
@@ -4100,6 +4083,63 @@ fn snapshot_status_survives_failed_refresh_and_restart() {
     }
     fs::remove_file(&path).unwrap();
     assert!(json!(resumed.status(SystemTime::now(), head))["snapshot_age_tx"].is_null());
+}
+
+fn restart_refresh(f: &Fixture, path: &Path) -> snapshot::Refresh {
+    let board = f.config.resume(path).unwrap();
+    snapshot::Refresh::startup(snapshot::Origin::Snapshot, Some(path), &board)
+}
+
+fn fail_two_refreshes(f: &Fixture, path: &Path) -> serde_json::Value {
+    let mut refresh = restart_refresh(f, path);
+    let before = json!(refresh.status(SystemTime::now(), None));
+    let saved = before["snapshot_source_tx"].as_i64().unwrap();
+    refresh.follow_with(snapshot::Follower::new(
+        f.config.clone(),
+        Arc::new(|_| Err(unknown("stream unavailable"))),
+        Duration::from_secs(1),
+    ));
+    for attempt in 1..=2 {
+        refresh.force_due();
+        assert!(!finish_refresh(&f.board, path, &mut refresh, attempt));
+        let status = refresh.status(SystemTime::now(), Some(saved + attempt as i64));
+        assert_eq!(json!(status)["snapshot_failed_writes"], attempt);
+        assert_eq!(json!(status)["snapshot_age_tx"], attempt);
+    }
+    before
+}
+
+#[test]
+fn snapshot_recovery_clears_failed_writes_across_restart() {
+    let mut f = Fixture::new();
+    let path = staging(&f).join("image");
+    write_snapshot(&f.cfg, &f.config_path, &path).unwrap();
+    update_during_copy(&mut f, 2);
+    let before = fail_two_refreshes(&f, &path);
+    let head = f.board.applied_source_tx().unwrap();
+    assert!(head > before["snapshot_source_tx"].as_i64().unwrap());
+
+    let mut resumed = restart_refresh(&f, &path);
+    if xattr::list(&path).is_ok() {
+        let status = resumed.status(SystemTime::now(), Some(head));
+        assert_eq!(json!(status)["snapshot_failed_writes"], 2);
+    }
+    assert!(refresh_with_follower(&f, &path, &mut resumed));
+
+    let check = |refresh: &snapshot::Refresh| {
+        let status = refresh.status(SystemTime::now(), Some(head));
+        let fields = json!(status);
+        assert_eq!(fields["snapshot_source_tx"], head);
+        assert_eq!(fields["snapshot_age_tx"], 0);
+        assert_eq!(fields["snapshot_failed_writes"], 0);
+        let metrics = status.metrics();
+        assert!(metrics.contains(&format!("seeds_push_read_snapshot_source_tx {head}\n")));
+        assert!(metrics.contains("seeds_push_read_snapshot_age_tx 0\n"));
+        assert!(metrics.contains("seeds_push_read_snapshot_failed_writes 0\n"));
+    };
+    check(&resumed);
+    drop(resumed);
+    check(&restart_refresh(&f, &path));
 }
 
 #[test]
@@ -4874,19 +4914,23 @@ fn a_file_board_follows_the_stream_into_a_copied_image() {
 /// Run one refresh of the image at `path` beside the fixture, serving its
 /// own stream session. Returns whether it was written.
 fn refresh_once(f: &mut Fixture, path: &Path) -> bool {
+    let mut refresh = snapshot::Refresh::startup(snapshot::Origin::Snapshot, Some(path), &f.board);
+    refresh_with_follower(f, path, &mut refresh)
+}
+
+fn refresh_with_follower(f: &Fixture, path: &Path, refresh: &mut snapshot::Refresh) -> bool {
     let (follower, opened) = test_follower(&f.config, Duration::from_secs(120));
     let mut served = Served {
         opened,
         live: None,
         sessions: 0,
     };
-    let mut refresh = snapshot::Refresh::startup(snapshot::Origin::Snapshot, Some(path), &f.board);
     refresh.follow_with(follower);
     refresh.force_due();
     let started = Instant::now();
     loop {
         served.pump(f);
-        if let Some(ok) = snapshot::refresh_if_due(&f.board, path, &mut refresh, 1_000) {
+        if let Some(ok) = snapshot::refresh_if_due(&f.board, path, refresh, 1_000) {
             return ok;
         }
         assert!(started.elapsed() < Duration::from_secs(60));

@@ -1058,6 +1058,122 @@ fn ready_says_when_limit_truncates_it() {
     assert!(!String::from_utf8_lossy(&o.stderr).contains("TRUNCATED"));
 }
 
+/// A configured push reader whose private socket is missing: the read is
+/// refused in every output mode, never answered as an empty board, and neither
+/// the primary nor the local store in the same directory is read instead.
+#[cfg(unix)]
+#[test]
+fn ready_with_a_missing_reader_socket_is_refused_not_empty() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("ready-missing-socket");
+    let graph = "https://example.org/project/fixture";
+    let primary = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    primary.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", primary.local_addr().unwrap());
+
+    let private = sb.root.join("private");
+    std::fs::create_dir(&private).unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let packet = private.join("consumer.json");
+    let socket = private.join("absent.sock");
+    // The client checks the shape of the pins, then the socket. It opens
+    // neither the manifest nor the credential, so neither exists here.
+    std::fs::write(
+        &packet,
+        serde_json::json!({
+            "primary_url": url,
+            "graph": graph,
+            "principal": "fixture-principal",
+            "replication_credential_file": private.join("absent-credential"),
+            "store_id": "fixture-store",
+            "log_epoch": "fixture-epoch",
+            "scope_digest": "fixture-scope",
+            "policy_digest": "fixture-policy",
+            "stream_key": "0".repeat(64),
+            "manifest": private.join("absent-manifest"),
+            "manifest_sha256": "0".repeat(64),
+            "bootstrap": private.join("absent-bootstrap"),
+            "socket": socket,
+            "max_freshness_ms": 5000,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&packet, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let user = sb.root.join("home/.config/seeds");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("config.toml"),
+        format!("[quipu]\nread_stream_config = {packet:?}\n"),
+    )
+    .unwrap();
+
+    // Healthy control: the same command and user file on a local ledger. An
+    // empty board is a success with an empty array, which a refusal must not
+    // resemble; then one ready seed is what a local fallback would return.
+    let healthy = || -> Value {
+        let o = sb.run(&["ready", "--limit", "0", "--result-json"]);
+        assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(v["ok"], true);
+        assert!(v["error"].is_null());
+        v["data"].clone()
+    };
+    sb.ok(&["init"]);
+    assert_eq!(healthy(), serde_json::json!([]));
+    let id = sb.ok(&["create", "local only", "--silent"]);
+    assert_eq!(ids(&healthy()), [id.trim()]);
+
+    let refused = |mode: &[&str]| {
+        let mut args = vec!["--quipu", &url, "--graph", graph, "ready", "--limit", "0"];
+        args.extend(mode);
+        let o = sb
+            .cmd(&sb.work(), &args)
+            .env_remove("SEEDS_QUIPU_TOKEN")
+            .env_remove("QUIPU_AUTH_TOKEN")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(o.stdout.clone()).unwrap();
+        let stderr = String::from_utf8(o.stderr.clone()).unwrap();
+        assert_eq!(code(&o), 5, "{mode:?}: {stdout}{stderr}");
+        for leak in [private.to_str().unwrap(), "local only"] {
+            assert!(!stdout.contains(leak) && !stderr.contains(leak), "{mode:?}");
+        }
+        (stdout, stderr)
+    };
+
+    let (stdout, _) = refused(&["--result-json"]);
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["schema"], "tracker-result/v1");
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["operation"], "ready");
+    assert_eq!(v["exit_code"], 5);
+    assert_eq!(v["graph"], graph);
+    assert_eq!(v["mutation_outcome"], "NOT_APPLICABLE");
+    assert!(v["data"].is_null(), "no payload, not an empty one: {v}");
+    assert_eq!(v["error"]["category"], "POLICY");
+    assert_eq!(v["error"]["code"], "REFUSED");
+
+    // The ordinary modes fail with the same exit code and no list.
+    let (stdout, _) = refused(&["--json"]);
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(!v.is_array(), "{v}");
+    assert_eq!(v["error"]["code"], "REFUSED");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("push read UNKNOWN"), "{message}");
+    assert!(message.contains("no primary polling fallback"), "{message}");
+    let (stdout, stderr) = refused(&[]);
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("push read UNKNOWN"), "{stderr}");
+
+    assert!(!socket.exists());
+    assert_eq!(
+        primary.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "the primary was contacted"
+    );
+}
+
 #[test]
 fn comments_from_a_file_and_pins_through_the_cli() {
     let sb = Sandbox::new("comments-pin");

@@ -253,7 +253,11 @@ fn answer(b: &QuipuBackend, now: u32, req: &ReadyReq) -> String {
 }
 
 fn ready_ids(b: &QuipuBackend, now: u32) -> Vec<String> {
-    engine::ready(b, &ctx(now), &ReadyReq::default(), None)
+    filtered_ready_ids(b, now, &ReadyReq::default())
+}
+
+fn filtered_ready_ids(b: &QuipuBackend, now: u32, req: &ReadyReq) -> Vec<String> {
+    engine::ready(b, &ctx(now), req, None)
         .unwrap()
         .issues
         .into_iter()
@@ -396,6 +400,52 @@ fn a_shared_scan_answers_exactly_like_an_uncached_backend() {
                 "{status} other={other_statuses}"
             );
         }
+    }
+}
+
+#[test]
+fn a_shared_ready_scan_stays_neutral_across_filters() {
+    let (board, ids) = populated();
+    let reader = board.reader();
+    let plain = board.uncached();
+    let head = reader.store().transaction_head().unwrap();
+    // Priority bounds apply after selection. An exact priority would also
+    // count scoped deferred and blocked queries as SelectionQuery phases.
+    let bounded = |filter| ReadyReq {
+        filter,
+        ..Default::default()
+    };
+    let regular = bounded(Filter {
+        priority_min: Some("2".into()),
+        ..Default::default()
+    });
+    let urgent = bounded(Filter {
+        priority_max: Some("1".into()),
+        ..Default::default()
+    });
+    let all = ReadyReq::default();
+    let regular_ids = filtered_ready_ids(&plain, 60, &regular);
+    let urgent_ids = filtered_ready_ids(&plain, 60, &urgent);
+    let all_ids = filtered_ready_ids(&plain, 60, &all);
+    assert!(regular_ids.contains(&ids.open));
+    assert!(!urgent_ids.is_empty());
+    assert!(urgent_ids.iter().all(|id| !regular_ids.contains(id)));
+    assert!(regular_ids
+        .iter()
+        .chain(&urgent_ids)
+        .all(|id| all_ids.contains(id)));
+
+    for (req, expected, scans) in [
+        (&regular, &regular_ids, 2),
+        (&urgent, &urgent_ids, 0),
+        (&all, &all_ids, 0),
+        (&regular, &regular_ids, 0),
+    ] {
+        SCANS.with(|n| n.set(0));
+        reader.sync_read_memo().unwrap();
+        assert_eq!(&filtered_ready_ids(&reader, 60, req), expected, "{req:?}");
+        assert_eq!(SCANS.with(Cell::get), scans, "{req:?}");
+        assert_eq!(reader.store().transaction_head().unwrap(), head);
     }
 }
 

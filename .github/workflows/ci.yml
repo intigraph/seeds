@@ -42,8 +42,24 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # The script holds the tag and SHA256, so its hash changes with the pin.
+      - id: mini-asset-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/pinned-ci-assets
+          key: pinned-quipu-mini-${{ hashFiles('tests/run-mini-two-agents.sh') }}
       - name: Two-agent proposals against the pinned Quipu release
+        env:
+          CI_ARTIFACT_MIRROR_URL: ${{ vars.CI_ARTIFACT_MIRROR_URL }}
+          PINNED_CI_ASSET_CACHE: ${{ runner.temp }}/pinned-ci-assets
         run: bash tests/run-mini-two-agents.sh
+      # Runs after a test failure too: only verified bytes reach this directory.
+      - name: Save verified Quipu archive for the two-agent proposals
+        if: ${{ !cancelled() && steps.mini-asset-cache.outcome == 'success' && steps.mini-asset-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/pinned-ci-assets
+          key: pinned-quipu-mini-${{ hashFiles('tests/run-mini-two-agents.sh') }}
       - name: Historical reads stay scoped under unrelated board growth
         run: |
           cargo build --locked --bin sd

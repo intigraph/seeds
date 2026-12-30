@@ -4886,10 +4886,12 @@ fn haul_commands_share_plan_and_preserve_order() {
     assert_eq!(removed["members"][1]["position"], 2);
     assert_eq!(removed, sb.json(&["haul", "show", id]));
     assert!(sb.ok(&["haul", "show", id]).contains("(default)"));
+    sb.ok(&["close", &b]); // Keep the removed task out of the ready list.
     let running = sb.json(&["haul", "start", id, "--job", "runner"]);
     assert_eq!(running["state"], "running");
     assert_eq!(running["job"], "runner");
     assert!(running["started_at"].is_string());
+    sb.ok(&["close", &a]);
     let file = sb.work().join("actuals.json");
     let actuals = serde_json::json!({"members":[{"id":a,"outcome":"done","context_before":0,"context_after":42000},{"id":c,"outcome":"not-started"}],"wall_seconds":90,"pr_urls":["https://example.org/project/changes/2"]});
     let finish = [
@@ -4912,8 +4914,16 @@ fn haul_commands_share_plan_and_preserve_order() {
     }
     std::fs::write(&file, actuals.to_string()).unwrap();
     let ended = sb.json(&finish);
+    assert_eq!(ended["state"], "handed-off");
+    assert_eq!(ended["reason"], "yield");
     assert_eq!(ended["actuals"], actuals);
     assert_eq!(ended, sb.json(&finish));
+
+    let remainder = sb.json(&["ready", "--hauls"]);
+    assert_eq!(remainder.as_array().unwrap().len(), 1);
+    assert_eq!(remainder[0]["id"], c);
+    assert_eq!(remainder[0]["status"], "open");
+    assert_eq!(remainder, sb.json(&["ready"]));
     assert_eq!(ended, sb.json(&["haul", "show", id]));
     let text = sb.ok(&["haul", "show", id]);
     for part in [

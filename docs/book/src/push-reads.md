@@ -683,6 +683,46 @@ decoding. `observed_ms` also includes local reply validation. A stage not reache
 is `unknown`. These are elapsed wall spans and include descheduling, not just
 CPU time. The client interval excludes command startup and configuration reads.
 
+**Worked example — two separate `sd ready` calls.** Both use the default
+5000 ms park and a 5000 ms freshness cap. The client allows its configured
+park plus 2000 ms for a socket read (7000 ms here). The reader parks for at
+most the shorter of the caller and reader settings. Waiting for a fresh proof
+does not extend the cap.
+
+* **Late reply.** Suppose the socket read times out before the reply arrives.
+  The client might emit this span and report
+  `push read UNKNOWN: local transport or pinned input unavailable`.
+
+  ```text
+  sd read-stream: phase_span side=client category=ready connect_ms=1 connect_to_reply_ms=unknown observed_ms=7012 failed=true
+  ```
+
+  The client connected but never decoded a reply. The elapsed time fits a
+  timeout, though other I/O failures can produce the same error. The span
+  alone cannot tell whether the reader refused the read.
+
+* **Reader refusal.** Suppose the bound is 2300 ms when rendering starts and
+  rendering takes 2900 ms. The reader checks 2300 + 2900 = 5200 ms against
+  the 5000 ms cap. The client decodes a refusal with this prefix even if
+  plenty of socket time remains.
+
+  ```text
+  push read UNKNOWN [reason=proof_budget]: push read UNKNOWN: read exceeded proof budget (bound 5200 ms, cap 5000 ms)
+  ```
+
+  The tag identifies the rejection. A clock discontinuity during rendering
+  can also trigger it, so check the reported bound before inferring an overrun.
+
+Reader spans are limited by category and `refusal reason=proof_budget` lines
+separately by reason, each once per minute. On a refusal line, `total=4
+suppressed=2` means the reader counted four refusals of that kind and skipped
+two log lines since the previous one. Concurrent calls share these labels
+and the lines carry no request ID. Adjacent timestamps cannot tie a reader
+refusal to the timed-out client. Use the reason returned to that call.
+
+In both cases **UNKNOWN means no ready count**, even if the last count was
+zero. Do not fall back to polling or raise the freshness cap.
+
 A slow or failed `list` also emits `list_phase_span`, limited to one line per
 fixed outer freshness outcome per minute per process (at most three lines).
 An accepted slow read cannot hide the first refused query shape. `backend_query_ms` sums the original backend read calls,

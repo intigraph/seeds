@@ -409,33 +409,29 @@ fn a_shared_ready_scan_stays_neutral_across_filters() {
     let reader = board.reader();
     let plain = board.uncached();
     let head = reader.store().transaction_head().unwrap();
-    let picked = ReadyReq {
+    let priority = |value: &str| ReadyReq {
         filter: Filter {
-            labels: vec!["picked".into()],
+            priority: Some(value.into()),
             ..Default::default()
         },
         ..Default::default()
     };
-    let ops = ReadyReq {
-        filter: Filter {
-            issue_type: Some("ops".into()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let p2 = priority("2");
+    let p0 = priority("0");
     let all = ReadyReq::default();
-    let picked_ids = filtered_ready_ids(&plain, 60, &picked);
-    let ops_ids = filtered_ready_ids(&plain, 60, &ops);
+    let p2_ids = filtered_ready_ids(&plain, 60, &p2);
+    let p0_ids = filtered_ready_ids(&plain, 60, &p0);
     let all_ids = filtered_ready_ids(&plain, 60, &all);
-    assert!(!picked_ids.is_empty() && !ops_ids.is_empty());
-    assert!(picked_ids.iter().all(|id| !ops_ids.contains(id)));
-    assert!(all_ids.contains(&ids.open) && !picked_ids.contains(&ids.open));
+    assert!(p2_ids.contains(&ids.open));
+    assert!(!p0_ids.is_empty());
+    assert!(p0_ids.iter().all(|id| !p2_ids.contains(id)));
+    assert!(p2_ids.iter().chain(&p0_ids).all(|id| all_ids.contains(id)));
 
     for (req, expected, scans) in [
-        (&picked, &picked_ids, 2),
-        (&ops, &ops_ids, 0),
+        (&p2, &p2_ids, 2),
+        (&p0, &p0_ids, 0),
         (&all, &all_ids, 0),
-        (&picked, &picked_ids, 0),
+        (&p2, &p2_ids, 0),
     ] {
         SCANS.with(|n| n.set(0));
         reader.sync_read_memo().unwrap();

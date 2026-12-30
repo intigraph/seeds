@@ -19,12 +19,13 @@ sd ready --unassigned -l parser
 **`ready` is not truncated.** Without `--limit` it prints every ready seed.
 With `--limit N` it prints N and warns on stderr:
 `ready: TRUNCATED to N of M ready seeds by --limit`. A silently short ready
-list reads as "nothing else is ready", which is the wrong answer, so seeds
-never produces one.
+list reads as "nothing else is ready", which is the wrong answer. The warning
+is on stderr only: see [Check that the list is complete](#check-that-the-list-is-complete)
+before a script relies on it.
 
 | flag | meaning |
 |---|---|
-| `--limit N` | cut the list at N, and say so |
+| `--limit N` | cut the list at N, and say so; `0` means no limit, the same as leaving it out |
 | `--assignee [NAME]` | only this assignee; bare `--assignee` means the current actor |
 | `--unassigned` | only unassigned |
 | `-l, --label` | only with this label (repeatable) |
@@ -50,6 +51,76 @@ that ceiling is reached; a refusal is an unreadable set, not an empty one.
 Without `-t/--type`, human output ends with `N asks/ops hidden (-t ask to show)`
 when asks or ops match the other filters. The count is before pagination.
 The footer is absent at zero and from JSON output.
+
+## Check that the list is complete
+
+A script has two questions to answer before it uses the list. Did the read
+succeed? Was anything cut off? An empty array answers neither by itself.
+
+With three ready seeds in a local ledger:
+
+| command | stdout | stderr | exit |
+|---|---|---|---|
+| `sd ready --json` | array of 3 | nothing | 0 |
+| `sd ready --limit 0 --json` | array of 3 | nothing | 0 |
+| `sd ready --limit 2 --json` | array of 2 | `sd: ready: TRUNCATED to 2 of 3 ready seeds by --limit` | 0 |
+| `sd ready --limit 2 --result-json` | envelope, `data` is an array of 2 | **nothing** | 0 |
+| `sd ready --limit 0 --result-json` | envelope, `data` is an array of 3 | nothing | 0 |
+
+- **`ready` has no default limit.** `list`, `blocked` and `search` stop at 50
+  unless told otherwise; `ready` does not. `--limit 0` asks for the same full
+  list explicitly, which makes a script's intent plain.
+- **A cut list is still a success.** The exit code is 0 and the array carries
+  no total or marker.
+- **The [result envelope](../reference.md#structured-operation-results) does
+  not report a cut.** On success it leaves stderr empty, so the `TRUNCATED`
+  warning is lost, and `ok` says only that the read succeeded. Never combine
+  `--result-json` with a non-zero `--limit` when completeness matters.
+
+A failed read looks different from an empty one in every mode:
+
+| | nothing is ready | the read failed |
+|---|---|---|
+| exit code | 0 | not 0 |
+| `--json` stdout | `[]` | an object with `error`; empty for a usage error |
+| `--result-json` stdout | `"ok": true`, `"data": []` | `"ok": false`, `"data": null`, `error` set |
+
+So check the exit code first, then the shape, and only then count rows:
+
+```bash
+if out=$(sd ready --limit 0 --result-json) &&
+   rows=$(jq -ce 'select(.ok == true) | .data | arrays' <<<"$out"); then
+  echo "complete: $(jq length <<<"$rows") ready"
+else
+  echo "UNKNOWN: the ready list was not read" >&2
+fi
+```
+
+Do not pipe `sd` straight into `jq length`. The pipeline hides the exit code,
+and `jq` counts the keys of an error object, or the `null` in a failed
+envelope as 0. Do not replace a failed read with `[]` either.
+
+"Complete" means every seed that matched the filters, on the ledger that was
+read. A directory with no ledger is also an empty success: `--json` warns
+`no seeds store at ... yet` on stderr, and the envelope omits that warning
+too. Run [`sd where`](about.md) once to confirm which ledger a script reads.
+
+To see both outcomes safely, use a scratch store and an address where nothing
+listens. Every command names its target, so none of them reaches a board you
+have configured:
+
+```bash
+cd "$(mktemp -d)"
+sd --store ./scratch.db create "first" --silent
+sd --store ./scratch.db ready --limit 0 --result-json   # exit 0, one row
+sd --quipu http://127.0.0.1:1 --graph https://example.org/project/demo \
+  ready --limit 0 --result-json                         # exit 7, data null
+```
+
+The last command does not fall back to the scratch store. If your user
+configuration names a [push reader](../push-reads.md), it exits 5 instead: the
+read is refused because the reader serves a different board. Exit 9 means
+busy. [Exit codes](../reference.md#exit-codes) lists the rest.
 
 ## Why the list can change without a commit
 

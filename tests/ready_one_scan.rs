@@ -409,29 +409,37 @@ fn a_shared_ready_scan_stays_neutral_across_filters() {
     let reader = board.reader();
     let plain = board.uncached();
     let head = reader.store().transaction_head().unwrap();
-    let priority = |value: &str| ReadyReq {
-        filter: Filter {
-            priority: Some(value.into()),
-            ..Default::default()
-        },
+    // Priority bounds apply after selection. An exact priority would also
+    // count scoped deferred and blocked queries as SelectionQuery phases.
+    let bounded = |filter| ReadyReq {
+        filter,
         ..Default::default()
     };
-    let p2 = priority("2");
-    let p0 = priority("0");
+    let regular = bounded(Filter {
+        priority_min: Some("2".into()),
+        ..Default::default()
+    });
+    let urgent = bounded(Filter {
+        priority_max: Some("1".into()),
+        ..Default::default()
+    });
     let all = ReadyReq::default();
-    let p2_ids = filtered_ready_ids(&plain, 60, &p2);
-    let p0_ids = filtered_ready_ids(&plain, 60, &p0);
+    let regular_ids = filtered_ready_ids(&plain, 60, &regular);
+    let urgent_ids = filtered_ready_ids(&plain, 60, &urgent);
     let all_ids = filtered_ready_ids(&plain, 60, &all);
-    assert!(p2_ids.contains(&ids.open));
-    assert!(!p0_ids.is_empty());
-    assert!(p0_ids.iter().all(|id| !p2_ids.contains(id)));
-    assert!(p2_ids.iter().chain(&p0_ids).all(|id| all_ids.contains(id)));
+    assert!(regular_ids.contains(&ids.open));
+    assert!(!urgent_ids.is_empty());
+    assert!(urgent_ids.iter().all(|id| !regular_ids.contains(id)));
+    assert!(regular_ids
+        .iter()
+        .chain(&urgent_ids)
+        .all(|id| all_ids.contains(id)));
 
     for (req, expected, scans) in [
-        (&p2, &p2_ids, 2),
-        (&p0, &p0_ids, 0),
+        (&regular, &regular_ids, 2),
+        (&urgent, &urgent_ids, 0),
         (&all, &all_ids, 0),
-        (&p2, &p2_ids, 0),
+        (&regular, &regular_ids, 0),
     ] {
         SCANS.with(|n| n.set(0));
         reader.sync_read_memo().unwrap();

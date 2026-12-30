@@ -129,4 +129,75 @@ mod tests {
         metrics.proof(200, 100);
         assert!(metrics.phases(300, 100).is_none());
     }
+
+    #[test]
+    fn mixed_reads_around_five_seconds_match_the_expected_histogram_table() {
+        // (sent, received, replied, refused). The outcome is the caller's: a slow
+        // read may be accepted and a fast one refused.
+        let reads = [
+            (1_000, 5_999, 5_999, false),    // 4999 + 0 = 4999
+            (10_000, 10_000, 14_999, true),  // 0 + 4999 = 4999
+            (20_000, 20_000, 25_000, false), // 0 + 5000 = 5000
+            (30_000, 35_000, 35_000, true),  // 5000 + 0 = 5000
+            (40_000, 40_001, 45_001, false), // 1 + 5000 = 5001
+            (50_000, 55_001, 55_001, true),  // 5001 + 0 = 5001
+            (60_000, 62_500, 65_001, true),  // 2500 + 2501 = 5001
+            (70_000, 75_001, 80_000, false), // 5001 + 4999 = 10000
+            (90_000, 95_000, 100_001, true), // 5000 + 5001 = 10001
+        ];
+        let mut metrics = Metrics::default();
+        for (sent, received, replied, refused) in reads {
+            metrics.proof(sent, received);
+            let phases = metrics.phases(replied, replied - sent).unwrap();
+            metrics.observe(phases, refused);
+
+            // Received before it was sent: unusable, and it must not leave the
+            // previous valid proof behind for this reply.
+            metrics.proof(sent, sent - 1);
+            assert!(metrics.phases(replied, replied - sent).is_none());
+            // Received after the reply it would have to support.
+            metrics.proof(sent, replied + 1);
+            assert!(metrics.phases(replied, replied - sent).is_none());
+        }
+
+        // Worked out by hand from the comments above, not from BUCKETS or PHASES.
+        let limits = [
+            "10", "50", "100", "500", "1000", "2500", "5000", "10000", "+Inf",
+        ];
+        let table = [
+            ("send_to_receive", "ok", [2, 2, 2, 2, 2, 2, 3, 4, 4], 10_001),
+            (
+                "receive_to_reply",
+                "ok",
+                [1, 1, 1, 1, 1, 1, 4, 4, 4],
+                14_999,
+            ),
+            ("total", "ok", [0, 0, 0, 0, 0, 0, 2, 4, 4], 25_000),
+            (
+                "send_to_receive",
+                "refused",
+                [1, 1, 1, 1, 1, 2, 4, 5, 5],
+                17_501,
+            ),
+            (
+                "receive_to_reply",
+                "refused",
+                [2, 2, 2, 2, 2, 2, 4, 5, 5],
+                12_501,
+            ),
+            ("total", "refused", [0, 0, 0, 0, 0, 0, 2, 4, 5], 30_002),
+        ];
+        let name = "seeds_push_read_freshness_ms";
+        let mut expected = vec![format!("# TYPE {name} histogram")];
+        for (phase, outcome, cumulative, sum) in table {
+            let labels = format!("phase=\"{phase}\",outcome=\"{outcome}\"");
+            for (limit, count) in limits.iter().zip(cumulative) {
+                expected.push(format!("{name}_bucket{{{labels},le=\"{limit}\"}} {count}"));
+            }
+            expected.push(format!("{name}_count{{{labels}}} {}", cumulative[8]));
+            expected.push(format!("{name}_sum{{{labels}}} {sum}"));
+        }
+        let text = metrics.histograms();
+        assert_eq!(text.lines().collect::<Vec<_>>(), expected);
+    }
 }

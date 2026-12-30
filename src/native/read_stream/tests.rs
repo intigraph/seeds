@@ -320,6 +320,59 @@ fn ready_selection_excludes_reservations_after_a_signed_update() {
 }
 
 #[test]
+fn warm_ready_refuses_expired_proof_until_renewed() {
+    use crate::quipu_backend::ReadPhase;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    let mut f = Fixture::new();
+    f.prove(1, 3);
+    f.board
+        .read(4, MAX_FRESH_MS, |backend, _| {
+            backend.set_read_observer(Some(|phase, begin| {
+                if begin && matches!(phase, ReadPhase::FactsRead) {
+                    READS.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+            Ok(())
+        })
+        .unwrap();
+
+    let ready = |f: &mut Fixture, now| {
+        let request = f.request(&["sd", "ready", "--limit", "5"]);
+        render(&mut f.board, &f.config, &f.cfg, request, now).map(|reply| {
+            assert_eq!(reply.result.code, 0);
+            serde_json::from_str::<Vec<Value>>(&reply.result.stdout).unwrap()
+        })
+    };
+    let rows = ready(&mut f, 4).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], f.id);
+    assert_eq!(rows[0]["title"], "before");
+    let cold = READS.swap(0, Ordering::Relaxed);
+    assert!(cold > 0);
+    assert_eq!(ready(&mut f, 5).unwrap(), rows);
+    assert_eq!(READS.load(Ordering::Relaxed), 0, "cold reads: {cold}");
+
+    let expired = 3 + MAX_FRESH_MS + 1;
+    let assert_expired = |f: &mut Fixture, now| {
+        assert!(f.board.staleness_bound(now).unwrap() > MAX_FRESH_MS);
+        let error = ready(f, now).unwrap_err();
+        assert_eq!(error.kind, crate::error::ErrorKind::Refused);
+        assert_eq!(error.message, "replica bounded freshness is UNKNOWN");
+    };
+    assert_expired(&mut f, expired);
+    let heartbeat = f.session.heartbeat();
+    f.board
+        .apply_frame(heartbeat.event, &heartbeat.data, expired + 1)
+        .unwrap();
+    assert_expired(&mut f, expired + 2);
+
+    f.prove(2, expired + 3);
+    assert_eq!(ready(&mut f, expired + 4).unwrap(), rows);
+}
+
+#[test]
 fn ready_reuses_facts_across_heartbeat_and_renewed_proof() {
     use crate::quipu_backend::ReadPhase;
     use std::sync::atomic::{AtomicUsize, Ordering};

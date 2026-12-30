@@ -1,5 +1,5 @@
 //! The push reader's read memo never serves an answer older than the store.
-// Two handles on one store file stand in for the reader and a writer.
+// Separate handles on one store file stand in for readers and writers.
 #![cfg(not(target_arch = "wasm32"))]
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
@@ -75,6 +75,63 @@ fn a_memoized_reader_sees_every_new_transaction_and_answers_like_an_unmemoized_o
     let _ = memo.store_mut();
     create(path, "third");
     assert_eq!(titles(&memo), vec!["first", "second", "third"]);
+}
+
+#[test]
+fn memoized_readers_keep_same_id_seeds_in_separate_graphs_after_a_commit() {
+    use seeds::engine::UpdateReq;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.db");
+    let path = path.to_str().unwrap();
+    let writer = |graph| QuipuBackend::writable(Store::open(path).unwrap(), graph).unwrap();
+    let seed = |graph, title: &str| {
+        // The same run and step mint the same local id regardless of title.
+        let req = CreateReq {
+            title: title.into(),
+            workflow_run: Some("run".into()),
+            step: Some("step".into()),
+            ..Default::default()
+        };
+        engine::create(&mut writer(graph), &ctx(), &req).unwrap().0
+    };
+    let other = "urn:test:read-memo:other";
+    let first = seed(GRAPH, "alpha");
+    assert_eq!(first.id, seed(other, "beta").id);
+
+    let readers = |graph| {
+        let open = || QuipuBackend::read_only(Store::open(path).unwrap(), graph);
+        let mut memo = open();
+        memo.set_read_memo(true);
+        (memo, open())
+    };
+    let (a, plain_a) = readers(GRAPH);
+    let (b, plain_b) = readers(other);
+    let check = |expected_a: &str| {
+        // Alternate reads twice to exercise both freshly synced and warm memos.
+        for _ in 0..2 {
+            let left = titles(&a);
+            let right = titles(&b);
+            assert_eq!(left, titles(&plain_a));
+            assert_eq!(right, titles(&plain_b));
+            assert!(!left.iter().any(|title| title == "beta"));
+            assert!(!right.iter().any(|title| title == expected_a));
+            assert_eq!(left, [expected_a]);
+            assert_eq!(right, ["beta"]);
+        }
+    };
+    check("alpha");
+    engine::update(
+        &mut writer(GRAPH),
+        &ctx(),
+        &[first.id],
+        &UpdateReq {
+            title: Some("revised".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    check("revised");
 }
 
 #[test]

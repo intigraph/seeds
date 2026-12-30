@@ -2403,6 +2403,75 @@ fn projected_list_uses_scoped_reads_at_the_proven_cut() {
 }
 
 #[test]
+fn projected_list_filters_before_limit_across_proof_expiry_and_renewal() {
+    let mut f = Fixture::new();
+    // The unassigned bootstrap task "before" sorts ahead of both matches.
+    for title in ["second", "first"] {
+        engine::create(
+            &mut f.source,
+            &context(),
+            &CreateReq {
+                title: title.into(),
+                assignee: Some("reader".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let req = engine::ListReq {
+        filter: engine::Filter {
+            assignee: Some("reader".into()),
+            ..Default::default()
+        },
+        sort: Some("title".into()),
+        limit: Some(1),
+        ..Default::default()
+    };
+    f.prove(1, 3);
+    let expected = engine::list(&f.source, &req, None).unwrap();
+    assert_eq!(expected.total, 2);
+    assert_eq!(expected.issues.len(), 1);
+    assert_eq!(expected.issues[0].title, "first");
+    assert!(expected.has_more);
+
+    let assert_page = |f: &Fixture, now| {
+        let span = super::super::list_spans::Span::new();
+        let actual = f.board.list(&req, now, MAX_FRESH_MS).unwrap();
+        assert_eq!(
+            crate::output::list_json(&actual.value),
+            crate::output::list_json(&expected)
+        );
+        let line = span.line();
+        let calls = |prefix: &str| {
+            line.split_whitespace()
+                .find_map(|field| field.strip_prefix(prefix))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        };
+        assert!(calls("selection_query_calls=") > 0, "{line}");
+        assert_eq!(calls("whole_query_calls="), 0, "{line}");
+    };
+    assert_page(&f, 4);
+
+    let expired = 3 + MAX_FRESH_MS + 1;
+    let assert_expired = |f: &Fixture, now| {
+        let error = f.board.list(&req, now, MAX_FRESH_MS).unwrap_err();
+        assert_eq!(error.kind, crate::error::ErrorKind::Refused);
+        assert_eq!(error.message, "replica bounded freshness is UNKNOWN");
+    };
+    assert_expired(&f, expired);
+    let heartbeat = f.session.heartbeat();
+    f.board
+        .apply_frame(heartbeat.event, &heartbeat.data, expired + 1)
+        .unwrap();
+    assert_expired(&f, expired + 2);
+
+    f.prove(2, expired + 3);
+    assert_page(&f, expired + 4);
+}
+
+#[test]
 fn render_accounting_preserves_budget_and_legacy_wire_shape() {
     let mut f = Fixture::new();
     f.prove(1, 3);

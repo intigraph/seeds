@@ -3,8 +3,9 @@
 Seeds labelled `deploy-operation` never appear in ready results, even with
 `--include-deferred`.
 
-List seeds that are ready to work on: status `open`, no `blocks` dependency on
-a seed that is not closed, and no defer date in the future. Sorted by priority,
+List work you can start now. This normally means an open seed with no
+unfinished blocking dependency or future defer date. Seeds can also return
+when a gate or deferral lapses. Sorted by priority,
 then explicit rank. For tied ranks (or unranked work), operator-directive
 links sort first, followed by due date and age. Unranked items follow ranked
 ones within each priority. `--sort priority` retains age ordering.
@@ -49,6 +50,32 @@ that ceiling is reached; a refusal is an unreadable set, not an empty one.
 Without `-t/--type`, human output ends with `N asks/ops hidden (-t ask to show)`
 when asks or ops match the other filters. The count is before pagination.
 The footer is absent at zero and from JSON output.
+
+## Why the list can change without a commit
+
+Suppose a task is waiting only for sign-off. Its one [gate](../external-blockers.md#gates-typed-blocks-that-lapse)
+has `recheck_at` set to 00:00:40 UTC. Run `sd ready` three times on the same
+day without editing the board. The stored status stays `blocked` throughout.
+
+| Read time (UTC) | Does the task appear? | Why? |
+|---|---|---|
+| 00:00:39 | No | The gate is still active. |
+| 00:00:40 | Yes | The gate lapses at the recheck instant. |
+| 00:00:41 | Yes | The task remains available for follow-up. |
+
+Lapse brings the decision back to your attention. It does not grant sign-off.
+Every gate must lapse, and other readiness checks still apply. A reader can
+reuse the board index, but it checks the time on each request. A saved list
+can go stale even at the same board revision.
+
+- An explicit deferral uses `defer_until`. By default a deferred task returns
+  when that time arrives if otherwise ready. An undated deferral never lapses.
+- An [external prerequisite](../external-blockers.md) must be recorded as
+  done and still pass when checked again. A false or unreadable condition
+  keeps that task out of the list.
+- A [push reader](../push-reads.md) that cannot prove freshness refuses the
+  whole read. The list is unknown. Neither cached facts nor a heartbeat
+  replace a fresh proof.
 
 ## Operator directive evidence
 

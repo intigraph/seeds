@@ -175,6 +175,47 @@ mod tests {
     }
 
     #[test]
+    fn proof_and_transport_log_windows_reset_independently() {
+        let mut state = Refusals::default();
+        let proof = ("read exceeded proof budget", "proof_budget");
+        let transport = ("local transport unavailable", "transport_unavailable");
+        let offset = LOG_EVERY_MS / 2;
+        let proof_due = LOG_EVERY_MS;
+        let transport_due = offset + LOG_EVERY_MS;
+
+        // Each counter pair is (total, pending) after this observation.
+        for (now, (message, code), journal, proof_counts, transport_counts) in [
+            (0, proof, Some((1, 0)), (1, 0), (0, 0)),
+            (offset, transport, Some((1, 0)), (1, 0), (1, 0)),
+            (offset + 1, transport, None, (1, 0), (2, 1)),
+            (proof_due - 1, proof, None, (2, 1), (2, 1)),
+            (proof_due, proof, Some((3, 1)), (3, 0), (2, 1)),
+            (proof_due + 1, proof, None, (4, 1), (2, 1)),
+            (transport_due - 1, transport, None, (4, 1), (3, 2)),
+            (transport_due, transport, Some((4, 2)), (4, 1), (4, 0)),
+        ] {
+            let (wire, log) = state.observe(now, message);
+            assert_eq!(result_reason(&wire), Some(code), "at {now} ms");
+            let expected = journal.map(|(total, suppressed)| {
+                format!(
+                    "sd read-stream: refusal reason={code} total={total} suppressed={suppressed} detail={wire}"
+                )
+            });
+            assert_eq!(log, expected, "at {now} ms");
+
+            let counters = state.counters();
+            for (reason, (total, pending)) in
+                [(proof.1, proof_counts), (transport.1, transport_counts)]
+            {
+                let expected = format!(
+                    "refusals_total{{reason={reason}}}={total} refusals_suppressed_pending{{reason={reason}}}={pending}"
+                );
+                assert!(counters.contains(&expected), "at {now} ms: {counters}");
+            }
+        }
+    }
+
+    #[test]
     fn unknown_text_never_becomes_a_label_and_wire_is_bounded_single_line() {
         let mut state = Refusals::default();
         for text in ["one arbitrary error", "another arbitrary error"] {

@@ -399,6 +399,40 @@ fn a_shared_scan_answers_exactly_like_an_uncached_backend() {
     }
 }
 
+#[test]
+fn a_warm_ready_index_rechecks_gates_in_both_time_directions() {
+    let (board, ids) = populated();
+    let reader = board.reader();
+    let plain = board.uncached();
+    let head = reader.store().transaction_head().unwrap();
+    let req = ReadyReq {
+        sort: Some("oldest".into()),
+        limit: Some(2),
+        ..Default::default()
+    };
+
+    assert_eq!(scans(&reader), 2, "prime both board graphs");
+    for (now, lapsed) in [(39, false), (40, true), (41, true), (39, false)] {
+        reader.sync_read_memo().unwrap();
+        assert_eq!(
+            answer(&reader, now, &req),
+            answer(&plain, now, &req),
+            "{now}"
+        );
+
+        // Check membership independently of where the page ends.
+        let ready = ready_ids(&reader, now);
+        assert_eq!(
+            ready.contains(&ids.lapsed_gate),
+            lapsed,
+            "short gate at {now}"
+        );
+        assert!(!ready.contains(&ids.active_gate), "long gate at {now}");
+        assert_eq!(reader.store().transaction_head().unwrap(), head);
+        assert_eq!(scans(&reader), 0, "warm selections at {now}");
+    }
+}
+
 /// Start the next read cold: another handle commits a fact outside the board.
 fn drop_memo(reader: &QuipuBackend, board: &Board) {
     let mut other =

@@ -876,3 +876,21 @@ The disabled path creates no diagnostic timers, captures, JSON allocations,
 markers or extra wire fields. Existing backend observations and coarse logs
 continue as before. Diagnostic lines contain only fixed field names, numbers and
 booleans; no query text, item values, source bindings or credentials are logged.
+
+## Measure an unlimited ready read across writes
+
+Run the offline census against a temporary board from the repository root.
+
+```sh
+SEEDS_ACTIVE=12 SEEDS_BLOCKED=4 SEEDS_CLOSED=4 cargo test --test ready_one_scan ready_census -- --ignored --nocapture
+```
+
+The first active seed blocks all four waiting seeds. The same reader returns
+12 rows cold, 12 warm and 12 after a title edit. Closing the prerequisite
+removes it and releases all four dependents, giving 15 rows. Adjust the three
+counts to scale the fixture, keeping at least one active seed.
+
+Each phase prints selection scans (`scans`), total observed queries, row and
+byte counts, and render and serialization times. The benchmark checks ordered
+IDs against an uncached read outside the timed intervals. It also checks the
+new title and compares membership independently of order.

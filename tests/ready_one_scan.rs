@@ -746,7 +746,7 @@ mod census {
         board
     }
 
-    fn measure(reader: &QuipuBackend, phase: &str) -> Vec<String> {
+    fn measure(reader: &QuipuBackend, phase: &str, expected_title: Option<&str>) -> Vec<String> {
         SCANS.with(|n| n.set(0));
         QUERIES.with(|n| n.set(0));
         let start = Instant::now();
@@ -767,6 +767,14 @@ mod census {
         assert!(!page.has_more && page.issues.len() == page.total);
         // Decode outside the measured intervals to check the actual wire order.
         let decoded: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        if let Some(title) = expected_title {
+            let prerequisite = id(0);
+            let row = decoded
+                .iter()
+                .find(|row| row["id"] == prerequisite)
+                .unwrap();
+            assert_eq!(row["title"], title, "{phase} prerequisite title");
+        }
         decoded
             .into_iter()
             .map(|row| row["id"].as_str().unwrap().to_owned())
@@ -781,18 +789,56 @@ mod census {
         let blocked = population("SEEDS_BLOCKED", 4);
         let closed = population("SEEDS_CLOSED", 4);
         let start = Instant::now();
-        let board = fixture(active, blocked, closed);
+        let mut board = fixture(active, blocked, closed);
         let reader = board.reader();
         eprintln!(
             "active={active} blocked={blocked} closed={closed} setup={:?}",
             start.elapsed()
         );
 
-        let cold = measure(&reader, "cold");
-        let warm = measure(&reader, "warm");
+        let cold = measure(&reader, "cold", None);
+        let warm = measure(&reader, "warm", None);
         let reference = ready_ids(&board.uncached(), 60);
         assert_eq!(reference.len(), active);
         assert!(cold == reference, "cold ready IDs or order differ");
         assert!(warm == reference, "warm ready IDs or order differ");
+
+        let prerequisite = [id(0)];
+        let title = "Renamed prerequisite";
+        engine::update(
+            &mut board.writer,
+            &ctx(2),
+            &prerequisite,
+            &UpdateReq {
+                title: Some(title.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut edited = measure(&reader, "metadata", Some(title));
+        assert!(
+            edited == ready_ids(&board.uncached(), 60),
+            "metadata ready IDs or order differ"
+        );
+        let mut expected = cold;
+        expected.sort_unstable();
+        edited.sort_unstable();
+        assert!(edited == expected, "title edit changed membership");
+
+        engine::close(&mut board.writer, &ctx(3), &prerequisite, None, false).unwrap();
+        let mut released = measure(&reader, "closed", None);
+        assert!(
+            released == ready_ids(&board.uncached(), 60),
+            "closed ready IDs or order differ"
+        );
+        released.sort_unstable();
+        assert!(
+            released != expected,
+            "closing prerequisite left membership unchanged"
+        );
+        assert!(
+            released.into_iter().eq((1..active + blocked).map(id)),
+            "expected the remaining active seeds and every released dependent"
+        );
     }
 }

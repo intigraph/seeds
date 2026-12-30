@@ -457,7 +457,8 @@ fn a_restart_replays_two_edits_but_cannot_serve_until_fresh_proof() {
     let list = ListReq::default();
     let uninterrupted = t.replica.list(&list, 6, 5000).unwrap();
     assert_eq!(uninterrupted.value.issues[0].title, "final");
-    assert!(saved < first && first < uninterrupted.progress.source_tx);
+    let last = t.replica.stream_request().unwrap().since;
+    assert!(saved < first && first < last);
 
     let mut resumed =
         StreamBoard::resume(GRAPH, t.manifest.clone(), &t.binding, &t.public, &image).unwrap();
@@ -477,7 +478,7 @@ fn a_restart_replays_two_edits_but_cannot_serve_until_fresh_proof() {
         cursors.push(resumed.applied_source_tx().unwrap());
     }
     cursors.dedup();
-    assert_eq!(cursors, [saved, first, uninterrupted.progress.source_tx]);
+    assert_eq!(cursors, [saved, first, last]);
 
     resumed.challenge([4; 16], 9).unwrap();
     assert!(resumed.list(&list, 9, 5000).is_err());

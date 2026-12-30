@@ -690,3 +690,109 @@ fn only_list_prints_dependent_counts() {
         assert_eq!(row, &listed[row["id"].as_str().unwrap()]);
     }
 }
+
+mod census {
+    use super::*;
+    use seeds::backend::{SeedWrite, WriteBatch};
+    use seeds::model::Seed;
+    use std::time::Instant;
+
+    fn population(name: &str, default: usize) -> usize {
+        match std::env::var(name) {
+            Ok(value) => value.parse().unwrap(),
+            Err(std::env::VarError::NotPresent) => default,
+            Err(error) => panic!("{name} {error}"),
+        }
+    }
+
+    fn id(index: usize) -> String {
+        format!("sd-{index:08}")
+    }
+
+    fn fixture(active: usize, blocked: usize, closed: usize) -> Board {
+        assert!(active > 0, "the first active seed is the prerequisite");
+        let mut board = Board::new();
+        let at = ctx(1);
+        let total = active + blocked + closed;
+        for start in (0..total).step_by(500) {
+            let mut batch = WriteBatch {
+                source: "seeds:fixture".into(),
+                ..Default::default()
+            };
+            for i in start..total.min(start + 500) {
+                let done = i >= active + blocked;
+                let mut seed = Seed {
+                    id: id(i),
+                    title: format!("Synthetic task {i}"),
+                    issue_type: "task".into(),
+                    priority: (i % 5) as u8,
+                    status: if done { "closed" } else { "open" }.into(),
+                    created_at: at.now.clone(),
+                    updated_at: at.now.clone(),
+                    closed_at: done.then(|| at.now.clone()),
+                    revision: 1,
+                    ..Default::default()
+                };
+                if i >= active && !done {
+                    seed.blocked_on.insert(id(0));
+                }
+                batch.seeds.push(SeedWrite {
+                    seed,
+                    expected_revision: None,
+                });
+            }
+            board.writer.commit(&batch, &at).unwrap();
+        }
+        board
+    }
+
+    fn measure(reader: &QuipuBackend, phase: &str) -> Vec<String> {
+        SCANS.with(|n| n.set(0));
+        QUERIES.with(|n| n.set(0));
+        let start = Instant::now();
+        reader.sync_read_memo().unwrap();
+        let page = engine::ready(reader, &ctx(60), &ReadyReq::default(), None).unwrap();
+        let rows = seeds::output::seeds_json(&page.issues);
+        let render = start.elapsed();
+        let start = Instant::now();
+        let json = rows.to_string();
+        let serialize = start.elapsed();
+        eprintln!(
+            "{phase} rows={} bytes={} scans={} queries={} render={render:?} serialize={serialize:?}",
+            page.issues.len(),
+            json.len(),
+            SCANS.with(Cell::get),
+            QUERIES.with(Cell::get)
+        );
+        assert!(!page.has_more && page.issues.len() == page.total);
+        // Decode outside the measured intervals to check the actual wire order.
+        let decoded: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        decoded
+            .into_iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// SEEDS_ACTIVE=30000 SEEDS_BLOCKED=10000 SEEDS_CLOSED=10000 cargo test --release --test ready_one_scan ready_census -- --ignored --nocapture
+    #[test]
+    #[ignore = "synthetic unlimited ready JSON benchmark"]
+    fn ready_census() {
+        let active = population("SEEDS_ACTIVE", 12);
+        let blocked = population("SEEDS_BLOCKED", 4);
+        let closed = population("SEEDS_CLOSED", 4);
+        let start = Instant::now();
+        let board = fixture(active, blocked, closed);
+        let reader = board.reader();
+        eprintln!(
+            "active={active} blocked={blocked} closed={closed} setup={:?}",
+            start.elapsed()
+        );
+
+        let cold = measure(&reader, "cold");
+        let warm = measure(&reader, "warm");
+        let reference = ready_ids(&board.uncached(), 60);
+        assert_eq!(reference.len(), active);
+        assert!(cold == reference, "cold ready IDs or order differ");
+        assert!(warm == reference, "warm ready IDs or order differ");
+    }
+}

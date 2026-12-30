@@ -442,6 +442,59 @@ fn a_restart_resumes_its_snapshot_and_tails_the_stream_from_its_cursor() {
 }
 
 #[test]
+fn a_restart_replays_two_edits_but_cannot_serve_until_fresh_proof() {
+    let mut t = Tree::new();
+    t.prove(1, 1, 2);
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_of(&t.replica, dir.path());
+    let saved = t.replica.stream_request().unwrap().since;
+
+    retitle(&mut t, "intermediate");
+    t.prove(2, 3, 4);
+    let first = t.replica.stream_request().unwrap().since;
+    retitle(&mut t, "final");
+    t.prove(3, 5, 6);
+    let list = ListReq::default();
+    let uninterrupted = t.replica.list(&list, 6, 5000).unwrap();
+    assert_eq!(uninterrupted.value.issues[0].title, "final");
+    assert!(saved < first && first < uninterrupted.progress.source_tx);
+
+    let mut resumed =
+        StreamBoard::resume(GRAPH, t.manifest.clone(), &t.binding, &t.public, &image).unwrap();
+    let req = resumed.stream_request().unwrap();
+    assert_eq!(req.since, saved);
+    assert!(resumed.list(&list, 7, 5000).is_err());
+    let (mut session, open) =
+        Session::open(t.source.store(), &req, "restart".into(), t.key.clone()).unwrap();
+    resumed.apply_frame(open.event, &open.data, 7).unwrap();
+    assert!(resumed.list(&list, 7, 5000).is_err());
+
+    let (frames, _) = session.poll(t.source.store(), 100, None).unwrap();
+    let mut cursors = vec![saved];
+    for f in frames {
+        resumed.apply_frame(f.event, &f.data, 8).unwrap();
+        assert!(resumed.list(&list, 8, 5000).is_err());
+        cursors.push(resumed.applied_source_tx().unwrap());
+    }
+    cursors.dedup();
+    assert_eq!(cursors, [saved, first, uninterrupted.progress.source_tx]);
+
+    resumed.challenge([4; 16], 9).unwrap();
+    assert!(resumed.list(&list, 9, 5000).is_err());
+    let (frames, answered) = session.poll(t.source.store(), 100, Some([4; 16])).unwrap();
+    assert!(answered);
+    for f in frames {
+        resumed.apply_frame(f.event, &f.data, 10).unwrap();
+    }
+    let got = resumed.list(&list, 10, 5000).unwrap();
+    assert_eq!(
+        got.value.issues[0].title,
+        uninterrupted.value.issues[0].title
+    );
+    assert_eq!(got.progress.source_tx, uninterrupted.progress.source_tx);
+}
+
+#[test]
 fn a_snapshot_resumes_only_under_its_own_pin_and_committed_bootstrap() {
     let t = Tree::new();
     let dir = tempfile::tempdir().unwrap();

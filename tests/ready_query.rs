@@ -30,7 +30,13 @@ fn put(store: &mut Store, graph: &str, facts: &[(&str, &str, Value)]) {
 }
 
 fn ids(store: &Store, text: &str) -> Vec<String> {
-    let mut ids: Vec<_> = query(store, text)
+    let mut ids = ordered_ids(store, text);
+    ids.sort();
+    ids
+}
+
+fn ordered_ids(store: &Store, text: &str) -> Vec<String> {
+    query(store, text)
         .unwrap()
         .rows()
         .iter()
@@ -38,9 +44,7 @@ fn ids(store: &Store, text: &str) -> Vec<String> {
             Value::Str(id) => id.clone(),
             other => panic!("unexpected identifier: {other:?}"),
         })
-        .collect();
-    ids.sort();
-    ids
+        .collect()
 }
 
 fn fixture() -> Store {
@@ -192,15 +196,15 @@ fn shared_prerequisite_preserves_ready_multiplicity() {
     assert_ready(|| diamond("closed", "closed"), &["both", "single"]);
 }
 
-fn assert_ready(fixture: impl Fn() -> Store, expected: &[&str]) {
-    // Separate connections and caches: the reference cannot warm the candidate.
-    let store = fixture();
-    let old_store = fixture();
-    let old = format!(
+/// The original one-group ready definition, projecting `select` and joining
+/// the `extra` patterns to each ready item.
+fn reference_query(select: &str, extra: &str) -> String {
+    format!(
         "PREFIX schema: <{}> PREFIX quechua: <{}> PREFIX seeds: <{}>
-         SELECT ?id WHERE {{ GRAPH <{GRAPH}> {{
+         SELECT {select} WHERE {{ GRAPH <{GRAPH}> {{
            ?item seeds:status \"open\" .
            ?item a schema:Action ; schema:identifier ?id .
+           {extra}
            FILTER NOT EXISTS {{ ?item seeds:issueType \"ops\" }}
            FILTER NOT EXISTS {{ ?item seeds:issueType \"ask\" }}
            FILTER NOT EXISTS {{ ?item quechua:blockedOn ?blocker .
@@ -210,7 +214,14 @@ fn assert_ready(fixture: impl Fn() -> Store, expected: &[&str]) {
         vocab::SCHEMA,
         vocab::QUECHUA,
         vocab::SEEDS
-    );
+    )
+}
+
+fn assert_ready(fixture: impl Fn() -> Store, expected: &[&str]) {
+    // Separate connections and caches: the reference cannot warm the candidate.
+    let store = fixture();
+    let old_store = fixture();
+    let old = reference_query("?id", "");
     let candidate = format!("{} LIMIT 10000", vocab::ready_query(GRAPH));
     let old = format!("{old} LIMIT 10000");
     #[cfg(not(target_arch = "wasm32"))]
@@ -251,5 +262,150 @@ fn assert_ready(fixture: impl Fn() -> Store, expected: &[&str]) {
             counts(&old_profile) <= 1,
             "pinned quipu must not count the entire graph once per row"
         );
+    }
+}
+
+/// A committed priority edit seen through a second connection to a store file.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::disallowed_methods)]
+mod priority_edit {
+    use super::*;
+    use seeds::backend::Ctx;
+    use seeds::engine::{self, CreateReq, Filter, ReadyReq, UpdateReq};
+    use seeds::quipu_backend::QuipuBackend;
+
+    fn ctx(second: u32) -> Ctx {
+        Ctx {
+            now: format!("2026-01-01T00:00:{second:02}Z"),
+            actor: "tester".into(),
+            prefix: "sd".into(),
+            claims: Default::default(),
+        }
+    }
+
+    fn create(b: &mut QuipuBackend, second: u32, priority: &str) -> String {
+        let req = CreateReq {
+            title: format!("item {second}"),
+            priority: Some(priority.into()),
+            ..Default::default()
+        };
+        engine::create(b, &ctx(second), &req).unwrap().0.id
+    }
+
+    /// Every read, in order and with repeats kept, equals both the expected
+    /// list and the reference query on a fresh connection.
+    fn assert_reads(path: &str, cached: &QuipuBackend, cases: &[(Filter, &str, Vec<&str>)]) {
+        let reference = Store::open(path).unwrap();
+        let uncached = QuipuBackend::read_only(Store::open(path).unwrap(), GRAPH);
+        cached.sync_read_memo().unwrap();
+        for (filter, bound, expected) in cases {
+            let text = reference_query(
+                "?id ?priority",
+                &format!("?item seeds:priority ?priority . {bound}"),
+            );
+            let text = format!("{text} ORDER BY ?priority LIMIT 10000");
+            assert_eq!(
+                &ordered_ids(&reference, &text),
+                expected,
+                "reference {bound}"
+            );
+            let req = ReadyReq {
+                filter: filter.clone(),
+                ..Default::default()
+            };
+            // The second cached read is answered from what the first one kept.
+            for (name, reader) in [
+                ("uncached", &uncached),
+                ("cached", cached),
+                ("warm", cached),
+            ] {
+                let page = engine::ready(reader, &ctx(30), &req, None).unwrap();
+                let got: Vec<_> = page.issues.iter().map(|s| s.id.as_str()).collect();
+                assert_eq!(&got, expected, "{name} {bound}");
+                assert_eq!(page.total, expected.len(), "{name} {bound}");
+                assert!(!page.has_more, "{name} {bound}");
+            }
+        }
+    }
+
+    #[test]
+    fn dependents_of_a_closed_prerequisite_reorder_without_loss_or_repeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ready.db").to_str().unwrap().to_string();
+        let mut writer = QuipuBackend::writable(Store::open(&path).unwrap(), GRAPH).unwrap();
+        let shared = create(&mut writer, 1, "2");
+        let steady = create(&mut writer, 2, "1");
+        let moved = create(&mut writer, 3, "3");
+        for (second, id) in [(4, &steady), (5, &moved)] {
+            engine::dep_add(&mut writer, &ctx(second), id, &shared, "blocks").unwrap();
+        }
+        let mut cached = QuipuBackend::read_only(Store::open(&path).unwrap(), GRAPH);
+        cached.set_read_memo(true);
+        let (steady, moved) = (steady.as_str(), moved.as_str());
+
+        let exact = |p: &str| Filter {
+            priority: Some(p.into()),
+            ..Default::default()
+        };
+        let at_most = |p: &str| Filter {
+            priority_max: Some(p.into()),
+            ..Default::default()
+        };
+        let at_least = |p: &str| Filter {
+            priority_min: Some(p.into()),
+            ..Default::default()
+        };
+        // Unfiltered, each exact priority the edit touches, and both bounds.
+        let cases = |[all, p0, p1, p3, max1, min1]: [Vec<&'static str>; 6]| {
+            let id = |name: &str| if name == "steady" { steady } else { moved };
+            let ids = |names: Vec<&str>| names.into_iter().map(id).collect::<Vec<_>>();
+            [
+                (Filter::default(), "", ids(all)),
+                (exact("0"), "FILTER(?priority = 0)", ids(p0)),
+                (exact("1"), "FILTER(?priority = 1)", ids(p1)),
+                (exact("3"), "FILTER(?priority = 3)", ids(p3)),
+                (at_most("1"), "FILTER(?priority <= 1)", ids(max1)),
+                (at_least("1"), "FILTER(?priority >= 1)", ids(min1)),
+            ]
+        };
+
+        // While the prerequisite is open, neither dependent is ready.
+        let only_shared = [(Filter::default(), "", vec![shared.as_str()])];
+        assert_reads(&path, &cached, &only_shared);
+
+        engine::close(
+            &mut writer,
+            &ctx(6),
+            std::slice::from_ref(&shared),
+            Some("done"),
+            false,
+        )
+        .unwrap();
+        let before = cases([
+            vec!["steady", "moved"],
+            vec![],
+            vec!["steady"],
+            vec!["moved"],
+            vec!["steady"],
+            vec!["steady", "moved"],
+        ]);
+        assert_reads(&path, &cached, &before);
+
+        let head = cached.store().transaction_head().unwrap();
+        let edit = UpdateReq {
+            priority: Some("0".into()),
+            ..Default::default()
+        };
+        engine::update(&mut writer, &ctx(7), &[moved.to_string()], &edit).unwrap();
+        assert!(cached.store().transaction_head().unwrap() > head);
+        let after = cases([
+            vec!["moved", "steady"],
+            vec!["moved"],
+            vec!["steady"],
+            vec![],
+            vec!["moved", "steady"],
+            vec!["steady"],
+        ]);
+        assert_reads(&path, &cached, &after);
     }
 }

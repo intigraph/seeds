@@ -178,6 +178,56 @@ mod tests {
             .is_some());
     }
     #[test]
+    fn reader_compares_the_sum_of_split_phases_with_the_slow_threshold() {
+        let ready = category("ready");
+        // No single phase is slow; only the sum reaches the threshold.
+        for (below, at) in [
+            ([332, 333, 334], [333, 333, 334]),
+            ([332, 333, 334], [332, 334, 334]),
+            ([332, 333, 334], [332, 333, 335]),
+        ] {
+            assert_eq!(below.iter().sum::<u64>(), SLOW_MS - 1);
+            assert_eq!(at.iter().sum::<u64>(), SLOW_MS);
+            let mut reader = Reader::default();
+            assert_eq!(reader.observe(0, ready, below, false), None);
+            assert!(!reader.emitted(ready));
+            // The prompt success neither starts the window nor counts as suppressed.
+            assert_eq!(
+                reader.observe(1, ready, at, false),
+                Some(format!(
+                    "sd read-stream: phase_span side=reader category=ready accept_to_render_ms={} render_ms={} send_ms={} failed=false suppressed=0",
+                    at[0], at[1], at[2]
+                ))
+            );
+        }
+    }
+    #[test]
+    fn reader_reports_a_short_ready_failure_after_a_prompt_success() {
+        let ready = category("ready");
+        let mut reader = Reader::default();
+        assert_eq!(reader.observe(0, ready, [332, 333, 334], false), None);
+        // The whole line is pinned, so it can carry no field beyond this metadata.
+        assert_eq!(
+            reader.observe(1, ready, [1, 2, 3], true).as_deref(),
+            Some("sd read-stream: phase_span side=reader category=ready accept_to_render_ms=1 render_ms=2 send_ms=3 failed=true suppressed=0")
+        );
+    }
+    #[test]
+    fn reader_list_span_does_not_suppress_a_simultaneous_ready_span() {
+        let (list, ready) = (category("list"), category("ready"));
+        let mut reader = Reader::default();
+        assert_eq!(
+            reader.observe(7, list, [400, 500, 600], false).as_deref(),
+            Some("sd read-stream: phase_span side=reader category=list accept_to_render_ms=400 render_ms=500 send_ms=600 failed=false suppressed=0")
+        );
+        // A second list span is inside the list window; ready keeps its own.
+        assert_eq!(reader.observe(7, list, [400, 500, 600], false), None);
+        assert_eq!(
+            reader.observe(7, ready, [333, 333, 334], false).as_deref(),
+            Some("sd read-stream: phase_span side=reader category=ready accept_to_render_ms=333 render_ms=333 send_ms=334 failed=false suppressed=0")
+        );
+    }
+    #[test]
     fn client_reports_complete_and_incomplete_round_trips_without_arguments() {
         let mut span = Client::new("read-stream-query", Instant::now());
         span.connected = Some(2);

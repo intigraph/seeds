@@ -253,7 +253,11 @@ fn answer(b: &QuipuBackend, now: u32, req: &ReadyReq) -> String {
 }
 
 fn ready_ids(b: &QuipuBackend, now: u32) -> Vec<String> {
-    engine::ready(b, &ctx(now), &ReadyReq::default(), None)
+    filtered_ready_ids(b, now, &ReadyReq::default())
+}
+
+fn filtered_ready_ids(b: &QuipuBackend, now: u32, req: &ReadyReq) -> Vec<String> {
+    engine::ready(b, &ctx(now), req, None)
         .unwrap()
         .issues
         .into_iter()
@@ -396,6 +400,48 @@ fn a_shared_scan_answers_exactly_like_an_uncached_backend() {
                 "{status} other={other_statuses}"
             );
         }
+    }
+}
+
+#[test]
+fn a_shared_ready_scan_stays_neutral_across_filters() {
+    let (board, ids) = populated();
+    let reader = board.reader();
+    let plain = board.uncached();
+    let head = reader.store().transaction_head().unwrap();
+    let picked = ReadyReq {
+        filter: Filter {
+            labels: vec!["picked".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ops = ReadyReq {
+        filter: Filter {
+            issue_type: Some("ops".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let all = ReadyReq::default();
+    let picked_ids = filtered_ready_ids(&plain, 60, &picked);
+    let ops_ids = filtered_ready_ids(&plain, 60, &ops);
+    let all_ids = filtered_ready_ids(&plain, 60, &all);
+    assert!(!picked_ids.is_empty() && !ops_ids.is_empty());
+    assert!(picked_ids.iter().all(|id| !ops_ids.contains(id)));
+    assert!(all_ids.contains(&ids.open) && !picked_ids.contains(&ids.open));
+
+    for (req, expected, scans) in [
+        (&picked, &picked_ids, 2),
+        (&ops, &ops_ids, 0),
+        (&all, &all_ids, 0),
+        (&picked, &picked_ids, 0),
+    ] {
+        SCANS.with(|n| n.set(0));
+        reader.sync_read_memo().unwrap();
+        assert_eq!(&filtered_ready_ids(&reader, 60, req), expected, "{req:?}");
+        assert_eq!(SCANS.with(Cell::get), scans, "{req:?}");
+        assert_eq!(reader.store().transaction_head().unwrap(), head);
     }
 }
 

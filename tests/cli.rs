@@ -5,6 +5,8 @@
 // filesystem the core is barred from (clippy.toml).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+#[path = "cli/list_deferral.rs"]
+mod list_deferral;
 #[path = "../src/native/test_tcp.rs"]
 mod test_tcp;
 

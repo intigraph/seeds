@@ -6,6 +6,7 @@
 use quipu::applier::Outcome;
 use quipu::asof_share::{self, Limits, Request};
 use quipu::replicate_source::{Frame, Session, StreamRequest};
+use quipu::replicate_wire::event;
 use quipu::signing::SigningIdentity;
 use ring::signature::Ed25519KeyPair;
 use seeds::backend::{Backend, Ctx};
@@ -202,11 +203,7 @@ fn disconnect_expiry_clock_change_and_bad_signature_refuse_bounded_reads() {
     assert!(t.replica.apply_frame("quipu.changes", "{}", 13).is_err());
 }
 
-#[test]
-fn a_partial_transaction_stays_invisible_until_the_shared_commit_barrier() {
-    let mut t = Tree::new();
-    t.prove(1, 1, 2);
-    t.session = t.session.with_part_max_len(1024);
+fn multipart_edit(t: &mut Tree) -> Vec<Frame> {
     engine::update(
         &mut t.source,
         &ctx(),
@@ -218,7 +215,15 @@ fn a_partial_transaction_stays_invisible_until_the_shared_commit_barrier() {
         },
     )
     .unwrap();
-    let (frames, _) = t.session.poll(t.source.store(), 100, None).unwrap();
+    t.session.poll(t.source.store(), 100, None).unwrap().0
+}
+
+#[test]
+fn a_partial_transaction_stays_invisible_until_the_shared_commit_barrier() {
+    let mut t = Tree::new();
+    t.prove(1, 1, 2);
+    t.session = t.session.with_part_max_len(1024);
+    let frames = multipart_edit(&mut t);
     assert!(
         frames.iter().any(|f| f.event.ends_with("begin")),
         "{frames:?}"
@@ -439,6 +444,68 @@ fn a_restart_resumes_its_snapshot_and_tails_the_stream_from_its_cursor() {
     let got = resumed.list(&ListReq::default(), 6, 5000).unwrap();
     assert_eq!(got.value.issues[0].title, "later");
     assert_eq!(got.progress.source_tx, t.source.snapshot(None).unwrap().tx);
+}
+
+#[test]
+fn a_restart_mid_edit_replays_the_whole_transaction_once() {
+    let mut t = Tree::new();
+    t.prove(1, 1, 2);
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_of(&t.replica, dir.path());
+    let saved = t.replica.stream_request().unwrap().since;
+    let list = ListReq::default();
+    let before = t.replica.list(&list, 2, 5000).unwrap().value.issues;
+
+    t.session = t.session.with_part_max_len(1024);
+    let frames = multipart_edit(&mut t);
+    let commit = frames
+        .iter()
+        .position(|f| f.event == event::TX_COMMIT)
+        .unwrap();
+    assert_eq!(frames[0].event, event::TX_BEGIN);
+    assert_eq!(frames[1].event, event::TX_PART);
+    for f in &frames[..commit] {
+        assert!(matches!(
+            t.replica.apply_frame(f.event, &f.data, 3).unwrap(),
+            Outcome::Buffered { .. }
+        ));
+        assert_eq!(t.replica.applied_source_tx(), Some(saved));
+        assert_eq!(t.replica.list(&list, 3, 5000).unwrap().value.issues, before);
+    }
+
+    // Only the uninterrupted control receives the rest of this session.
+    t.feed(frames.into_iter().skip(commit).collect(), 4);
+    t.prove(2, 5, 6);
+    let expected = t.replica.list(&list, 6, 5000).unwrap();
+    assert_eq!(expected.value.issues.len(), 1);
+    assert_eq!(expected.value.issues[0].title, "committed after barrier");
+    assert_eq!(expected.value.issues[0].assignee.as_deref(), Some("reader"));
+    assert!(t.replica.applied_source_tx().unwrap() > saved);
+
+    t.replica =
+        StreamBoard::resume(GRAPH, t.manifest.clone(), &t.binding, &t.public, &image).unwrap();
+    let req = t.replica.stream_request().unwrap();
+    assert_eq!(req.since, saved);
+    assert!(t.replica.list(&list, 7, 5000).is_err());
+    let (session, open) =
+        Session::open(t.source.store(), &req, "restart".into(), t.key.clone()).unwrap();
+    t.session = session.with_part_max_len(1024);
+    t.replica.apply_frame(open.event, &open.data, 7).unwrap();
+    let (replay, _) = t.session.poll(t.source.store(), 100, None).unwrap();
+    let mut applied = 0;
+    for f in replay {
+        let outcome = t.replica.apply_frame(f.event, &f.data, 8).unwrap();
+        if matches!(outcome, Outcome::Applied { .. }) {
+            assert_eq!(f.event, event::TX_COMMIT);
+            applied += 1;
+        }
+        assert!(t.replica.list(&list, 8, 5000).is_err());
+    }
+    assert_eq!(applied, 1);
+    t.prove(3, 9, 10);
+    let got = t.replica.list(&list, 10, 5000).unwrap();
+    assert_eq!(got.progress.source_tx, expected.progress.source_tx);
+    assert_eq!(got.value.issues, expected.value.issues);
 }
 
 #[test]

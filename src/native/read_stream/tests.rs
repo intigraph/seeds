@@ -257,13 +257,12 @@ fn ready_hauls_is_opt_in_on_the_reader_wire() {
 }
 
 #[test]
-fn ready_selection_excludes_reservations_after_a_signed_update() {
+fn ready_selection_excludes_reservations_and_tracks_signed_prerequisite_changes() {
     use crate::quipu_backend::ReadPhase;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static QUERIES: AtomicUsize = AtomicUsize::new(0);
     let mut f = Fixture::new();
-    f.prove(1, 3);
     let select = |f: &mut Fixture, now, queries| {
         let (ids, _, _) = f
             .board
@@ -280,7 +279,14 @@ fn ready_selection_excludes_reservations_after_a_signed_update() {
         assert_eq!(ids, f.source.ready_ids(None).unwrap());
         ids
     };
-    assert_eq!(select(&mut f, 4, 1), std::slice::from_ref(&f.id));
+    let prove_and_check = |f: &mut Fixture, nonce, now, expected: &str| {
+        f.prove(nonce, now);
+        let ids = [expected];
+        assert_eq!(select(f, now + 1, 1), ids);
+        assert_eq!(select(f, now + 2, 0), ids);
+    };
+    let prerequisite = f.id.clone();
+    prove_and_check(&mut f, 1, 3, &prerequisite);
     engine::create(
         &mut f.source,
         &context(),
@@ -302,21 +308,18 @@ fn ready_selection_excludes_reservations_after_a_signed_update() {
     .unwrap()
     .0
     .id;
-    engine::dep_add(&mut f.source, &context(), &waiting, &f.id, "blocks").unwrap();
-    f.prove(2, 1503);
-    assert_eq!(select(&mut f, 1504, 1), std::slice::from_ref(&f.id));
-    assert_eq!(select(&mut f, 1505, 0), std::slice::from_ref(&f.id));
+    engine::dep_add(&mut f.source, &context(), &waiting, &prerequisite, "blocks").unwrap();
+    prove_and_check(&mut f, 2, 1503, &prerequisite);
 
-    engine::close(
-        &mut f.source,
-        &context(),
-        std::slice::from_ref(&f.id),
-        Some("done"),
-        false,
-    )
-    .unwrap();
-    f.prove(3, 3003);
-    assert_eq!(select(&mut f, 3004, 1), [waiting]);
+    let ids = std::slice::from_ref(&prerequisite);
+    engine::close(&mut f.source, &context(), ids, Some("done"), false).unwrap();
+    prove_and_check(&mut f, 3, 3003, &waiting);
+
+    engine::reopen(&mut f.source, &context(), ids, None).unwrap();
+    prove_and_check(&mut f, 4, 4503, &prerequisite);
+
+    engine::close(&mut f.source, &context(), ids, Some("done"), false).unwrap();
+    prove_and_check(&mut f, 5, 6003, &waiting);
 }
 
 #[test]
@@ -4047,9 +4050,9 @@ fn update_during_copy(f: &mut Fixture, nonce: u8) {
 fn pause_steps(
     refresh: &mut snapshot::Refresh,
     count: usize,
-) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
     let (entered, waiting) = mpsc::channel();
-    let (resume, gate) = mpsc::channel();
+    let (resume, gate) = mpsc::sync_channel(0);
     refresh.step_hook = Some(Box::new(move |step| {
         if (1..=count).contains(&step) {
             entered.send(()).unwrap();
@@ -4309,15 +4312,16 @@ fn snapshot_shutdown_and_lineage_end_cancel_without_waiting() {
         let (waiting, resume) = pause_steps(&mut refresh, 1);
         snapshot::refresh_if_due(&f.board, &path, &mut refresh, 0);
         waiting.recv_timeout(Duration::from_secs(5)).unwrap();
-        let started = Instant::now();
         if end {
             refresh.end_lineage(&path);
             refresh.applied();
             assert!(!refresh.due(snapshot::REFRESH_EVERY_MS));
         }
         drop(refresh);
-        assert!(started.elapsed() < Duration::from_millis(250));
-        resume.send(()).unwrap();
+        // The rendezvous can only succeed if cancellation returned while
+        // the worker was still paused. Its receive timeout bounds a join.
+        resume.send(()).expect("cancellation waited for the worker");
+        let started = Instant::now();
         while fs::read_dir(&dir).unwrap().count() > usize::from(!end) {
             assert!(started.elapsed() < Duration::from_secs(5));
             thread::sleep(Duration::from_millis(1));

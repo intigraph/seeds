@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.51.5] - 2026-12-30
+
+### Fixed
+
+- *(remote)* Register the empty ephemeral graph with a new project (#642) ([8de7f84](https://github.com/scbrown/seeds/commit/8de7f843f163d960b783c51fc05f35a7d710c356))
+
+### Testing
+
+- *(ready)* Check shared dependents reorder after a priority edit (#639) ([2d36e65](https://github.com/scbrown/seeds/commit/2d36e652a1429fd62036e39d73b73d070213abf1))
+- *(ready)* Measure unlimited reads across board changes (#640) ([8d463b5](https://github.com/scbrown/seeds/commit/8d463b5854e5fb01bb885e2f576a7eadf88ebd53))
+- *(hauls)* Keep bound order when member ranks cross after binding (#641) ([22598c5](https://github.com/scbrown/seeds/commit/22598c56b6f4594eb6e4d34af5925407fac986d6))
+
+### Perf
+
+- *(intake)* Filter recent closures before joining item metadata (#644) ([01c68b6](https://github.com/scbrown/seeds/commit/01c68b6511a62ff6facd1e641e568d54bf9389d1))
+
 ## [0.51.4] - 2026-12-30
 
 ### Documentation

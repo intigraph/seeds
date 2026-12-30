@@ -747,3 +747,34 @@ fn ready_hauls_refuse_incomplete_or_inconsistent_reads() {
         );
     }
 }
+
+#[test]
+fn ready_hauls_withdraws_and_restores_group_when_second_member_is_blocked() {
+    let (mut b, c, ids) = members(&["a", "a", "a"]);
+    let group = haul::create(&mut b, &c, "Group", &ids[..2], &[], plan()).unwrap();
+    let read = |b: &QuipuBackend| engine::ready_hauls(b, &c, &Default::default(), None).unwrap();
+    let (_, initial) = read(&b);
+
+    engine::dep_add(&mut b, &c, &ids[1], &ids[2], "blocks").unwrap();
+    let (page, bound) = read(&b);
+    assert!(bound.is_empty());
+    assert_eq!(page.total, 1);
+    assert_eq!(page.issues.len(), 1);
+    assert_eq!(page.issues[0].id, ids[2]);
+
+    engine::dep_remove(&mut b, &c, &ids[1], &ids[2], "blocks").unwrap();
+    let (page, bound) = read(&b);
+    assert_eq!(page.total, 2);
+    assert_eq!(page.issues.len(), 2);
+    assert_eq!(page.issues[0].id, group.id);
+    assert_eq!(page.issues[1].id, ids[2]);
+    assert_eq!(bound.len(), 1);
+    let restored = &bound[&group.id];
+    assert_eq!(restored.len(), 2);
+    let current = b.snapshot(None).unwrap();
+    for (member, id) in restored.iter().zip(&ids[..2]) {
+        assert_eq!(&member.id, id);
+        assert_eq!(member.revision, current.seeds[id].revision);
+    }
+    assert!(restored[1].revision > initial[&group.id][1].revision);
+}

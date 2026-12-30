@@ -4,6 +4,30 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.51.4] - 2026-12-30
+
+### Documentation
+
+- *(read-stream)* Distinguish ready timeouts from proof refusals (#629) ([542ab90](https://github.com/scbrown/seeds/commit/542ab909ac7d88cc510851e3838c8460f848fb89))
+- *(haul)* Check member status and readiness after a yield (#632) ([7f7eafd](https://github.com/scbrown/seeds/commit/7f7eafdd9d19a0ac480f66334dc69005616f3441))
+
+### Testing
+
+- *(ready)* Verify row multiplicity across shared prerequisites (#621) ([2674eac](https://github.com/scbrown/seeds/commit/2674eac91518a224aff28268907d8fbc587b5ee1))
+- *(ready)* Verify shared scans across alternating priority filters (#622) ([2b92e2e](https://github.com/scbrown/seeds/commit/2b92e2eecb7474cb005e80ea1fc78fd1bbff96e7))
+- *(projection)* Require fresh proof after replaying two edits on restart (#624) ([7b4134d](https://github.com/scbrown/seeds/commit/7b4134d98c05196e3489c0decdaa9897e8ac92bb))
+- *(storage)* Verify read memo isolation across graphs on one database (#625) ([7619652](https://github.com/scbrown/seeds/commit/761965253fc910b845d666d8dbf785e9cce2707a))
+- *(show)* Compare mixed and reversed reads after adding a comment (#626) ([15350bb](https://github.com/scbrown/seeds/commit/15350bbec255bafaf88ed8516dc92035710217dd))
+- *(stream)* Cover restart during a multipart edit (#627) ([f4071a5](https://github.com/scbrown/seeds/commit/f4071a5ec4654f76b8070ebee0761b7ac23902ba))
+- *(ready)* Cover two tasks sharing a foreign condition (#628) ([176f505](https://github.com/scbrown/seeds/commit/176f5051f6407ecc39babe16303174c09f65a0de))
+- *(cli)* Cover yield recovery and rebinding of unfinished work (#630) ([994a987](https://github.com/scbrown/seeds/commit/994a987e445dd0d55552685dcfdee97bb4cb1628))
+- *(hauls)* Keep ready groups intact across blockers, filters and page limits (#631) ([b5b212b](https://github.com/scbrown/seeds/commit/b5b212b075169e5c04707d7892d1fe3e455a3b7b))
+- *(ready)* Measure unlimited cold and warm JSON reads on synthetic boards (#633) ([6fa191b](https://github.com/scbrown/seeds/commit/6fa191bf7d63f88029f7a33792afa1da3823fae1))
+- *(reader)* Verify independent proof and transport refusal windows (#634) ([e60b1c9](https://github.com/scbrown/seeds/commit/e60b1c92502633670cc3c8a9b692841d0df18763))
+- *(cli)* Verify explicit Claude haul estimates and budget refusal (#635) ([3c590c4](https://github.com/scbrown/seeds/commit/3c590c4843b48ca37359dff7095dc9f55de518fd))
+- *(read-stream)* Cover split slow phases and per-category span limits (#638) ([d57b80c](https://github.com/scbrown/seeds/commit/d57b80cdd96b8425944e158001468b53ca889cc5))
+- *(reader)* Check freshness histograms for mixed reads around five seconds (#637) ([ca08aa9](https://github.com/scbrown/seeds/commit/ca08aa9753d3a5393ded2beeb367145a89589d03))
+
 ## [0.51.3] - 2026-12-30
 
 ### Documentation

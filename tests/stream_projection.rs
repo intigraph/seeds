@@ -6,6 +6,7 @@
 use quipu::applier::Outcome;
 use quipu::asof_share::{self, Limits, Request};
 use quipu::replicate_source::{Frame, Session, StreamRequest};
+use quipu::replicate_wire::event;
 use quipu::signing::SigningIdentity;
 use ring::signature::Ed25519KeyPair;
 use seeds::backend::{Backend, Ctx};
@@ -459,10 +460,10 @@ fn a_restart_mid_edit_replays_the_whole_transaction_once() {
     let frames = multipart_edit(&mut t);
     let commit = frames
         .iter()
-        .position(|f| f.event.ends_with("commit"))
+        .position(|f| f.event == event::TX_COMMIT)
         .unwrap();
-    assert!(frames[0].event.ends_with("begin"));
-    assert!(commit > 1, "expected data between begin and commit");
+    assert_eq!(frames[0].event, event::TX_BEGIN);
+    assert_eq!(frames[1].event, event::TX_PART);
     for f in &frames[..commit] {
         assert!(matches!(
             t.replica.apply_frame(f.event, &f.data, 3).unwrap(),
@@ -479,7 +480,7 @@ fn a_restart_mid_edit_replays_the_whole_transaction_once() {
     assert_eq!(expected.value.issues.len(), 1);
     assert_eq!(expected.value.issues[0].title, "committed after barrier");
     assert_eq!(expected.value.issues[0].assignee.as_deref(), Some("reader"));
-    assert!(expected.progress.source_tx > saved);
+    assert!(t.replica.applied_source_tx().unwrap() > saved);
 
     t.replica =
         StreamBoard::resume(GRAPH, t.manifest.clone(), &t.binding, &t.public, &image).unwrap();
@@ -495,7 +496,7 @@ fn a_restart_mid_edit_replays_the_whole_transaction_once() {
     for f in replay {
         let outcome = t.replica.apply_frame(f.event, &f.data, 8).unwrap();
         if matches!(outcome, Outcome::Applied { .. }) {
-            assert!(f.event.ends_with("commit"));
+            assert_eq!(f.event, event::TX_COMMIT);
             applied += 1;
         }
         assert!(t.replica.list(&list, 8, 5000).is_err());

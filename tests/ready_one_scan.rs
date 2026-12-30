@@ -527,16 +527,11 @@ fn a_commit_is_never_answered_from_the_previous_scan() {
     }
 }
 
-#[test]
-fn an_external_blocker_is_still_evaluated_on_every_ready() {
-    let mut board = Board::new();
-    let b = &mut board.writer;
-    let id = mk(b, 1, task("external prerequisite"));
-    foreign_status(b, "open", Op::Assert);
+fn require_foreign_closed(b: &mut QuipuBackend, id: &str, n: u32) {
     blockers::engine::add(
         b,
-        &ctx(3),
-        &id,
+        &ctx(n),
+        id,
         Blocker {
             iri: FOREIGN.into(),
             graph: Some(FOREIGN_GRAPH.into()),
@@ -545,10 +540,19 @@ fn an_external_blocker_is_still_evaluated_on_every_ready() {
             state: State::Unknown,
             observed_at: None,
             actor: "tester".into(),
-            created_at: ctx(3).now,
+            created_at: ctx(n).now,
         },
     )
     .unwrap();
+}
+
+#[test]
+fn an_external_blocker_is_still_evaluated_on_every_ready() {
+    let mut board = Board::new();
+    let b = &mut board.writer;
+    let id = mk(b, 1, task("external prerequisite"));
+    foreign_status(b, "open", Op::Assert);
+    require_foreign_closed(b, &id, 3);
     foreign_status(b, "closed", Op::Assert);
     assert!(blockers::engine::reconcile(b, &ctx(6), &id)
         .unwrap()
@@ -567,6 +571,37 @@ fn an_external_blocker_is_still_evaluated_on_every_ready() {
     assert!(ready_ids(&reader, 60).is_empty(), "before the memo syncs");
     reader.sync_read_memo().unwrap();
     assert!(ready_ids(&reader, 60).is_empty(), "after the memo syncs");
+}
+
+#[test]
+fn a_shared_foreign_condition_only_gates_its_two_dependents() {
+    let mut board = Board::new();
+    let b = &mut board.writer;
+    let first = mk(b, 1, task("first dependent"));
+    let second = mk(b, 2, task("second dependent"));
+    let independent = mk(b, 3, task("independent"));
+    foreign_status(b, "closed", Op::Assert);
+    require_foreign_closed(b, &first, 4);
+    require_foreign_closed(b, &second, 5);
+
+    let reader = board.reader();
+    let plain = board.uncached();
+    let mut all = vec![first, second, independent.clone()];
+    all.sort();
+    let check = |expected: &[String]| {
+        let mut ids = ready_ids(&reader, 60);
+        assert_eq!(ids, ready_ids(&plain, 60));
+        ids.sort();
+        assert_eq!(ids, expected);
+    };
+
+    reader.sync_read_memo().unwrap();
+    check(&all);
+    // Keep the same memo across both changes to the foreign graph.
+    foreign_status(&mut board.writer, "closed", Op::Retract);
+    check(std::slice::from_ref(&independent));
+    foreign_status(&mut board.writer, "closed", Op::Assert);
+    check(&all);
 }
 
 /// Ready items that others depend on, one per dependency type in turn.

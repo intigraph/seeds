@@ -140,6 +140,59 @@ fn fixture() -> Store {
 
 #[test]
 fn correlated_blockers_preserve_ready_membership_and_multiplicity() {
+    assert_ready(
+        fixture,
+        &["closed", "foreign", "missing", "plain", "tombstone", "two"],
+    );
+}
+
+fn diamond(shared: &str, extra: &str) -> Store {
+    let mut store = Store::open_in_memory().unwrap();
+    let action = Value::Ref(store.intern(&vocab::schema("Action")).unwrap());
+    let rdf_type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    let status = vocab::seeds("status");
+    let identifier = vocab::schema("identifier");
+    let blocked_on = vocab::quechua("blockedOn");
+    for (id, state) in [
+        ("shared", shared),
+        ("extra", extra),
+        ("both", "open"),
+        ("single", "open"),
+    ] {
+        let subject = format!("urn:item:{id}");
+        put(
+            &mut store,
+            GRAPH,
+            &[
+                (&subject, rdf_type, action.clone()),
+                (&subject, &identifier, Value::Str(id.into())),
+                (&subject, &status, Value::Str(state.into())),
+            ],
+        );
+    }
+    let shared = Value::Ref(store.intern("urn:item:shared").unwrap());
+    let extra = Value::Ref(store.intern("urn:item:extra").unwrap());
+    put(
+        &mut store,
+        GRAPH,
+        &[
+            ("urn:item:both", &blocked_on, shared.clone()),
+            ("urn:item:both", &blocked_on, extra),
+            ("urn:item:single", &blocked_on, shared),
+        ],
+    );
+    store
+}
+
+#[test]
+fn shared_prerequisite_preserves_ready_multiplicity() {
+    assert_ready(|| diamond("open", "open"), &["extra", "shared"]);
+    assert_ready(|| diamond("open", "closed"), &["shared"]);
+    assert_ready(|| diamond("closed", "open"), &["extra", "single"]);
+    assert_ready(|| diamond("closed", "closed"), &["both", "single"]);
+}
+
+fn assert_ready(fixture: impl Fn() -> Store, expected: &[&str]) {
     // Separate connections and caches: the reference cannot warm the candidate.
     let store = fixture();
     let old_store = fixture();
@@ -158,7 +211,6 @@ fn correlated_blockers_preserve_ready_membership_and_multiplicity() {
         vocab::QUECHUA,
         vocab::SEEDS
     );
-    let expected = vec!["closed", "foreign", "missing", "plain", "tombstone", "two"];
     let candidate = format!("{} LIMIT 10000", vocab::ready_query(GRAPH));
     let old = format!("{old} LIMIT 10000");
     #[cfg(not(target_arch = "wasm32"))]

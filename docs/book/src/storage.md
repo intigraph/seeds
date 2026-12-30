@@ -15,7 +15,12 @@ by a separate metadata row. The default IRI is
 A seed is an entity in that graph, at `https://seeds.local/item/<id>`.
 
 **Ephemeral seeds** (`sd create --ephemeral`, br's flag) live in a sibling
-graph, `<project IRI>#seeds-ephemeral`, created the first time one is written.
+graph, `<project IRI>#seeds-ephemeral`. On a quipu server the first write that
+registers the project's graphs also registers this one, empty, so a client that
+follows both graphs (quipu's change feed refuses an IRI it has never seen) works
+before the first ephemeral seed. An older project gets it with its next
+`sd create`. If the server does not let the client create it (401 or 403), a
+shared write says so and continues; an ephemeral write fails.
 Every read (`show`, `list`, `search`, `count`, ...) sees both graphs as one
 project, and the seed's `--json` carries `"ephemeral": true`. A pendant, an
 export and `sd sync` carry only the project graph, so an ephemeral seed is

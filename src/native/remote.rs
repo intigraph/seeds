@@ -206,6 +206,22 @@ const SUBJECT_PAGE: usize = 5000;
 /// carries `LIMIT ROW_CAP` and takes a full answer as a truncated one.
 const ROW_CAP: usize = 10_000;
 
+/// Select recent subjects first so the evaluator can look up status, type
+/// and identifier only for those subjects. Keep DISTINCT and LIMIT outside
+/// the join: aliases can share an id and a recent subject may have reopened.
+pub(super) fn closed_window_query(graph: &str, since: &str, limit: usize) -> String {
+    format!(
+        "SELECT DISTINCT ?id WHERE {{ GRAPH <{graph}> {{ \
+         {{ ?s <{}> ?closed . FILTER(STR(?closed) >= \"{}\") }} \
+         ?s <{}> \"closed\" ; <{}> ?id ; a <{}> . }} }} LIMIT {limit}",
+        term::closed_at(),
+        escape_literal(since),
+        term::status(),
+        term::identifier(),
+        term::work_item()
+    )
+}
+
 /// The classes of the subjects seeds writes into a project graph: seeds
 /// (`schema:Action`) and their comments (`schema:Comment`). Every other IRI a
 /// seed's facts mention (principals, shuttle runs, other seeds) is an
@@ -1776,9 +1792,6 @@ impl RemoteBackend {
         since: Option<&str>,
         cap: Option<usize>,
     ) -> Result<Option<BTreeSet<String>>> {
-        let time = since.map_or_else(String::new, |since| {
-            format!("FILTER(STR(?closed) >= \"{}\") ", escape_literal(since))
-        });
         // Over the cap is answered by cap + 1 distinct ids: DISTINCT, so an
         // alias subject repeating an id cannot hide one past the cap.
         let (select, limit) = match cap {
@@ -1787,13 +1800,21 @@ impl RemoteBackend {
         };
         let mut ids = BTreeSet::new();
         for graph in self.both_graphs() {
-            let sparql = format!(
-                "{select} ?id WHERE {{ GRAPH <{graph}> {{ ?s <{}> \"closed\" ; <{}> ?closed ; <{}> ?id ; a <{}> . {time}}} }} LIMIT {limit}",
-                term::status(),
-                term::closed_at(),
-                term::identifier(),
-                term::work_item()
-            );
+            let sparql = match (cap, since) {
+                (Some(_), Some(date)) => closed_window_query(&graph, date, limit),
+                _ => {
+                    let time = since.map_or_else(String::new, |date| {
+                        format!("FILTER(STR(?closed) >= \"{}\") ", escape_literal(date))
+                    });
+                    format!(
+                        "{select} ?id WHERE {{ GRAPH <{graph}> {{ ?s <{}> \"closed\" ; <{}> ?closed ; <{}> ?id ; a <{}> . {time}}} }} LIMIT {limit}",
+                        term::status(),
+                        term::closed_at(),
+                        term::identifier(),
+                        term::work_item()
+                    )
+                }
+            };
             let (rows, truncated) = self.select_marked(&sparql, None)?;
             if truncated || rows.len() >= limit {
                 return Ok(None);

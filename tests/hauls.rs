@@ -846,3 +846,52 @@ fn ready_hauls_pages_two_groups_without_splitting_members() {
     assert_eq!(bound.len(), 1);
     assert_eq!(bound[&first.id], groups[&first.id]);
 }
+
+#[test]
+fn ready_hauls_keep_bound_order_when_member_ranks_cross_after_binding() {
+    let (mut b, c, ids) = members(&["a", "a", "a"]);
+    let (head, tail, loose) = (&ids[0], &ids[1], &ids[2]);
+    let rank = |b: &mut QuipuBackend, ranks: [&str; 3]| {
+        for (id, rank) in ids.iter().zip(ranks) {
+            let req = engine::UpdateReq {
+                priority: Some("2".into()),
+                rank: Some(rank.into()),
+                ..Default::default()
+            };
+            engine::update(b, &c, std::slice::from_ref(id), &req).unwrap();
+        }
+    };
+    rank(&mut b, ["1", "3", "2"]);
+    let group = haul::create(&mut b, &c, "Group", &ids[..2], &[], plan()).unwrap();
+    let stored = b.snapshot(None).unwrap().seeds[&group.id].clone();
+
+    // The loose item sits between the members, so only the head's rank can
+    // decide which side of it the group lands on.
+    for (ranks, board, view) in [
+        (["1", "3", "2"], [head, loose, tail], [&group.id, loose]),
+        (["3", "1", "2"], [tail, loose, head], [loose, &group.id]),
+        (["1", "3", "2"], [head, loose, tail], [&group.id, loose]),
+    ] {
+        rank(&mut b, ranks);
+        let ordinary = engine::ready(&b, &c, &Default::default(), None).unwrap();
+        let rows: Vec<_> = ordinary.issues.iter().map(|s| &s.id).collect();
+        assert_eq!(rows, board, "{ranks:?}");
+
+        let (page, bound) = engine::ready_hauls(&b, &c, &Default::default(), None).unwrap();
+        let rows: Vec<_> = page.issues.iter().map(|s| &s.id).collect();
+        assert_eq!(rows, view, "{ranks:?}");
+        assert_eq!(page.total, 2);
+        let row = page.issues.iter().find(|s| s.id == group.id).unwrap();
+        assert_eq!(row.rank.as_deref(), Some(ranks[0]));
+
+        // Members are the current board rows, still in the order they were bound.
+        let current = b.snapshot(None).unwrap();
+        assert_eq!(bound.len(), 1);
+        assert_eq!(
+            bound[&group.id],
+            [current.seeds[head].clone(), current.seeds[tail].clone()]
+        );
+        assert_eq!(current.seeds[&group.id], stored);
+        assert_eq!(haul::show(&b, &group.id).unwrap(), group);
+    }
+}

@@ -747,3 +747,102 @@ fn ready_hauls_refuse_incomplete_or_inconsistent_reads() {
         );
     }
 }
+
+#[test]
+fn ready_hauls_withdraws_and_restores_group_when_second_member_is_blocked() {
+    let (mut b, c, ids) = members(&["a", "a", "a"]);
+    let group = haul::create(&mut b, &c, "Group", &ids[..2], &[], plan()).unwrap();
+    let read = |b: &QuipuBackend| engine::ready_hauls(b, &c, &Default::default(), None).unwrap();
+    let (_, initial) = read(&b);
+
+    engine::dep_add(&mut b, &c, &ids[1], &ids[2], "blocks").unwrap();
+    let (page, bound) = read(&b);
+    assert!(bound.is_empty());
+    assert_eq!(page.total, 1);
+    assert_eq!(page.issues.len(), 1);
+    assert_eq!(page.issues[0].id, ids[2]);
+
+    engine::dep_remove(&mut b, &c, &ids[1], &ids[2], "blocks").unwrap();
+    let (page, bound) = read(&b);
+    assert_eq!(page.total, 2);
+    assert_eq!(page.issues.len(), 2);
+    assert_eq!(page.issues[0].id, group.id);
+    assert_eq!(page.issues[1].id, ids[2]);
+    assert_eq!(bound.len(), 1);
+    let restored = &bound[&group.id];
+    assert_eq!(restored.len(), 2);
+    let current = b.snapshot(None).unwrap();
+    for (member, id) in restored.iter().zip(&ids[..2]) {
+        assert_eq!(&member.id, id);
+        assert_eq!(member.revision, current.seeds[id].revision);
+    }
+    assert!(restored[1].revision > initial[&group.id][1].revision);
+}
+
+#[test]
+fn ready_hauls_pages_two_groups_without_splitting_members() {
+    let (mut b, c, ids) = members(&["a"; 5]);
+    // Both tails sort before their heads, and the loose item falls between the heads.
+    for (id, rank) in ids.iter().zip(["3", "1", "5", "2", "4"]) {
+        engine::update(
+            &mut b,
+            &c,
+            std::slice::from_ref(id),
+            &engine::UpdateReq {
+                priority: Some("2".into()),
+                rank: Some(rank.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let first = haul::create(&mut b, &c, "First", &ids[..2], &[], plan()).unwrap();
+    let second = haul::create(&mut b, &c, "Second", &ids[2..4], &[], plan()).unwrap();
+    let read = |limit, filter| {
+        let req = engine::ReadyReq {
+            limit,
+            filter,
+            ..Default::default()
+        };
+        engine::ready_hauls(&b, &c, &req, None).unwrap()
+    };
+    let (all, groups) = read(None, Default::default());
+    assert_eq!(all.total, 3);
+    assert_eq!(all.issues.len(), 3);
+    assert_eq!(all.issues[0].id, first.id);
+    assert_eq!(all.issues[1].id, ids[4]);
+    assert_eq!(all.issues[2].id, second.id);
+    assert_eq!(groups.len(), 2);
+    for (group, pair) in [(&first, &ids[..2]), (&second, &ids[2..4])] {
+        let members = &groups[&group.id];
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].id, pair[0]);
+        assert_eq!(members[1].id, pair[1]);
+    }
+
+    for limit in 1..=3 {
+        let (page, bound) = read(Some(limit), Default::default());
+        assert_eq!(page.total, all.total);
+        assert_eq!(page.issues, all.issues[..limit]);
+        assert_eq!(bound[&first.id], groups[&first.id]);
+        if limit < 3 {
+            assert_eq!(bound.len(), 1);
+        } else {
+            assert_eq!(bound, groups);
+        }
+    }
+
+    let mut eligible = ids.clone();
+    eligible.remove(3);
+    let (page, bound) = read(
+        None,
+        engine::Filter {
+            ids: eligible,
+            ..Default::default()
+        },
+    );
+    assert_eq!(page.total, 2);
+    assert_eq!(page.issues, all.issues[..2]);
+    assert_eq!(bound.len(), 1);
+    assert_eq!(bound[&first.id], groups[&first.id]);
+}

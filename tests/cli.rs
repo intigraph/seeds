@@ -5002,10 +5002,12 @@ fn haul_commands_share_plan_and_preserve_order() {
     assert_eq!(removed["members"][1]["position"], 2);
     assert_eq!(removed, sb.json(&["haul", "show", id]));
     assert!(sb.ok(&["haul", "show", id]).contains("(default)"));
+    sb.ok(&["close", &b]); // Keep the removed task out of the ready list.
     let running = sb.json(&["haul", "start", id, "--job", "runner"]);
     assert_eq!(running["state"], "running");
     assert_eq!(running["job"], "runner");
     assert!(running["started_at"].is_string());
+    sb.ok(&["close", &a]);
     let file = sb.work().join("actuals.json");
     let actuals = serde_json::json!({"members":[{"id":a,"outcome":"done","context_before":0,"context_after":42000},{"id":c,"outcome":"not-started"}],"wall_seconds":90,"pr_urls":["https://example.org/project/changes/2"]});
     let finish = [
@@ -5028,8 +5030,16 @@ fn haul_commands_share_plan_and_preserve_order() {
     }
     std::fs::write(&file, actuals.to_string()).unwrap();
     let ended = sb.json(&finish);
+    assert_eq!(ended["state"], "handed-off");
+    assert_eq!(ended["reason"], "yield");
     assert_eq!(ended["actuals"], actuals);
     assert_eq!(ended, sb.json(&finish));
+
+    let remainder = sb.json(&["ready", "--hauls"]);
+    assert_eq!(remainder.as_array().unwrap().len(), 1);
+    assert_eq!(remainder[0]["id"], c);
+    assert_eq!(remainder[0]["status"], "open");
+    assert_eq!(remainder, sb.json(&["ready"]));
     assert_eq!(ended, sb.json(&["haul", "show", id]));
     let text = sb.ok(&["haul", "show", id]);
     for part in [
@@ -5043,6 +5053,27 @@ fn haul_commands_share_plan_and_preserve_order() {
     ] {
         assert!(text.contains(part), "{text}");
     }
+
+    let peer = make("peer", "1");
+    let successor = sb.json(&["haul", "create", "Successor", &c, &peer]);
+    let next_id = successor["id"].as_str().unwrap();
+    assert_eq!(ended, sb.json(&["haul", "show", id]));
+    let ready = sb.json(&["ready", "--hauls"]);
+    assert_eq!(ready.as_array().unwrap().len(), 1);
+    assert_eq!(ready[0]["id"], next_id);
+    assert_eq!(ready[0]["issue_type"], "haul");
+    let members = ready[0]["bound_members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["id"], c);
+    assert_eq!(members[1]["id"], peer);
+
+    let refused = sb.run(&["haul", "create", "Duplicate", &c, &peer]);
+    assert_eq!(code(&refused), 5);
+    assert!(String::from_utf8_lossy(&refused.stderr)
+        .contains(&format!("{c} already belongs to open haul {next_id}")));
+    assert_eq!(ended, sb.json(&["haul", "show", id]));
+    assert_eq!(successor, sb.json(&["haul", "show", next_id]));
+    assert_eq!(ready, sb.json(&["ready", "--hauls"]));
 }
 
 #[test]

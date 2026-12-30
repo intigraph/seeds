@@ -4129,6 +4129,41 @@ fn snapshot_status_over_private_socket_needs_no_freshness_proof() {
 }
 
 #[test]
+fn snapshot_status_over_private_socket_reports_saved_tx_before_catch_up() {
+    let mut f = Fixture::new();
+    let path = staging(&f).join("image");
+    let pinned = f.board.applied_source_tx().unwrap();
+    update_during_copy(&mut f, 2);
+    let saved = f.board.applied_source_tx().unwrap();
+    assert!(saved > pinned);
+    let mut refresh = snapshot::Refresh::new(snapshot::Origin::Bootstrap);
+    assert!(finish_refresh(&f.board, &path, &mut refresh, 22));
+
+    f.config.snapshot = Some(path);
+    let (mut board, origin) = f.config.startup_board().unwrap();
+    assert!(matches!(origin, snapshot::Origin::Snapshot));
+    let refresh = snapshot::Refresh::startup(origin, f.config.snapshot.as_deref(), &board);
+    let listener = UnixListener::bind(&f.config.socket).unwrap();
+    fs::set_permissions(&f.config.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = f.config.clone();
+    let worker = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        timeout(&socket).unwrap();
+        let request: Request = receive(&mut socket, MAX_REQUEST).unwrap();
+        assert_eq!(request.command, STATUS);
+        let result = status_reply(&config, &request, &refresh, None).map_err(|e| e.message);
+        send(&mut socket, &result, MAX_REPLY).unwrap();
+    });
+    let out = status(&f.cfg, &f.config_path).unwrap();
+    worker.join().unwrap();
+    let value: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(value["snapshot_source_tx"], saved);
+    assert_eq!(value.get("snapshot_age_tx"), Some(&Value::Null));
+    let error = board.read(23, MAX_FRESH_MS, |_, _| Ok(())).unwrap_err();
+    assert!(error.message.contains("bounded freshness is UNKNOWN"));
+}
+
+#[test]
 fn snapshot_restart_limit_preserves_previous_image() {
     let mut f = Fixture::new();
     let dir = staging(&f);

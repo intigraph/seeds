@@ -4050,9 +4050,9 @@ fn update_during_copy(f: &mut Fixture, nonce: u8) {
 fn pause_steps(
     refresh: &mut snapshot::Refresh,
     count: usize,
-) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
     let (entered, waiting) = mpsc::channel();
-    let (resume, gate) = mpsc::channel();
+    let (resume, gate) = mpsc::sync_channel(0);
     refresh.step_hook = Some(Box::new(move |step| {
         if (1..=count).contains(&step) {
             entered.send(()).unwrap();
@@ -4312,15 +4312,16 @@ fn snapshot_shutdown_and_lineage_end_cancel_without_waiting() {
         let (waiting, resume) = pause_steps(&mut refresh, 1);
         snapshot::refresh_if_due(&f.board, &path, &mut refresh, 0);
         waiting.recv_timeout(Duration::from_secs(5)).unwrap();
-        let started = Instant::now();
         if end {
             refresh.end_lineage(&path);
             refresh.applied();
             assert!(!refresh.due(snapshot::REFRESH_EVERY_MS));
         }
         drop(refresh);
-        assert!(started.elapsed() < Duration::from_millis(250));
-        resume.send(()).unwrap();
+        // The rendezvous can only succeed if cancellation returned while
+        // the worker was still paused. Its receive timeout bounds a join.
+        resume.send(()).expect("cancellation waited for the worker");
+        let started = Instant::now();
         while fs::read_dir(&dir).unwrap().count() > usize::from(!end) {
             assert!(started.elapsed() < Duration::from_secs(5));
             thread::sleep(Duration::from_millis(1));

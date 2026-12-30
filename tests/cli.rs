@@ -5042,3 +5042,91 @@ fn ready_hauls_reserve_members_without_a_repository_until_closed() {
     assert_eq!(ordinary.as_array().unwrap().len(), 3);
     assert_eq!(sb.json(&["ready", "--hauls"]), ordinary);
 }
+
+#[test]
+fn haul_explicit_claude_plan_round_trips_and_over_budget_pair_stays_loose() {
+    let sb = Sandbox::new("haul-claude-plan");
+    // Descending ids, so member order cannot come from sorting them.
+    let pair = |title: &str| {
+        let mut pair = [1, 2].map(|n| {
+            let title = format!("{title} {n}");
+            sb.json(&["create", &title, "-l", "repo:example/project"])["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        });
+        pair.sort_by(|a, b| b.cmp(a));
+        pair
+    };
+    let create = |title: &str, [a, b]: &[String; 2], estimates: &str| {
+        sb.run(&[
+            "haul",
+            "create",
+            title,
+            a,
+            b,
+            "--for-harness",
+            "claude",
+            "--window-k",
+            "300",
+            "--estimate-k",
+            estimates,
+            "--json",
+        ])
+    };
+
+    let fits = pair("fits");
+    // A Codex default and a smaller Claude window: neither result below is
+    // reachable unless both flags override the configuration.
+    std::fs::write(
+        sb.work().join(".seeds/config.toml"),
+        "[haul]\nharness = \"codex\"\nclaude_window_k = 200\n",
+    )
+    .unwrap();
+    let made = create("Fits", &fits, "40,28");
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let made: Value = serde_json::from_slice(&made.stdout).unwrap();
+    let id = made["id"].as_str().unwrap();
+    let shown = sb.json(&["haul", "show", id]);
+    assert_eq!(shown, made);
+    assert_eq!(shown["state"], "ready");
+    assert_eq!(shown["plan"]["harness"], "claude");
+    assert_eq!(shown["plan"]["window_k"], 300);
+    // 113k start + 68k members + 15k reserve, inside 70% of the window.
+    assert_eq!(shown["planned_tokens"], 196_000);
+    assert_eq!(shown["limit_tokens"], 210_000);
+    let members = shown["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    for (i, k) in [40, 28].into_iter().enumerate() {
+        assert_eq!(members[i]["id"], fits[i]);
+        assert_eq!(members[i]["position"], i + 1);
+        assert_eq!(members[i]["estimate_k"], k);
+        assert_eq!(members[i]["defaulted"], false);
+    }
+
+    // One thousand tokens too many: refused whole, with nothing written.
+    let over = pair("over");
+    let show = || over.each_ref().map(|id| sb.json(&["show", id]));
+    let before = (show(), sb.json(&["ready", "--hauls"]));
+    let refused = create("Over", &over, "55,28");
+    assert_eq!(code(&refused), 5);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("plan exceeds window budget by 1000 tokens"),
+        "{stderr}"
+    );
+    let ready = sb.json(&["ready", "--hauls"]);
+    assert_eq!((show(), ready.clone()), before);
+    assert_eq!(ids(&sb.json(&["list", "-t", "haul"])), [id]);
+    let rows = ready.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for member in &over {
+        let row = rows.iter().find(|r| r["id"] == *member).unwrap();
+        assert_eq!(row["issue_type"], "task");
+        assert_eq!(row["status"], "open");
+    }
+}

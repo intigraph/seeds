@@ -649,6 +649,7 @@ pub(super) fn decode_resolution(body: &str, board: &str) -> Result<CreationResol
 
 #[cfg(test)]
 mod tests {
+    mod closed_window;
     mod concurrency;
 
     #[test]

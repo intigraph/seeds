@@ -266,6 +266,42 @@ fn scoped_multi_id_show_keeps_comments() {
     assert!(text.contains("first") && text.contains("second"), "{text}");
 }
 
+#[test]
+fn scoped_multi_id_show_matches_mixed_and_present_reads_after_comment_add() {
+    let (mut b, ids) = board();
+    let missing = "sd-missing";
+    let mixed = [ids[2].clone(), missing.into(), ids[0].clone()];
+    let present = [ids[2].clone(), ids[0].clone()];
+
+    let check = |b: &QuipuBackend, first_comments: &[&str]| {
+        let at = head(b);
+        let scoped = engine::show(b, &mixed, None).unwrap_err();
+        let whole = engine::show(b, &mixed, at).unwrap_err();
+        assert_eq!(scoped, whole);
+        assert_eq!(scoped, seeds::error::SdError::not_found(missing));
+
+        let scoped = engine::show(b, &present, None).unwrap();
+        let whole = engine::show(b, &present, at).unwrap();
+        assert_eq!(format!("{scoped:?}"), format!("{whole:?}"));
+        assert_eq!(scoped.len(), present.len());
+        for (view, id, expected) in [
+            (&scoped[0], &ids[2], &["second"][..]),
+            (&scoped[1], &ids[0], first_comments),
+        ] {
+            assert_eq!(&view.seed.id, id);
+            assert_eq!(view.comments.len(), expected.len());
+            for (comment, text) in view.comments.iter().zip(expected) {
+                assert_eq!(&comment.seed, id);
+                assert_eq!(comment.text, *text);
+            }
+        }
+    };
+
+    check(&b, &["first"]);
+    engine::comment_add(&mut b, &ctx(29), &ids[0], "follow-up", None).unwrap();
+    check(&b, &["first", "follow-up"]);
+}
+
 /// Finding 1: ids that would break an IRI term are percent-encoded. `show`
 /// refuses them exactly as a whole snapshot does, and a dependents read of
 /// them answers nothing rather than failing to parse.

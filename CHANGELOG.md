@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.51.3] - 2026-12-30
+
+### Documentation
+
+- *(ready)* Explain when timed gates return work to the list (#615) ([d415ef1](https://github.com/scbrown/seeds/commit/d415ef198ce5b2d953baa9800f765bccf7df3232))
+
+### Testing
+
+- *(reader)* Require renewed proof before serving warm ready rows (#612) ([1b38788](https://github.com/scbrown/seeds/commit/1b38788fccbbf2be46b42c18a2de173da8aaffd9))
+- *(ready)* Recheck timed gates on a warm index in both time directions (#613) ([e57644a](https://github.com/scbrown/seeds/commit/e57644a9f0ed95bd9b5b84d8e686112f630aab20))
+- *(list)* Cover deferral date selection before pagination (#617) ([84a8cc1](https://github.com/scbrown/seeds/commit/84a8cc1b5991667499eb7c10533e4dac8bd1f47a))
+- *(snapshot)* Verify successful refresh clears failures across restart (#616) ([bfb25ab](https://github.com/scbrown/seeds/commit/bfb25ab5d3285630e3afdb1a0749880067787f54))
+- *(reader)* Compare filtered list pages across proof expiry and renewal (#618) ([fc93aa5](https://github.com/scbrown/seeds/commit/fc93aa55cb6e416bf9e8b9da5867d2f7f5038b07))
+- *(read-stream)* Verify saved snapshot status before signed catch-up (#619) ([b4b886e](https://github.com/scbrown/seeds/commit/b4b886eefb5599c513a1add8b5c06f8883593073))
+- *(reader)* Verify warm ready selection after reopening a prerequisite (#620) ([e87bef7](https://github.com/scbrown/seeds/commit/e87bef72c861f8992cc04e5a12e4643ef9c15a4b))
+
 ## [0.51.2] - 2026-12-28
 
 ### Fixed

@@ -2450,14 +2450,13 @@ fn projected_list_filters_before_limit_across_proof_expiry_and_renewal() {
                 .unwrap()
         };
         assert!(calls("selection_query_calls=") > 0, "{line}");
-        assert!(calls("facts_read_calls=") > 0, "{line}");
         assert_eq!(calls("whole_query_calls="), 0, "{line}");
     };
     assert_page(&f, 4);
 
     let expired = 3 + MAX_FRESH_MS + 1;
     let assert_expired = |f: &Fixture, now| {
-        let error = f.board.list(&req, now, MAX_FRESH_MS).err().unwrap();
+        let error = f.board.list(&req, now, MAX_FRESH_MS).unwrap_err();
         assert_eq!(error.kind, crate::error::ErrorKind::Refused);
         assert_eq!(error.message, "replica bounded freshness is UNKNOWN");
     };

@@ -750,6 +750,15 @@ fn status_error(what: &str, code: u16, body: &str) -> SdError {
         .with_details(details)
 }
 
+/// The server answered, and refused this client's credential or its scope.
+/// Not a transport failure, a server error or an unreadable answer.
+fn refused_permission(e: &SdError) -> bool {
+    e.details
+        .as_ref()
+        .and_then(|d| d["http_status"].as_u64())
+        .is_some_and(|code| matches!(code, 401 | 403))
+}
+
 /// The `code` of quipu's typed refusal when a graph now lives in its own store.
 const GRAPH_MOVED_CODE: &str = "graph_moved";
 
@@ -2402,28 +2411,48 @@ impl RemoteBackend {
         // signs its writes (no bearer) can still write to graphs that exist;
         // /graph/create needs whatever write credential the server accepts.
         let existing = self.graph_iris();
+        let missing = |g: &String| !existing.as_ref().is_some_and(|e| e.contains(g));
+        let eph = crate::vocab::ephemeral_graph(&self.graph);
         let mut graphs = vec![self.graph.clone(), provenance_graph(&self.graph)];
         if ephemeral {
-            // Created on first use, so a project that never writes an
-            // ephemeral seed never has the graph.
-            graphs.push(crate::vocab::ephemeral_graph(&self.graph));
+            graphs.push(eph.clone());
         }
-        for g in graphs {
-            if existing.as_ref().is_some_and(|e| e.contains(&g)) {
-                continue;
-            }
-            let body = json!({ "graph": g }).to_string();
-            match self.post("/graph/create", "application/json", &body, true) {
-                Ok(_) => {}
-                // A server older than signed /graph/create refuses the signed
-                // request. Creating a graph is idempotent, so retry once with
-                // the bearer when one is configured.
-                Err(e) => return Err(e),
-            }
+        for g in graphs.iter().filter(|g| missing(g)) {
+            // Creating a graph is idempotent, and a graph this write needs
+            // must exist: any failure here stops the write.
+            self.create_graph(g)?;
         }
         self.graph_registered = true;
         self.ephemeral_registered |= ephemeral;
+        // Register the empty ephemeral sibling with the project. Quipu's
+        // change feed refuses a graph IRI it has never seen, so a client that
+        // follows both graphs of a new project failed until the first
+        // ephemeral seed. Only a listing that lacks it proves it missing.
+        if !ephemeral && existing.is_some() {
+            if !missing(&eph) {
+                self.ephemeral_registered = true;
+            } else {
+                match self.create_graph(&eph) {
+                    Ok(()) => self.ephemeral_registered = true,
+                    // This write does not use the sibling, so a server that
+                    // will not let this client create it does not stop it.
+                    // An ephemeral write still asks again, and still fails.
+                    Err(e) if refused_permission(&e) => eprintln!(
+                        "sd: this client may not create the project's empty ephemeral graph \
+                         <{eph}>; the write continues without it ({})",
+                        e.message
+                    ),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn create_graph(&self, graph: &str) -> Result<()> {
+        let body = json!({ "graph": graph }).to_string();
+        self.post("/graph/create", "application/json", &body, true)
+            .map(|_| ())
     }
 
     fn signed_graphs(&self) -> Result<ureq::Response> {
@@ -4813,6 +4842,7 @@ mod tests {
     mod blocker_lookup;
     mod child_slots;
     mod closed_children;
+    mod ephemeral_sibling;
     use super::*;
 
     #[test]

@@ -84,3 +84,29 @@ with `leads = ["supervisor"]` (empty by default). A listed lead can run
 This records the explanation and actor alongside the original job. The
 list checks the CLI actor name. Deployments must authenticate writers and
 protect configuration separately.
+
+## Choose what remains after a yield
+
+Suppose the original two-member haul `sd-h` finished with the report above.
+Use the IDs from your run to compare the report with the current board.
+
+```bash
+sd haul show sd-h --json
+sd show sd-a sd-b --json
+sd ready --hauls --json
+```
+
+1. Check that the haul has `state: handed-off` and `reason: yield`. In
+   `actuals.members`, `sd-a` is `done` and `sd-b` is `not-started`. The
+   PR in `actuals.pr_urls` covers `sd-a` in this example. Verify that link
+   against the PR description because the URL list belongs to the whole run.
+2. Match each ID to its current `status` in `sd show`. Suppose `sd-a` is
+   `closed` and `sd-b` is `open`. Only `sd-b` remains.
+3. Look for `sd-b` as a standalone row in [ready](ready.md#bound-hauls).
+   Select it when its turn comes. If it appears in another haul’s
+   `bound_members`, consider that haul as a unit. If it is missing, check
+   its blockers and haul membership before selecting it.
+
+A closed haul with `state: done` can still have an open member. If `sd-a`
+is open despite a reported PR, check what the PR delivered and what work
+remains before treating the seed as complete or starting it again.

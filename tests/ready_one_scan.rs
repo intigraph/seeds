@@ -289,14 +289,12 @@ fn an_uncached_ready_scans_each_board_graph_once() {
     let mut board = Board::new();
     mk(&mut board.writer, 1, task("one"));
     let reader = board.reader();
-    assert!(
-        board
-            .writer
-            .store()
-            .lookup(&vocab::ephemeral_graph(GRAPH))
-            .unwrap()
-            .is_none()
-    );
+    assert!(board
+        .writer
+        .store()
+        .lookup(&vocab::ephemeral_graph(GRAPH))
+        .unwrap()
+        .is_none());
     assert_eq!(scans(&reader), 1, "project graph only");
     assert_eq!(scans(&reader), 0, "same transaction head");
 
@@ -432,12 +430,10 @@ fn a_shared_ready_scan_stays_neutral_across_filters() {
     assert!(regular_ids.contains(&ids.open));
     assert!(!urgent_ids.is_empty());
     assert!(urgent_ids.iter().all(|id| !regular_ids.contains(id)));
-    assert!(
-        regular_ids
-            .iter()
-            .chain(&urgent_ids)
-            .all(|id| all_ids.contains(id))
-    );
+    assert!(regular_ids
+        .iter()
+        .chain(&urgent_ids)
+        .all(|id| all_ids.contains(id)));
 
     for (req, expected, scans) in [
         (&regular, &regular_ids, 2),
@@ -558,11 +554,9 @@ fn an_external_blocker_is_still_evaluated_on_every_ready() {
     foreign_status(b, "open", Op::Assert);
     require_foreign_closed(b, &id, 3);
     foreign_status(b, "closed", Op::Assert);
-    assert!(
-        blockers::engine::reconcile(b, &ctx(6), &id)
-            .unwrap()
-            .is_some()
-    );
+    assert!(blockers::engine::reconcile(b, &ctx(6), &id)
+        .unwrap()
+        .is_some());
     let reader = board.reader();
     let plain = board.uncached();
     reader.sync_read_memo().unwrap();

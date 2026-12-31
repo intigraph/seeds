@@ -41,7 +41,7 @@ mod waits;
 
 use serde_json::Value as Json;
 
-use crate::backend::{Backend, Ctx};
+use crate::backend::{Backend, Ctx, Presence};
 use crate::engine::{self, Filter};
 use crate::error::{ErrorKind, Result, SdError};
 use crate::output;
@@ -583,6 +583,45 @@ fn config_outcome(
     }
 }
 
+/// `store.opens` for a ledger that answered an existence check instead of
+/// being read whole. A graph without seeds is a warning, like a project id
+/// that is not there yet: the first write creates it, or it is the wrong one.
+fn presence_check(found: Presence, cfg: &Resolved) -> (&'static str, String) {
+    let label = ledger_label(cfg);
+    match found {
+        Presence::Seeds => (
+            "ok",
+            format!("{label} answers and holds seeds (not counted; `sd info` counts them)"),
+        ),
+        Presence::Empty => (
+            "ok",
+            format!("{label} answers; the graph is empty (0 seeds)"),
+        ),
+        Presence::NoSeeds => (
+            "warn",
+            format!(
+                "{label} answers, but the graph holds other facts and no seeds: check that it \
+                 is this project's graph"
+            ),
+        ),
+        Presence::Missing => (
+            "warn",
+            format!(
+                "{label} answers, but the server does not list the graph: nothing was written \
+                 to it yet (the first write creates it), it is the wrong graph, or this client \
+                 may not read it"
+            ),
+        ),
+        Presence::Unlisted => (
+            "warn",
+            format!(
+                "{label} answers and shows no facts, and the server's graph list could not be \
+                 read: UNKNOWN whether the graph exists"
+            ),
+        ),
+    }
+}
+
 /// `sd doctor`: read-only checks. Every check is reported; the exit code is 1
 /// when any check is an error (so a script or CI can gate on it), 0 otherwise.
 fn doctor(json: bool, cfg: &Resolved, b: &mut dyn Backend, a: &cli::DoctorArgs) -> Result<Outcome> {
@@ -644,54 +683,118 @@ fn doctor(json: bool, cfg: &Resolved, b: &mut dyn Backend, a: &cli::DoctorArgs) 
             None => {}
         }
     }
-    let snap = match b.snapshot(None) {
-        Ok(s) => {
-            add(
-                "store.opens",
-                "ok",
-                format!(
-                    "{} seeds, {} comments at tx {}",
-                    s.seeds.len(),
-                    s.comments.len(),
-                    s.tx
-                ),
-            );
-            Some(s)
+    // Why the checks that need every seed did not run, when they did not.
+    let not_opened = || {
+        (
+            "skipped",
+            "UNKNOWN: not checked, because store.opens failed".to_string(),
+        )
+    };
+    let presence = b.presence();
+    // Read every seed of a local store. A remote one is shared: reading a
+    // whole board there can outrun the server's query budget and holds it up
+    // for everyone else, so that takes an explicit --full.
+    let mut whole = match &presence {
+        Ok(None) => match b.snapshot(None) {
+            Ok(s) => {
+                add(
+                    "store.opens",
+                    "ok",
+                    format!(
+                        "{} seeds, {} comments at tx {}",
+                        s.seeds.len(),
+                        s.comments.len(),
+                        s.tx
+                    ),
+                );
+                Ok(s)
+            }
+            Err(e) => {
+                add("store.opens", "error", e.message.clone());
+                Err(not_opened())
+            }
+        },
+        Ok(Some(found)) => {
+            let (status, msg) = presence_check(*found, cfg);
+            add("store.opens", status, msg);
+            Err((
+                "skipped",
+                "not checked: it needs every seed of the remote ledger; `sd doctor --full` \
+                 reads them all"
+                    .to_string(),
+            ))
         }
         Err(e) => {
             add("store.opens", "error", e.message.clone());
-            None
+            Err(not_opened())
         }
     };
-    // The exact COUNT (slower than the existence check every other command
-    // runs), so the report says how much there is. --quick runs it too: an
-    // old-vocabulary ledger reads as empty, which every other check would
-    // report as healthy.
-    match b.legacy_items() {
-        Ok(0) => add(
-            "store.vocabulary",
-            "ok",
-            "no items in seeds' old vocabulary".into(),
-        ),
-        Ok(n) => add(
-            "store.vocabulary",
-            "error",
-            old_vocabulary(&ledger_label(cfg), &format!("{n} item(s)")).message,
-        ),
-        Err(e) => add("store.vocabulary", "error", e.message.clone()),
+    let label = ledger_label(cfg);
+    match &presence {
+        // The server just failed a cheaper read: do not send it another.
+        Err(_) => {
+            let (status, msg) = not_opened();
+            add("store.vocabulary", status, msg);
+        }
+        Ok(Some(_)) if !a.full => match b.legacy_present() {
+            Ok(false) => add(
+                "store.vocabulary",
+                "ok",
+                "no seeds:revision fact, which every item in seeds' old vocabulary has".into(),
+            ),
+            Ok(true) => add(
+                "store.vocabulary",
+                "error",
+                old_vocabulary(&label, "old-vocabulary data").message,
+            ),
+            Err(e) => add("store.vocabulary", "error", e.message.clone()),
+        },
+        // The exact COUNT (slower than the existence check every other
+        // command runs), so the report says how much there is. --quick runs
+        // it too on a local store: an old-vocabulary ledger reads as empty,
+        // which every other check would report as healthy.
+        Ok(_) => match b.legacy_items() {
+            Ok(0) => add(
+                "store.vocabulary",
+                "ok",
+                "no items in seeds' old vocabulary".into(),
+            ),
+            Ok(n) => add(
+                "store.vocabulary",
+                "error",
+                old_vocabulary(&label, &format!("{n} item(s)")).message,
+            ),
+            Err(e) => add("store.vocabulary", "error", e.message.clone()),
+        },
+    }
+    if a.full && matches!(presence, Ok(Some(_))) {
+        // Asked for by name, so failing to read it is an error, not a skip.
+        whole = b.snapshot(None).map_err(|e| {
+            (
+                "error",
+                format!("the whole ledger could not be read: {}", e.message),
+            )
+        });
     }
     hints.insert(
         "store.vocabulary",
         "sd cutover export (old sd), then sd cutover import (this sd) into a new store".into(),
     );
-    if let Some(snap) = &snap {
-        // The same validation `sd import` applies to a pendant: shapes,
-        // single-valued fields, dangling blocks edges. The one expensive
-        // check (it exports the whole ledger), so --quick skips it.
-        if a.quick {
-            add("ledger.valid", "skipped", "skipped by --quick".into());
-        } else {
-            match pendant_of(b).and_then(|p| {
+    // The same validation `sd import` applies to a pendant: shapes,
+    // single-valued fields, dangling blocks edges. The one expensive check on
+    // a local store (it exports the whole ledger), so --quick skips it.
+    if a.quick {
+        add("ledger.valid", "skipped", "skipped by --quick".into());
+    } else if let Err((status, why)) = &whole {
+        add("ledger.valid", status, why.clone());
+    }
+    if let Err((status, why)) = &whole {
+        add("deps.targets_exist", status, why.clone());
+        add("deps.no_cycles", status, why.clone());
+    }
+    if let Ok(snap) = &whole {
+        if !a.quick {
+            match pendant_of_snapshot(snap).and_then(|p| {
                 let nt = p.export_nt().unwrap_or_default().to_string();
                 Ok(crate::validate::validate_ledger(
                     &nt,
@@ -2249,7 +2352,11 @@ fn remote_export_outcome(
 /// and export that. `export.nt` depends only on the ledger, so this is
 /// byte-identical to exporting the store itself.
 fn pendant_of(b: &dyn Backend) -> Result<pendant::Pendant> {
-    let snap = b.snapshot(None)?;
+    pendant_of_snapshot(&b.snapshot(None)?)
+}
+
+/// [`pendant_of`] for a snapshot already read.
+fn pendant_of_snapshot(snap: &crate::model::Snapshot) -> Result<pendant::Pendant> {
     // The scratch store's graph name does not appear in export.nt.
     let mut scratch = QuipuBackend::in_memory("https://seeds.local/project/scratch")?;
     let ctx = Ctx {
@@ -2258,7 +2365,7 @@ fn pendant_of(b: &dyn Backend) -> Result<pendant::Pendant> {
         prefix: String::new(),
         claims: Default::default(),
     };
-    sync::import(&mut scratch, &ctx, &snap, None, true)?;
+    sync::import(&mut scratch, &ctx, snap, None, true)?;
     pendant::export(&scratch)
 }
 
@@ -2981,7 +3088,7 @@ fn ledger_label(cfg: &Resolved) -> String {
 fn old_vocabulary(label: &str, found: &str) -> SdError {
     SdError::refused(format!(
         "{label} holds {found} in seeds' OLD vocabulary (aegis:WorkItem / seeds:revision), \
-         which sd {} does not read; nothing was read or written. `sd doctor` counts it. Migrate \
+         which sd {} does not read; nothing was read or written. `sd doctor --full` counts it. Migrate \
          it: with the old sd (0.0.x), `sd cutover export --file board.jsonl --store <old \
          store> --graph <graph>`; then with this sd, `sd cutover import --file board.jsonl \
          --store <a NEW store> --graph <graph>`. That export drops any seed already in the \
@@ -4804,6 +4911,7 @@ mod doctor_tests {
     fn run_with(b: &mut QuipuBackend, robot_triage: bool) -> (i32, Json) {
         let a = cli::DoctorArgs {
             quick: false,
+            full: false,
             robot_triage,
         };
         let o = doctor(true, &cfg(), b, &a).unwrap();

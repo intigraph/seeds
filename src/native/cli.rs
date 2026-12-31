@@ -653,6 +653,11 @@ pub struct DoctorArgs {
     /// its shapes (reported as skipped, never as passed). br's --quick
     #[arg(long)]
     pub quick: bool,
+    /// Run every check on a remote ledger too, which reads all of it from the
+    /// server. Without it a remote doctor makes only existence checks and
+    /// reports the rest as skipped. A local store is always read in full
+    #[arg(long, conflicts_with = "quick")]
+    pub full: bool,
     /// Print one JSON triage envelope for an agent (sd.doctor.triage.v1:
     /// summary, findings with a recommended command, counts). sd doctor
     /// never repairs, so it plans no actions. br's --robot-triage

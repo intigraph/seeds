@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value as Json};
 
-use crate::backend::{Backend, Ctx, WriteBatch};
+use crate::backend::{Backend, Ctx, Presence, WriteBatch};
 use crate::error::{ErrorKind, Result, SdError};
 use crate::model::{Fact, Obj, Seed, Snapshot};
 use crate::validate::{self, escape_literal};
@@ -1729,6 +1729,22 @@ impl RemoteBackend {
         Ok(holds)
     }
 
+    /// Whether `graph` holds a fact matching `pattern`. Keep it to ONE triple
+    /// pattern: quipu stops an ASK at its first match only then, and
+    /// evaluates the whole pattern otherwise.
+    fn graph_holds(&self, graph: &str, pattern: &str) -> Result<bool> {
+        let body =
+            json!({"query": format!("ASK {{ GRAPH <{graph}> {{ {pattern} }} }}")}).to_string();
+        let answer = self.post("/query", "application/json", &body, false)?;
+        ask_boolean(&answer).ok_or_else(|| {
+            SdError::failed(format!(
+                "the existence check on graph {graph} could not be completed: the ASK answer \
+                 has no boolean: {}",
+                answer.chars().take(200).collect::<String>()
+            ))
+        })
+    }
+
     /// `items` and their comments the long way: find the comments in each
     /// graph, then read every subject [`FACT_SUBJECTS_PER_READ`] at a time,
     /// halving any read quipu truncates or gives up on.
@@ -2741,20 +2757,25 @@ fn parse_watermark(body: &str) -> Option<u64> {
         .filter(|tx| (1..=i64::MAX as u64).contains(tx))
 }
 
+/// The JSON boolean of an ASK answer, or `None` when there is not one.
+fn ask_boolean(body: &str) -> Option<bool> {
+    serde_json::from_str::<Json>(body)
+        .ok()?
+        .get("boolean")?
+        .as_bool()
+}
+
 /// The answer to the old-vocabulary ASK on `graph`, from the server's
 /// response body. Fails closed: anything but a JSON boolean is an error,
 /// never a "no".
 fn ask_answer(graph: &str, body: &str) -> Result<bool> {
-    serde_json::from_str::<Json>(body)
-        .ok()
-        .and_then(|v| v.get("boolean").and_then(Json::as_bool))
-        .ok_or_else(|| {
-            SdError::failed(format!(
-                "the old-vocabulary check on graph {graph} could not be completed: the ASK \
+    ask_boolean(body).ok_or_else(|| {
+        SdError::failed(format!(
+            "the old-vocabulary check on graph {graph} could not be completed: the ASK \
                  answer has no boolean: {}",
-                body.chars().take(200).collect::<String>()
-            ))
-        })
+            body.chars().take(200).collect::<String>()
+        ))
+    })
 }
 
 /// SPARQL JSON results decoded straight into rows, without building a
@@ -3497,6 +3518,25 @@ impl Backend for RemoteBackend {
             }
         }
         self.search_summary(&req).map(Some)
+    }
+
+    fn presence(&self) -> Result<Option<Presence>> {
+        let seed = format!("?s a <{}>", term::work_item());
+        for graph in self.both_graphs() {
+            if self.graph_holds(&graph, &seed)? {
+                return Ok(Some(Presence::Seeds));
+            }
+        }
+        if self.graph_holds(&self.graph, "?s ?p ?o")? {
+            return Ok(Some(Presence::NoSeeds));
+        }
+        // A graph that does not exist reads exactly like an empty one, so
+        // only the server's own list tells them apart.
+        Ok(Some(match self.graph_iris() {
+            Some(listed) if listed.contains(&self.graph) => Presence::Empty,
+            Some(_) => Presence::Missing,
+            None => Presence::Unlisted,
+        }))
     }
 
     fn ledger_issue_count(&self) -> Result<(usize, u64)> {
@@ -4901,6 +4941,7 @@ mod tests {
     mod blocker_lookup;
     mod child_slots;
     mod closed_children;
+    mod doctor;
     mod ephemeral_sibling;
     use super::*;
 

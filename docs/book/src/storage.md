@@ -146,7 +146,7 @@ and the graph, with the migration: `sd cutover export` with the old sd, then
 new-vocabulary seed from a mixed store, and only a pre-0.1.0 sd writing beside
 0.1.0 could have made one. `sd doctor` reports it as a failed
 `store.vocabulary` check with the exact count (a slower `COUNT` that only
-doctor runs), and a pendant in the old vocabulary fails validation
+doctor runs, and on a remote ledger only with `--full`), and a pendant in the old vocabulary fails validation
 the same way. A count that cannot be read (a query error, no answer, a
 malformed or missing number) refuses too: the check fails closed, never as a
 clean ledger. A timeout (the first query on a large graph right after a quipu

@@ -582,6 +582,13 @@ pub trait Backend {
         Ok(None)
     }
 
+    /// Whether the ledger answers and what is there, from existence checks
+    /// that do not grow with the board. `None`: this backend has no cheaper
+    /// answer than a snapshot (a local store), so the caller reads one.
+    fn presence(&self) -> Result<Option<Presence>> {
+        Ok(None)
+    }
+
     /// Exact item count without requesting the expensive comment count.
     fn ledger_issue_count(&self) -> Result<(usize, u64)> {
         let snap = self.snapshot(None)?;
@@ -896,6 +903,23 @@ pub trait Backend {
     fn legacy_items(&self) -> Result<u64> {
         Ok(0)
     }
+}
+
+/// What [`Backend::presence`] found. Only `Seeds` and `Empty` say the graph
+/// is a project's: the other three must never be reported as a healthy board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    /// The project graph or its ephemeral graph holds at least one seed.
+    Seeds,
+    /// The project graph holds facts, but neither graph holds a seed.
+    NoSeeds,
+    /// Neither holds a seed, the project graph holds no facts, and the server
+    /// lists it.
+    Empty,
+    /// As `Empty`, but the server does not list the project graph.
+    Missing,
+    /// As `Empty`, but the server's graph list could not be read.
+    Unlisted,
 }
 
 /// The old-vocabulary count from the rows of

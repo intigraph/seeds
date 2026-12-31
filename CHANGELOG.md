@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.52.0] - 2026-12-31
+
+### Perf
+
+- *(ready)* Read only the parent links a page's candidates need (#647) ([a8ddea9](https://github.com/scbrown/seeds/commit/a8ddea96298c38f692a8ff49911612c24b0e5920))
+
 ## [0.51.5] - 2026-12-30
 
 ### Fixed

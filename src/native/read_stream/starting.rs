@@ -150,12 +150,19 @@ pub(super) fn reach<T>(socket: &Path, step: impl Fn() -> std::io::Result<T>) -> 
 }
 
 /// The client's error when its connection broke: BUSY when the reader ended
-/// (nobody listens now) and another one has announced its start.
+/// (nobody listens now) and another one has announced its start. A process that
+/// is ending can close a connection some milliseconds before its socket.
 pub(super) fn cut(socket: &Path, error: SdError) -> SdError {
-    match UnixStream::connect(socket) {
-        Err(e) if absent(&e) => busy(socket, SystemTime::now()).unwrap_or(error),
-        _ => error,
+    for _ in 0..5 {
+        let Some(busy) = busy(socket, SystemTime::now()) else {
+            break;
+        };
+        if UnixStream::connect(socket).is_err_and(|e| absent(&e)) {
+            return busy;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
+    error
 }
 
 /// BUSY while a live reader announces its start. A marker that is not private,

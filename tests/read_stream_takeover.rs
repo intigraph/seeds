@@ -326,7 +326,13 @@ impl World {
             ..Default::default()
         };
         let mut host = self.host.lock().unwrap();
-        engine::update(&mut host.store, &ctx(), &[self.id.clone()], &request).unwrap();
+        engine::update(
+            &mut host.store,
+            &ctx(),
+            std::slice::from_ref(&self.id),
+            &request,
+        )
+        .unwrap();
     }
     /// A packet like the usual one, for another socket or restart image.
     fn packet(&self, name: &str, change: &[(&str, &str)]) -> PathBuf {
@@ -483,8 +489,11 @@ fn field(line: &str, name: &str) -> u64 {
     rest.split_whitespace().next().unwrap().parse().unwrap()
 }
 
+/// A file's inode, modification time and content; `None` when it is absent.
+type Seen = Option<(u64, i64, i64, Vec<u8>)>;
+
 /// Everything beside the socket that belongs to its owner.
-fn owned(w: &World) -> Vec<Option<(u64, i64, i64, Vec<u8>)>> {
+fn owned(w: &World) -> Vec<Seen> {
     ["read.sock", "read.sock.lock", "read.sock.starting"]
         .iter()
         .map(|name| {
@@ -820,6 +829,12 @@ fn a_handover_under_load_never_goes_back_and_its_gap_is_short() {
             busy += 1;
         } else {
             other += 1;
+            let after = |k: &Instant| r.end.checked_duration_since(*k);
+            let since = switches.iter().filter_map(|(k, ..)| after(k)).min();
+            println!(
+                "OTHER ended {since:?} after a kill: {}",
+                r.stderr.trim().replace('\n', " | ")
+            );
         }
         // Between the two readers the answer is BUSY and nothing else.
         for (killed, _, vacant) in &switches {

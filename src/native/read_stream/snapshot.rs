@@ -43,6 +43,7 @@ pub(super) struct Offline {
 }
 
 /// Where a startup replica came from, for the startup log line.
+#[derive(Clone, Copy)]
 pub(super) enum Origin {
     Snapshot,
     Bootstrap,
@@ -558,6 +559,17 @@ impl Refresh {
                 .map(u64::from_le_bytes)
                 .unwrap_or_default();
         }
+        refresh
+    }
+
+    /// [`Self::startup`] for a reader that followed the stream before it owned
+    /// the image: the old reader may have replaced the image since the load.
+    pub(super) fn taken_over(origin: Origin, path: Option<&Path>, board: &StreamBoard) -> Self {
+        let mut refresh = Self::startup(origin, path, board);
+        if refresh.image.tx.is_some() {
+            refresh.image.tx = path.and_then(image_tx);
+        }
+        refresh.dirty = refresh.image.tx < board.applied_source_tx();
         refresh
     }
 

@@ -29,6 +29,7 @@ use std::{
 
 pub(super) mod debug_phases;
 mod freshness_metrics;
+mod ownership;
 mod pauses;
 mod query_scope;
 mod query_terms;
@@ -460,14 +461,17 @@ fn read_diagnostic(
     .map_err(|_| unknown("read argument encoding failed"))?;
     // No socket yet, or a socket nobody listens on: BUSY while the reader
     // announces its start, otherwise the UNKNOWN it always was.
-    let meta = fs::symlink_metadata(&c.socket).map_err(|e| {
-        if starting::absent(&e) {
-            starting::not_ready(&c.socket, SystemTime::now())
-        } else {
-            unknown("local transport or pinned input unavailable")
+    let named = || starting::reach(&c.socket, || fs::symlink_metadata(&c.socket));
+    let ours = |m: &fs::Metadata| m.file_type().is_socket() && m.uid() == uid();
+    let mut meta = named()?;
+    if ours(&meta) && meta.mode() & 0o077 != 0 {
+        // A reader that is starting binds its socket, then makes it private.
+        if let Some(busy) = starting::busy(&c.socket, SystemTime::now()) {
+            return Err(busy);
         }
-    })?;
-    if !meta.file_type().is_socket() || meta.uid() != uid() || meta.mode() & 0o077 != 0 {
+        meta = named()?;
+    }
+    if !ours(&meta) || meta.mode() & 0o077 != 0 {
         return Err(unknown("socket is not private to its admitted UID"));
     }
     // Only a valid, bound reply above the client freshness cap is retried.
@@ -483,49 +487,48 @@ fn read_diagnostic(
         let started = Instant::now();
         let mut span = spans::Client::new(cli.command.name(), started);
         diagnostic.connecting();
-        let mut stream = UnixStream::connect(&c.socket).map_err(|e| {
-            if starting::absent(&e) {
-                starting::not_ready(&c.socket, SystemTime::now())
-            } else {
-                unknown("local transport or pinned input unavailable")
-            }
-        })?;
+        let mut stream = starting::reach(&c.socket, || UnixStream::connect(&c.socket))?;
         span.connected();
-        timeout(&stream)?;
-        io(stream.set_read_timeout(Some(reply_timeout(cfg.read_park_ms))))?;
-        send(
-            &mut stream,
-            &Request {
-                version,
-                primary_url: c.primary_url.clone(),
-                graph: c.graph.clone(),
-                principal: c.principal.clone(),
-                command: cli.command.name().into(),
-                args: args.clone(),
-                json: cli.json,
-                format: cli.format.clone(),
-                actor: ctx.actor.clone(),
-                now: ctx.now.clone(),
-                max_ms: c.max_freshness_ms,
-                debug_phases: enabled,
-                diagnostic: None,
-                park_ms: (cfg.read_park_ms != super::config::DEFAULT_READ_PARK_MS)
-                    .then_some(cfg.read_park_ms),
-                typed_directive: typed.clone(),
-            },
-            MAX_REQUEST,
-        )?;
-        let reply: std::result::Result<Reply, String> = if enabled {
-            let _: () = receive(&mut stream, MAX_REPLY)?;
-            diagnostic.reached();
-            let _: () = receive(&mut stream, MAX_REPLY)?;
-            let transport = Instant::now();
-            let packet: debug_phases::Packet = receive(&mut stream, MAX_REPLY)?;
-            diagnostic.reply(packet.phases, transport.elapsed());
-            packet.result
-        } else {
-            receive(&mut stream, MAX_REPLY)?
-        };
+        let exchange = (|| {
+            timeout(&stream)?;
+            io(stream.set_read_timeout(Some(reply_timeout(cfg.read_park_ms))))?;
+            send(
+                &mut stream,
+                &Request {
+                    version,
+                    primary_url: c.primary_url.clone(),
+                    graph: c.graph.clone(),
+                    principal: c.principal.clone(),
+                    command: cli.command.name().into(),
+                    args: args.clone(),
+                    json: cli.json,
+                    format: cli.format.clone(),
+                    actor: ctx.actor.clone(),
+                    now: ctx.now.clone(),
+                    max_ms: c.max_freshness_ms,
+                    debug_phases: enabled,
+                    diagnostic: None,
+                    park_ms: (cfg.read_park_ms != super::config::DEFAULT_READ_PARK_MS)
+                        .then_some(cfg.read_park_ms),
+                    typed_directive: typed.clone(),
+                },
+                MAX_REQUEST,
+            )?;
+            let reply: std::result::Result<Reply, String> = if enabled {
+                let _: () = receive(&mut stream, MAX_REPLY)?;
+                diagnostic.reached();
+                let _: () = receive(&mut stream, MAX_REPLY)?;
+                let transport = Instant::now();
+                let packet: debug_phases::Packet = receive(&mut stream, MAX_REPLY)?;
+                diagnostic.reply(packet.phases, transport.elapsed());
+                packet.result
+            } else {
+                receive(&mut stream, MAX_REPLY)?
+            };
+            Ok(reply)
+        })();
+        // The reader may have ended with this read in its queue or its hands.
+        let reply = exchange.map_err(|e| starting::cut(&c.socket, e))?;
         span.replied();
         let proof_started = enabled.then(Instant::now);
         let mut over_cap = false;
@@ -853,6 +856,9 @@ impl Clock {
             last: (Duration::ZERO, SystemTime::now()),
         }
     }
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
     fn sample(&mut self) -> (u64, bool) {
         let elapsed = self.origin.elapsed();
         let wall = SystemTime::now();
@@ -988,9 +994,13 @@ impl Liveness {
         self.last_on_demand = Some(now);
         self.on_demand_sent += 1;
     }
+    /// Challenge on the next pass instead of at the next interval.
+    fn prove_now(&mut self) {
+        self.next_challenge = 0;
+    }
     /// A clock discontinuity discarded every proof: re-prove at once.
     fn clock_jump(&mut self) {
-        self.next_challenge = 0;
+        self.prove_now();
     }
     /// The stream applied a frame: it is live from the first one.
     fn frame_applied(&mut self, now: u64, outcome: &quipu::applier::Outcome) {
@@ -1417,7 +1427,14 @@ fn offline_outcome(written: &snapshot::Offline) -> Outcome {
     super::ok(true, value, text, vec![])
 }
 
-pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
+/// `take_over`: wait at most this long beside the reader that owns the socket
+/// and serve when it ends, instead of refusing to start.
+pub fn run(
+    cfg: &Resolved,
+    path: &Path,
+    check: bool,
+    take_over: Option<Duration>,
+) -> Result<Outcome> {
     let c = Config::load(path, cfg)?;
     if check {
         c.bootstrap()?;
@@ -1428,18 +1445,37 @@ pub fn run(cfg: &Resolved, path: &Path, check: bool) -> Result<Outcome> {
             vec![],
         ));
     }
-    serve(cfg, &c, MOVED_RECHECK_MS, || false)?;
+    serve(cfg, &c, MOVED_RECHECK_MS, take_over, || false)?;
     Err(unknown("reader stopped"))
 }
 
 /// The resident loop. `stopped` is asked once per pass: a service never stops
 /// itself, so only tests answer true.
-fn serve(cfg: &Resolved, c: &Config, recheck: u64, stopped: impl Fn() -> bool) -> Result<()> {
-    // Readers that arrive before the socket is bound are told BUSY, not
-    // UNKNOWN; the marker goes when this start succeeds or fails.
-    let starting = starting::announce(&c.socket)?;
+fn serve(
+    cfg: &Resolved,
+    c: &Config,
+    recheck: u64,
+    take_over: Option<Duration>,
+    stopped: impl Fn() -> bool,
+) -> Result<()> {
+    // Declared first, so freed last: held for the life of the reader. A normal
+    // start owns the socket before it loads; one that takes over loads first.
+    let mut owned = None;
+    let mut starting = None;
+    let mut waiting = None;
+    if let Some(limit) = take_over {
+        waiting = Some(ownership::TakeOver::begin(&c.socket, limit));
+    } else {
+        owned = Some(ownership::start(&c.socket)?);
+        // Readers that arrive before the socket is bound are told BUSY, not
+        // UNKNOWN; the marker goes when this start succeeds or fails.
+        starting = Some(starting::announce(&c.socket)?);
+    }
     let loading = Instant::now();
-    let (mut board, origin) = c.startup_board()?;
+    let (mut board, origin) = match &waiting {
+        Some(waiting) => waiting.load(c)?,
+        None => c.startup_board()?,
+    };
     eprintln!(
         "sd read-stream: replay_load source={} ms={} source_tx={}",
         match origin {
@@ -1455,15 +1491,13 @@ fn serve(cfg: &Resolved, c: &Config, recheck: u64, stopped: impl Fn() -> bool) -
     // /identity request, enrollment or fallback. Principal/source admission is
     // supplied by the reviewed pinned operator packet, not inferred here.
     let remote = transport::Transport::new(cfg, c)?;
-    let listener = io(UnixListener::bind(&c.socket))?; // never unlink/adopt an existing socket
-    io(fs::set_permissions(
-        &c.socket,
-        fs::Permissions::from_mode(0o600),
-    ))?;
-    io(listener.set_nonblocking(true))?;
+    let mut listener = match &owned {
+        Some(lock) => Some(ownership::bind_or_refuse(lock, &c.socket)?),
+        None => None,
+    };
     drop(starting);
-    // The socket is deliberately retained on failure, requiring explicit normal
-    // service recovery rather than silently replacing another consumer.
+    // The socket stays on every kind of end. The next reader replaces it, but
+    // only as the owner and only when nobody answers on it.
     let mut incoming = Some(open_stream(&remote, &board)?);
     let (challenges, challenge_requests) = mpsc::sync_channel::<(u64, ureq::Request, Vec<u8>)>(1);
     let (replies, challenge_replies) = mpsc::sync_channel::<(u64, Option<u16>, Option<Moved>)>(1);
@@ -1486,13 +1520,20 @@ fn serve(cfg: &Resolved, c: &Config, recheck: u64, stopped: impl Fn() -> bool) -
     let mut parked_total: u64 = 0;
     let mut stats_at: u64 = 0;
     let mut refusals = refusals::Refusals::default();
-    let mut refresh = snapshot::Refresh::startup(origin, c.snapshot.as_deref(), &board);
     let refresher = remote.clone();
-    refresh.follow_with(snapshot::Follower::new(
+    let follower = snapshot::Follower::new(
         c.clone(),
         std::sync::Arc::new(move |board: &StreamBoard| open_stream(&refresher, board)),
         snapshot::FOLLOW_LIMIT,
-    ));
+    );
+    // The restart image belongs to the owner too: a waiting reader never
+    // writes, sweeps or removes anything beside it.
+    let mut refresh = if waiting.is_some() {
+        snapshot::Refresh::new(origin)
+    } else {
+        snapshot::Refresh::startup(origin, c.snapshot.as_deref(), &board)
+    };
+    refresh.follow_with(follower.clone());
     let mut pauses = pauses::Pauses::new(Instant::now());
     while !stopped() {
         let (now, changed) = clock.sample();
@@ -1519,7 +1560,7 @@ fn serve(cfg: &Resolved, c: &Config, recheck: u64, stopped: impl Fn() -> bool) -
                 match stream.try_recv() {
                     Ok(Ok((event, data, received))) => {
                         if let Ok(outcome) = board.apply_frame(&event, &data, now) {
-                            if let Some(path) = &c.snapshot {
+                            if let Some(path) = c.snapshot.as_ref().filter(|_| waiting.is_none()) {
                                 if snapshot::ends_lineage(&outcome) && board.lineage_ended() {
                                     refresh.end_lineage(path);
                                 }
@@ -1653,7 +1694,7 @@ fn serve(cfg: &Resolved, c: &Config, recheck: u64, stopped: impl Fn() -> bool) -
             }
         }
         pauses.pass(Instant::now(), refresh.writing());
-        if let Some(path) = c.snapshot.as_ref() {
+        if let Some(path) = c.snapshot.as_ref().filter(|_| waiting.is_none()) {
             snapshot::refresh_if_due(&board, path, &mut refresh, now);
         }
         if now.saturating_sub(stats_at) >= STATS_EVERY_MS {
@@ -1674,6 +1715,32 @@ fn serve(cfg: &Resolved, c: &Config, recheck: u64, stopped: impl Fn() -> bool) -
                 eprintln!("{line}");
             }
         }
+        if let Some(take_over) = &mut waiting {
+            if board.lineage_ended() || board.needs_restart() {
+                return Err(unknown(
+                    "the stream ended this replica's lineage before it took over",
+                ));
+            }
+            let bound = board
+                .staleness_bound(now)
+                .filter(|b| *b <= c.max_freshness_ms && has_headroom(&board, now));
+            let source_tx = board.applied_source_tx();
+            match take_over.step(now, bound, source_tx, || clock.elapsed_ms())? {
+                ownership::Step::Wait => {}
+                ownership::Step::Prove => live.prove_now(),
+                ownership::Step::Bound(lock, socket) => {
+                    refresh = snapshot::Refresh::taken_over(origin, c.snapshot.as_deref(), &board);
+                    refresh.follow_with(follower.clone());
+                    (owned, listener, waiting) = (Some(lock), Some(socket), None);
+                    continue;
+                }
+            }
+        }
+        // A waiting reader has no socket: it answers nobody.
+        let Some(listener) = &listener else {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        };
         match listener.accept() {
             Ok((mut stream, _)) => {
                 // A read's hold starts when it is accepted, not at the loop
@@ -1767,6 +1834,7 @@ fn serve(cfg: &Resolved, c: &Config, recheck: u64, stopped: impl Fn() -> bool) -
             Err(_) => return Err(unknown("local listener failed")),
         }
     }
+    drop(owned);
     Ok(())
 }
 

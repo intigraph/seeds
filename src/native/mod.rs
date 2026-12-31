@@ -1435,6 +1435,7 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
         write_snapshot,
         check_snapshot,
         max_lag_tx,
+        take_over_within,
     } = &cli.command
     {
         if *status {
@@ -1446,7 +1447,8 @@ pub fn run_with(cli: &Cli, cfg: &Resolved) -> Result<Outcome> {
         if let Some(staged) = write_snapshot {
             return read_stream::write_snapshot(cfg, config, staged);
         }
-        return read_stream::run(cfg, config, *check);
+        let limit = take_over_within.map(std::time::Duration::from_secs);
+        return read_stream::run(cfg, config, *check, limit);
     }
     #[cfg(unix)]
     if matches!(cli.command, Command::ReadStreamQuery) {

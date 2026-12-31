@@ -22,7 +22,7 @@ env:
 
 jobs:
   macos-key:
-    name: macOS key initialization
+    name: macOS key initialization and reader handover
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +30,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Default identity and explicit-session controls
         run: cargo test --test cli key_init_ -- --nocapture
+      - name: One read-stream owner per socket, and the handover
+        run: cargo test --test read_stream_takeover -- --nocapture
 
   test:
     runs-on: ubuntu-latest

@@ -11,14 +11,10 @@ use super::*;
 use std::os::fd::AsRawFd;
 
 /// Between two looks at a socket that a reader without a lock still serves.
-/// That reader sees each look as one client that connects and leaves.
 const LOOK_EVERY: Duration = Duration::from_millis(200);
 /// A reader that has just been killed can close its socket a moment after its
 /// lock, so a start looks this many times before it refuses.
 const START_LOOKS: usize = 4;
-/// Refused connections that prove a socket is dead. Linux refuses only when
-/// nobody listens; elsewhere a full queue refuses too, so ask again there.
-const DEAD_AFTER: usize = if cfg!(target_os = "linux") { 1 } else { 5 };
 
 pub(super) fn lock_path(socket: &Path) -> PathBuf {
     let mut name = socket.file_name().unwrap_or_default().to_os_string();
@@ -95,6 +91,22 @@ enum Found {
     Answers,
 }
 
+/// Whether no process has the socket at `path` open: `ConnectionRefused` when
+/// it was left behind, `NotFound` when there is none, `None` when somebody has
+/// it or that cannot be told.
+///
+/// A stream connection cannot tell: with a full queue it blocks on Linux and is
+/// refused on macOS, as if nobody were there. A datagram socket never gets as
+/// far as the queue. Both kernels refuse it only when no process has the
+/// socket, and otherwise say that the type is wrong. The reader sees nothing.
+pub(super) fn vacant(path: &Path) -> Option<std::io::ErrorKind> {
+    let asked = UnixDatagram::unbound().and_then(|s| s.connect(path));
+    asked
+        .err()
+        .filter(starting::absent)
+        .map(|absent| absent.kind())
+}
+
 fn look(socket: &Path) -> Result<Found> {
     let meta = match fs::symlink_metadata(socket) {
         Ok(meta) => meta,
@@ -107,18 +119,11 @@ fn look(socket: &Path) -> Result<Found> {
              nothing was changed",
         ));
     }
-    for ask in 1..=DEAD_AFTER {
-        match UnixStream::connect(socket) {
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Found::Nothing),
-            // Connected, or an error that does not prove that nobody listens.
-            _ => return Ok(Found::Answers),
-        }
-        if ask < DEAD_AFTER {
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-    Ok(Found::Dead(meta.dev(), meta.ino()))
+    Ok(match vacant(socket) {
+        Some(std::io::ErrorKind::NotFound) => Found::Nothing,
+        Some(_) => Found::Dead(meta.dev(), meta.ino()),
+        None => Found::Answers,
+    })
 }
 
 /// Bind the socket, under the lock. A dead socket of this user is replaced;
@@ -216,7 +221,7 @@ impl TakeOver {
 
     /// Clients that find no reader are told BUSY from the first moment, so the
     /// marker is there before the old reader ends. A live marker of another
-    /// reader says the same and is left alone.
+    /// reader says the same and is left alone. Tried again on every pass.
     fn announce(&mut self) {
         if self.marker.as_ref().is_none_or(|m| !m.in_place()) {
             self.marker = starting::announce_if_free(&self.socket);
@@ -267,6 +272,12 @@ impl TakeOver {
             return Ok(Step::Wait);
         };
         if !self.ready {
+            // Ready means that the old reader may end now, so its clients must
+            // be told BUSY from then on. Ask what they will ask.
+            if starting::busy(&self.socket, SystemTime::now()).is_none() {
+                self.waiting_for = "a start marker that clients can read";
+                return Ok(Step::Wait);
+            }
             self.ready = true;
             eprintln!(
                 "sd read-stream: ready to take over: source_tx={} after_ms={} limit_s={}",
@@ -301,6 +312,10 @@ impl TakeOver {
         };
         if now.saturating_sub(bound) <= vacant {
             return Ok(Step::Wait);
+        }
+        // The steps above took time. Past the limit nothing may change.
+        if self.started.elapsed() >= self.limit {
+            return Err(self.expired());
         }
         let Some(lock) = self.lock.take() else {
             return Ok(Step::Wait);

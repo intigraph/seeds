@@ -93,12 +93,14 @@ sd read-stream --config /absolute/private/reader.json --take-over-within 600
 1. It loads its copy, follows the stream and stays current, without the lock and
    without a socket. It answers nobody. It does not write, clean or remove the
    restart image, which still belongs to the old reader.
-2. When it is current it says so once, with its last transaction:
+2. When it is current, and clients can read its start marker, it says so once,
+   with its last transaction:
    `sd read-stream: ready to take over: source_tx=… after_ms=… limit_s=…`.
    **Wait for this line, then end the old reader.** The new one never ends it.
 3. It takes the lock as soon as it is free. If a reader without a lock still
-   answers on the socket, it goes on waiting and looks again every 200 ms. The old
-   reader counts each look as a refused connection.
+   answers on the socket, it goes on waiting and looks again every 200 ms. A look
+   is not a connection: the old reader does not see it, and a reader that is
+   stopped or has a full queue still counts as one that answers.
 4. It asks the source for a new proof, and binds the socket only after the source
    has answered. That proof covers everything the old reader can have shown, so no
    client sees an older transaction after a newer one across the switch.
@@ -108,6 +110,11 @@ The limit counts from the start of the process and includes the load. If it
 passes, the reader exits with code 5, says what it was waiting for, and leaves the
 socket, the lock and the old reader's files as they were. The lock file may be
 new if the old reader had none.
+
+A start marker (`read.sock.starting`) that a dead start left behind, whole or
+not, is replaced. One that is not a private file of this user is left alone: the
+reader is then never ready, and says so when the limit passes. Remove the marker
+and start again.
 
 Between the two readers clients get the same BUSY answer as during a start (exit
 9), because the new reader has put its start marker in place before. A read that

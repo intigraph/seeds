@@ -484,6 +484,50 @@ fn wait<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+/// Connect and leave until the queue of the socket's listener is full. What has
+/// left stays in the queue until the listener accepts it.
+fn fill_queue(socket: &Path) -> usize {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    };
+    // SAFETY: all zeros is a valid `sockaddr_un`.
+    let mut to: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    to.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let name = socket.as_os_str().as_bytes();
+    assert!(name.len() < to.sun_path.len());
+    for (to, from) in to.sun_path.iter_mut().zip(name) {
+        *to = *from as libc::c_char;
+    }
+    for queued in 0..100_000 {
+        // SAFETY: plain calls on a descriptor owned here, and an address that
+        // outlives them, passed with its size.
+        let failed = unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0);
+            let fd = OwnedFd::from_raw_fd(fd);
+            assert_eq!(
+                libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK),
+                0
+            );
+            let size = std::mem::size_of_val(&to) as libc::socklen_t;
+            let done = libc::connect(fd.as_raw_fd(), std::ptr::from_ref(&to).cast(), size);
+            (done != 0).then(std::io::Error::last_os_error)
+        };
+        if let Some(e) = failed {
+            // Linux would block; macOS refuses as if nobody were there.
+            let full = if cfg!(target_os = "macos") {
+                std::io::ErrorKind::ConnectionRefused
+            } else {
+                std::io::ErrorKind::WouldBlock
+            };
+            assert_eq!(e.kind(), full, "after {queued}: {e}");
+            return queued;
+        }
+    }
+    panic!("the queue never fills");
+}
+
 fn field(line: &str, name: &str) -> u64 {
     let (_, rest) = line.split_once(name).unwrap();
     rest.split_whitespace().next().unwrap().parse().unwrap()
@@ -633,10 +677,7 @@ fn what_is_not_a_dead_socket_or_a_private_lock_is_never_replaced() {
 
 /// A real reader on the path that does not hold the path's lock, as every
 /// release before the lock: it was started for another path and moved here.
-#[test]
-fn a_reader_without_the_lock_keeps_its_socket() {
-    let w = World::new(20, Duration::ZERO);
-    let socket = w.at("read.sock");
+fn without_the_lock(w: &World) -> Reader {
     let mut old = w.reader(
         "old.log",
         &w.packet("old.json", &[("socket", "old.sock")]),
@@ -648,8 +689,16 @@ fn a_reader_without_the_lock_keeps_its_socket() {
     wait("the old reader to bind", || {
         (!w.at("old.sock.starting").exists()).then_some(())
     });
-    fs::rename(w.at("old.sock"), &socket).unwrap();
+    fs::rename(w.at("old.sock"), w.at("read.sock")).unwrap();
     w.answered(&mut old);
+    old
+}
+
+#[test]
+fn a_reader_without_the_lock_keeps_its_socket() {
+    let w = World::new(20, Duration::ZERO);
+    let socket = w.at("read.sock");
+    let mut old = without_the_lock(&w);
     let path = || fs::symlink_metadata(&socket).unwrap().ino();
     let before = path();
 
@@ -683,6 +732,75 @@ fn a_reader_without_the_lock_keeps_its_socket() {
     old.kill();
     waiter.said("took over");
     w.answered(&mut waiter);
+}
+
+/// Stopped and with a full queue it answers nobody, but it is not dead.
+#[test]
+fn a_stopped_reader_with_a_full_queue_keeps_its_socket() {
+    const LIMIT: Duration = Duration::from_secs(8);
+    let w = World::new(20, Duration::ZERO);
+    let mut old = without_the_lock(&w);
+    old.signal("-STOP");
+    let queued = fill_queue(&w.at("read.sock"));
+    println!("FULL_QUEUE connections={queued}");
+    let path = || fs::symlink_metadata(w.at("read.sock")).unwrap().ino();
+    let before = path();
+
+    w.usual("normal.log", &[])
+        .refused("still answers on the socket");
+    assert_eq!(path(), before);
+
+    // Neither blocked past its limit nor misled into taking the path.
+    let started = Instant::now();
+    let mut waiter = w.usual("waiter.log", &["--take-over-within", "8"]);
+    waiter.said("ready to take over");
+    let (code, log) = waiter.ended();
+    let took = started.elapsed();
+    assert_eq!(code, 5, "{log}");
+    assert!(log.contains("a reader without the lock"), "{log}");
+    assert!(took >= LIMIT && took < LIMIT * 2, "{took:?}: {log}");
+    assert_eq!(path(), before);
+
+    // The queue is still full: nothing above has drained or replaced it.
+    assert_eq!(fill_queue(&w.at("read.sock")), 0);
+    old.signal("-CONT");
+    w.answered(&mut old);
+    assert_eq!(path(), before);
+}
+
+/// Ready means that the old reader may end, so from then on a read is BUSY.
+#[test]
+fn a_waiting_reader_is_ready_only_with_a_marker_that_clients_can_read() {
+    let w = World::new(20, Duration::ZERO);
+    let marker = w.at("read.sock.starting");
+    let mut owner = w.usual("owner.log", &[]);
+    w.answered(&mut owner);
+
+    // Not a private file: not replaced, so this reader is never ready.
+    fs::write(&marker, b"{}").unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+    let before = owned(&w);
+    let (code, log) = w.usual("never.log", &["--take-over-within", "6"]).ended();
+    assert_eq!(code, 5, "{log}");
+    assert!(
+        log.contains("a start marker that clients can read"),
+        "{log}"
+    );
+    assert!(!log.contains("ready to take over"), "{log}");
+    assert_eq!(owned(&w), before);
+    fs::remove_file(&marker).unwrap();
+
+    // Half of one, left by a start that died while it wrote.
+    private_write(&marker, b"{\"pid\":");
+    w.host.lock().unwrap().proof_delay = Duration::from_millis(1_500);
+    let mut next = w.usual("next.log", &["--take-over-within", "80"]);
+    next.said("ready to take over");
+    owner.kill();
+    let busy = w.read();
+    assert_eq!(busy.code, 9, "{}", busy.stderr);
+    next.said("took over");
+    w.answered(&mut next);
+    assert!(!marker.exists());
 }
 
 #[test]

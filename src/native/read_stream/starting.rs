@@ -18,6 +18,9 @@ use super::*;
 /// short enough that a caller is back within one freshness window of readiness.
 pub(super) const RETRY_AFTER_MS: u64 = 5_000;
 const MAX_MARKER: u64 = 256;
+/// Releases that wrote the marker in place had half of one for a moment. One
+/// that is still not whole after this was left by a start that died.
+const WRITTEN_WITHIN: Duration = Duration::from_secs(1);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,14 +83,19 @@ pub(super) fn announce_at(socket: &Path, pid: u32, at: SystemTime) -> Result<Sta
 }
 
 /// The same for a reader that does not own the socket: never over the marker
-/// of a live process. `None` when there is one, or on any failure.
+/// of a live process. One that is not whole names no process, so clients do not
+/// believe it, and it is replaced. `None` when a live one is there, or on any
+/// failure.
 pub(super) fn announce_if_free(socket: &Path) -> Option<Starting> {
     let path = marker_path(socket);
     if let Ok(found) = fs::symlink_metadata(&path) {
         let bytes = private_file(&path, MAX_MARKER).ok()?;
-        let marker: Marker = serde_json::from_slice(&bytes).ok()?;
+        let in_use = match serde_json::from_slice::<Marker>(&bytes) {
+            Ok(marker) => alive(marker.pid),
+            Err(_) => found.modified().ok()?.elapsed().ok()? < WRITTEN_WITHIN,
+        };
         let same = |m: fs::Metadata| (m.dev(), m.ino()) == (found.dev(), found.ino());
-        if alive(marker.pid) || !fs::symlink_metadata(&path).is_ok_and(same) {
+        if in_use || !fs::symlink_metadata(&path).is_ok_and(same) {
             return None;
         }
         fs::remove_file(&path).ok()?;
@@ -157,7 +165,7 @@ pub(super) fn cut(socket: &Path, error: SdError) -> SdError {
         let Some(busy) = busy(socket, SystemTime::now()) else {
             break;
         };
-        if UnixStream::connect(socket).is_err_and(|e| absent(&e)) {
+        if ownership::vacant(socket).is_some() {
             return busy;
         }
         std::thread::sleep(Duration::from_millis(10));

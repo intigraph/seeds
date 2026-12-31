@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.53.0] - 2026-12-31
+
+### Fixed
+
+- *(doctor)* Check a remote ledger without reading the whole board (#649) ([1e435ce](https://github.com/scbrown/seeds/commit/1e435cec62f4623fad48bf0ab6eed6aa9fc5eeda))
+
 ## [0.52.0] - 2026-12-31
 
 ### Perf

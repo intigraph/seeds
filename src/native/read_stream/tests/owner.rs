@@ -444,7 +444,10 @@ impl World {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let running = thread::spawn(move || {
-            serve(&cfg, &c, RECHECK_MS, || stopped.load(Ordering::Acquire)).unwrap();
+            serve(&cfg, &c, RECHECK_MS, None, || {
+                stopped.load(Ordering::Acquire)
+            })
+            .unwrap();
         });
         Reader {
             stop,
@@ -851,7 +854,7 @@ fn a_prepared_switch_and_its_way_back_take_one_restart_each() {
     w.answered(&w.legacy, "before");
     // Prepared offline, beside the serving reader.
     let staged = w.dir.path().join("staged.image");
-    run(&w.cfg, &w.owner, true).unwrap();
+    run(&w.cfg, &w.owner, true, None).unwrap();
     let out = write_snapshot(&w.cfg, &w.owner, &staged).unwrap();
     let out: Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(out["source_tx"], json!(w.owner_watermark));
@@ -894,7 +897,7 @@ fn a_prepared_switch_and_its_way_back_take_one_restart_each() {
     retained.stop();
     // A new copy has the owner's write, and its stream continues.
     let returned = w.new_copy();
-    run(&w.cfg, &returned, true).unwrap();
+    run(&w.cfg, &returned, true, None).unwrap();
     let back = w.start(&returned);
     w.answered(&returned, "written on the owner");
     let id = w.legacy_id.clone();

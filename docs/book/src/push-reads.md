@@ -52,6 +52,98 @@ Run `sd read-stream --config /absolute/private/reader.json --check` first. It
 validates the pinned local inputs without opening a socket or network connection.
 This check does not prove live authorization or freshness.
 
+## One reader per socket
+
+Exactly one `sd read-stream` owns a socket at a time. The owner holds an
+exclusive `flock` on a private file beside the socket, named after it with
+`.lock` (`read.sock.lock`), from before it loads its copy until its process
+ends. The kernel frees the lock at every kind of end, also after `SIGKILL`.
+
+A second reader for the same socket exits with code 5 before it loads anything:
+
+```text
+sd: sd read-stream: another reader owns this socket (its lock /absolute/private/read.sock.lock is held); nothing was changed
+```
+
+This holds while the owner loads, while it serves, and while somebody has moved
+the socket path away. The lock must be a regular file of this user without group
+or other permissions. A symbolic link is refused. The file is empty, and it stays
+after the reader ends. **Do not remove it:** a reader that starts after that
+locks a new file and does not see the owner's lock.
+
+An ended reader leaves its socket path behind. The next start replaces it, but
+only while it holds the lock and only if the path is a socket of this user on
+which nobody answers. Anything else at that path is refused and stays.
+
+Releases before this lock take none, so a free lock does not prove that the path
+is free. A socket that answers is therefore never replaced. One case cannot be
+seen: a reader of an older release whose socket path was moved away. Do not move
+the path of a serving reader.
+
+### Hand over to a new reader
+
+By default a new reader can start only after the old one has ended, and reads are
+BUSY while it loads. With `--take-over-within SECONDS` (1 to 86400) it loads
+beside the old one instead:
+
+```text
+sd read-stream --config /absolute/private/reader.json --take-over-within 600
+```
+
+1. It loads its copy, follows the stream and stays current, without the lock and
+   without a socket. It answers nobody. It does not write, clean or remove the
+   restart image, which still belongs to the old reader.
+2. When it is current, and its own start marker is in place where clients can
+   read it, it says so once, with its last transaction:
+   `sd read-stream: ready to take over: source_tx=… after_ms=… limit_s=…`.
+   **Wait for this line, then end the old reader.** The new one never ends it.
+3. It takes the lock as soon as it is free. If a reader without a lock still
+   answers on the socket, it goes on waiting and looks again every 200 ms. A look
+   is not a connection: the old reader does not see it, and a reader that is
+   stopped or has a full queue still counts as one that answers.
+4. It asks the source for a new proof, and binds the socket only after the source
+   has answered. That proof covers everything the old reader can have shown, so no
+   client sees an older transaction after a newer one across the switch.
+5. It logs `sd read-stream: took over: source_tx=… vacant_ms=…` and serves.
+
+The limit counts from the start of the process and includes the load. If it
+passes, the reader exits with code 5, says what it was waiting for, and leaves the
+socket, the lock and the old reader's files as they were. The lock file may be
+new if the old reader had none.
+
+A start marker (`read.sock.starting`) that a dead start left behind, whole or
+not, is replaced. The marker of another live process is left alone, because it
+says BUSY only while that process lives. The reader is ready once that marker is
+gone: when the old reader has finished loading, or when another waiting reader
+has taken over or ended. A marker that is not a private file of this user is left
+alone too: the reader is then never ready, and says so when the limit passes.
+Remove that marker and start again.
+
+Between the two readers clients get the same BUSY answer as during a start (exit
+9), because the new reader has put its start marker in place before. A read that
+the old reader had already accepted when it ended is BUSY too, unless the new
+reader serves by then. There is no new freshness rule: the 5000 ms bound, the one
+retry with its warning and the proofs are unchanged.
+
+The gap is about one round trip for a proof, whatever the size of the copy. Both
+readers are in memory while they overlap, so plan for twice the memory of one.
+Give both the same packet, or packets that differ only in `snapshot`.
+
+`cargo test --test read_stream_takeover -- --nocapture` runs handovers between
+real processes, with 16 clients and a commit every 0.5 s, and prints the gap.
+`SEEDS_HANDOVERS` sets the number of handovers, and `SEEDS_PROOF_DELAY_MS` how long
+the test source takes to answer a challenge.
+
+### Way back
+
+- Before the old reader ends: stop the new one. Nothing has changed.
+- To a release with this option: start the old version with
+  `--take-over-within`, wait for its ready line, and end the new reader.
+- To an older release: it has no such option, ignores the lock file, and refuses
+  to start while the socket path exists. End the new reader, check that no reader
+  runs, remove the socket path, and start the old version. Reads are refused until
+  it has loaded. While it serves, a newer reader does not take its socket.
+
 ## Restart from a snapshot
 
 Replaying the bootstrap cut writes every fact through the shared applier's
@@ -258,7 +350,8 @@ has a fresh signed proof. A socket alone does not signal readiness.
 
 Without a usable image, plan a maintenance window of **minutes** for the
 full cut plus catch-up. A rollback that cannot resume its image costs
-another replay. Offline staging prepares a file. The new reader still starts after the old one stops.
+another replay. Offline staging prepares a file. To load the new reader before
+the old one stops, use a [handover](#hand-over-to-a-new-reader).
 
 During sustained catch-up the source polls pages before draining its
 eight pending challenges. At a 1.5 s cadence the ninth challenge can get

@@ -22,6 +22,7 @@ env:
 
 jobs:
   macos-key:
+    # Branch protection of main requires this exact name.
     name: macOS key initialization
     runs-on: macos-latest
     steps:
@@ -30,6 +31,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Default identity and explicit-session controls
         run: cargo test --test cli key_init_ -- --nocapture
+      - name: One read-stream owner per socket, and the handover
+        run: cargo test --test read_stream_takeover -- --nocapture
 
   test:
     runs-on: ubuntu-latest

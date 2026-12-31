@@ -177,6 +177,17 @@ pub enum Command {
         /// Most source transactions a staged image may lag the live head
         #[arg(long, value_name = "TX", requires = "check_snapshot")]
         max_lag_tx: Option<u64>,
+        /// Handover: load and follow the stream beside the reader that owns
+        /// the socket, then serve as soon as it ends. Without this a second
+        /// reader is refused at once. Ends with an error, and changes nothing,
+        /// when it has not taken over this many seconds after its start
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            value_parser = clap::value_parser!(u64).range(1..=86_400),
+            conflicts_with_all = ["check", "status", "write_snapshot", "check_snapshot"]
+        )]
+        take_over_within: Option<u64>,
     },
     /// Execute a bounded SELECT/ASK from JSON stdin on the admitted push projection
     #[cfg(unix)]

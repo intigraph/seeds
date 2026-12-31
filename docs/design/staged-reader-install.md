@@ -3,6 +3,12 @@
 Status: design note only. Nothing here is implemented. The change it needs
 lives in the operator's service unit and supervisor, plus one packaging choice.
 
+Since this note, `sd read-stream` owns its socket through a lock and has its own
+handover, `--take-over-within`, which needs no staging socket and no rename. See
+"One reader per socket" in `docs/book/src/push-reads.md`. A reader whose socket
+was renamed as below holds the lock of its first path, not of the new one; the
+new path is still protected, because its socket answers.
+
 ## The outage today
 
 An operator runs `sd read-stream` under a supervisor that watches the

@@ -761,9 +761,9 @@ fn cli_configured_read_has_no_primary_fallback_and_mutations_are_not_ipc_operati
 #[test]
 fn pinned_input_checks_refuse_modified_manifest_and_unsafe_socket_or_packet() {
     let mut f = Fixture::new();
-    assert!(run(&f.cfg, &f.config_path, true).is_ok());
+    assert!(run(&f.cfg, &f.config_path, true, None).is_ok());
     fs::write(&f.config.manifest, b"{}").unwrap();
-    assert!(run(&f.cfg, &f.config_path, true).is_err());
+    assert!(run(&f.cfg, &f.config_path, true, None).is_err());
     fs::set_permissions(&f.config_path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(Config::load(&f.config_path, &f.cfg).is_err());
     fs::set_permissions(&f.config_path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -3465,7 +3465,7 @@ fn a_busy_read_is_served_once_the_reader_is_ready() {
 fn a_failed_reader_start_leaves_no_startup_marker() {
     let f = Fixture::new();
     fs::write(&f.config.manifest, b"{}").unwrap();
-    assert!(run(&f.cfg, &f.config_path, false).is_err());
+    assert!(run(&f.cfg, &f.config_path, false, None).is_err());
     assert!(!starting::marker_path(&f.config.socket).exists());
     assert!(!f.config.socket.exists());
 }

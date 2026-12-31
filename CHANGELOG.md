@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.54.0] - 2026-12-31
+
+### Added
+
+- *(read-stream)* One owner per socket and a handover option (#646) ([a6743fa](https://github.com/scbrown/seeds/commit/a6743fa6faaf766423b72f0c2d4b5694cf31358f))
+
 ## [0.53.0] - 2026-12-31
 
 ### Fixed

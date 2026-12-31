@@ -179,8 +179,9 @@ pub fn target(name: &str) -> Option<Json> {
     Some(match name {
         "ready-issue" => {
             let mut row = seed_with(&[]);
-            // Present only when typed Directive evidence was UNKNOWN.
-            row["properties"]["directive_ordering"] = json!({"enum": ["partial"]});
+            // Present only when directive evidence was UNKNOWN: the typed links
+            // ("partial"), or all of it ("unavailable": the ordinary order).
+            row["properties"]["directive_ordering"] = json!({"enum": ["partial", "unavailable"]});
             // A haul binds ordinary ready rows, which cannot contain nested hauls.
             row["properties"]["bound_members"] = json!({"type": "array", "items": row});
             row

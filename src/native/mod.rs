@@ -3481,14 +3481,25 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                     row["bound_members"] = output::seeds_json(members);
                 }
             }
-            if p.directive_partial {
+            let marker = if let Some(why) = &p.directive_unavailable {
+                warnings.push(format!(
+                    "ready: directive ordering is UNAVAILABLE ({why}): this page has the ordinary \
+                     order, and work under an operator directive may stand lower than it should"
+                ));
+                Some("unavailable")
+            } else if p.directive_partial {
                 warnings.push(
                     "ready: directive ordering is PARTIAL: typed operator Directive links are \
                      UNKNOWN here, so only label evidence ordered this page"
                         .to_string(),
                 );
+                Some("partial")
+            } else {
+                None
+            };
+            if let Some(marker) = marker {
                 for row in rows.as_array_mut().into_iter().flatten() {
-                    row["directive_ordering"] = serde_json::json!("partial");
+                    row["directive_ordering"] = serde_json::json!(marker);
                 }
             } else if let Some(age) = p.directive_typed_age_s {
                 warnings.push(format!(

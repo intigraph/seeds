@@ -2560,6 +2560,50 @@ fn a_typed_hand_off_completes_projection_ready_for_that_read_only() {
     }
 }
 
+/// The reader never drops the directive order silently: a page that needs more
+/// parent links than the bound is answered in the ordinary order, and every
+/// row and a warning say so.
+#[test]
+fn the_reader_marks_a_page_whose_parent_links_pass_the_bound() {
+    use quipu::{Datum, Op, Value as Fact};
+    let mut f = Fixture::new();
+    let entity = f.source.store().lookup(&vocab::item_iri(&f.id)).unwrap();
+    let entity = entity.unwrap();
+    let graph = f.source.store().lookup(GRAPH).unwrap().unwrap();
+    let store = f.source.store_mut();
+    store.shacl_config_mut().validate_on_write = false;
+    let parent = store.intern(&vocab::term::child_of()).unwrap();
+    let label = store.intern(&vocab::term::label()).unwrap();
+    let mut facts = vec![(label, Fact::Str("stiwi-directive".into()))];
+    for n in 0..=crate::directive_rank::MAX_LINKS {
+        let far = store.intern(&vocab::item_iri(&format!("far-{n}"))).unwrap();
+        facts.push((parent, Fact::Ref(far)));
+    }
+    let facts: Vec<Datum> = facts
+        .into_iter()
+        .map(|(attribute, value)| Datum {
+            entity,
+            attribute,
+            value,
+            valid_from: context().now,
+            valid_to: None,
+            op: Op::Assert,
+        })
+        .collect();
+    store
+        .transact_to_graph(&facts, &context().now, None, None, graph)
+        .unwrap();
+    f.prove(1, 3);
+    let request = f.request(&["sd", "--json", "ready"]);
+    let got = render(&mut f.board, &f.config, &f.cfg, request, 4).unwrap();
+    assert_eq!(got.result.code, 0);
+    let rows: Value = serde_json::from_str(&got.result.stdout).unwrap();
+    assert_eq!(rows[0]["id"], f.id.as_str());
+    assert_eq!(rows[0]["directive_ordering"], "unavailable");
+    let warning = &got.result.stderr;
+    assert!(warning.contains("UNAVAILABLE (directive rank link bound)"));
+}
+
 #[test]
 fn a_restart_resumes_the_snapshot_and_falls_back_to_the_pinned_bootstrap() {
     let mut fx = Fixture::new();

@@ -807,9 +807,15 @@ pub trait Backend {
     /// of `at`. Filters and the defer date are applied by the caller.
     fn ready_ids(&self, at: Option<u64>) -> Result<Vec<String>>;
 
-    /// Optional, bounded operator-link evidence. Failure is advisory UNKNOWN.
+    /// Optional, bounded operator-link evidence for ordering `candidates`:
+    /// every signalled item, and only the parent links the candidates reach
+    /// ([`crate::directive_rank::Evidence::climb`]). An error is UNKNOWN and
+    /// marks the page; `None` is a backend without such evidence.
     /// Historical reads must never call this current-state reader.
-    fn directive_rank_evidence(&self) -> Result<Option<crate::directive_rank::Evidence>> {
+    fn directive_rank_evidence(
+        &self,
+        _candidates: &[crate::model::Seed],
+    ) -> Result<Option<crate::directive_rank::Evidence>> {
         Ok(None)
     }
 

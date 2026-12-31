@@ -1,10 +1,21 @@
-//! Advisory operator evidence. Flat graph reads; all ancestry walks are local.
-use crate::{model::Snapshot, vocab};
+//! Advisory operator evidence: which items carry a signal, and the parent
+//! links the candidates of one ready page reach. The board's other links are
+//! never read, so the cost follows the page and not the board.
+use crate::{
+    error::{Result, SdError},
+    model::{Seed, Snapshot},
+    vocab,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// An overflow is UNKNOWN, never a partial rank signal. Each of the two
-/// evidence reads has its own row and byte bound.
+/// Rows one label or link read may answer. An overflow is UNKNOWN, never a
+/// partial rank signal.
 pub const MAX_ROWS: usize = 8192;
+/// Parent links one page may need in all, whatever the board holds.
+pub const MAX_LINKS: usize = 8192;
+/// Items one candidate's ancestry may hold, itself included. A larger one
+/// carries no signal.
+pub const MAX_NODES: usize = 128;
 /// Hard response bound for each advisory read.
 pub const MAX_BYTES: u64 = 512 * 1024;
 /// Typed targets a client may hand a push reader: about 19 bytes each on the
@@ -12,13 +23,17 @@ pub const MAX_BYTES: u64 = 512 * 1024;
 /// board has about 350.
 pub const MAX_TYPED: usize = 1024;
 
+/// Explicit parent links, child to parents, by item identifier.
+pub type Links = BTreeMap<String, BTreeSet<String>>;
+
 /// Direct directive/label targets and explicit child-to-parent edges.
 #[derive(Default)]
 pub struct Evidence {
     /// Exact item identifiers carrying an operator signal.
     pub targets: BTreeSet<String>,
-    /// Explicit parent edges, possibly outside the current ready candidate set.
-    pub parents: BTreeMap<String, BTreeSet<String>>,
+    /// Explicit parent edges the candidates reach ([`Evidence::climb`]),
+    /// possibly outside the current ready candidate set.
+    pub parents: Links,
     /// The typed operator Directive links could not be read. Label and parent
     /// evidence above is still complete, so ordering uses it and is partial.
     pub typed_unknown: bool,
@@ -53,32 +68,104 @@ pub fn typed_query() -> String {
     )
 }
 
-/// Label and parent evidence. Every pattern names a board graph, so a store
-/// holding just those graphs answers it completely. Each row is one packed
-/// string, `l <item>` or `p <child> <parent>`, of encoded item identifiers:
-/// a third of the bytes of IRI columns.
-pub fn board_query(graph: &str) -> String {
+/// Label evidence. Every pattern names a board graph, so a store holding just
+/// those graphs answers it completely. Each row is one packed string,
+/// `l <item>`, of an encoded item identifier: a third of the bytes of an IRI
+/// column. A shared record an ephemeral item shadows is left out.
+pub fn label_query(graph: &str) -> String {
     let item = format!("{}item/", vocab::SEEDS_BASE);
     let ephemeral = format!("{graph}#seeds-ephemeral");
-    let mut branches = Vec::new();
-    for g in [graph.to_string(), ephemeral.clone()] {
-        let shadow = if g == graph {
+    let schema = vocab::SCHEMA;
+    let labelled = |g: &str, shadow: &str| {
+        format!("{{ GRAPH <{g}> {{ ?t <{schema}keywords> \"stiwi-directive\" }} {shadow} BIND(CONCAT(\"l \", STRAFTER(STR(?t), \"{item}\")) AS ?e) }}")
+    };
+    format!(
+        "SELECT DISTINCT ?e WHERE {{ {} UNION {} }} LIMIT {}",
+        labelled(
+            graph,
+            &format!("FILTER NOT EXISTS {{ GRAPH <{ephemeral}> {{ ?t a <{schema}Action> }} }}")
+        ),
+        labelled(&ephemeral, ""),
+        MAX_ROWS + 1
+    )
+}
+
+/// The parent links of `children`, one bound pattern each, so every branch is
+/// an index lookup however many links the board holds. Never `VALUES`: quipu
+/// does not push it into the pattern and would scan them all.
+///
+/// Rows are packed like [`label_query`]'s: `p <child> <parent>` from the
+/// project graph, `e <child> <parent>` from the ephemeral graph, and
+/// `s <child>` when an ephemeral item shadows the shared one. [`links_of`]
+/// applies the shadowing.
+pub fn links_query(graph: &str, children: &[String]) -> String {
+    let item = format!("{}item/", vocab::SEEDS_BASE);
+    let ephemeral = format!("{graph}#seeds-ephemeral");
+    let schema = vocab::SCHEMA;
+    let branches: Vec<String> = children
+        .iter()
+        .map(|id| {
+            let child = vocab::encode(id);
+            let linked = |g: &str, tag: &str| {
+                format!("{{ GRAPH <{g}> {{ <{item}{child}> <{schema}isPartOf> ?t }} BIND(CONCAT(\"{tag} {child} \", STRAFTER(STR(?t), \"{item}\")) AS ?e) }}")
+            };
             format!(
-                "FILTER NOT EXISTS {{ GRAPH <{ephemeral}> {{ ?t a <{}Action> }} }}",
-                vocab::SCHEMA
+                "{{ {} UNION {} UNION {{ GRAPH <{ephemeral}> {{ <{item}{child}> a <{schema}Action> }} BIND(\"s {child}\" AS ?e) }} }}",
+                linked(graph, "p"),
+                linked(&ephemeral, "e")
             )
-        } else {
-            String::new()
-        };
-        branches.push(format!("{{ GRAPH <{g}> {{ ?t <{}keywords> \"stiwi-directive\" }} {shadow} BIND(CONCAT(\"l \", STRAFTER(STR(?t), \"{item}\")) AS ?e) }}", vocab::SCHEMA));
-        let shadow = shadow.replace("?t ", "?child ");
-        branches.push(format!("{{ GRAPH <{g}> {{ ?child <{}isPartOf> ?t }} {shadow} BIND(CONCAT(\"p \", STRAFTER(STR(?child), \"{item}\"), \" \", STRAFTER(STR(?t), \"{item}\")) AS ?e) }}", vocab::SCHEMA));
-    }
+        })
+        .collect();
     format!(
         "SELECT DISTINCT ?e WHERE {{ {} }} LIMIT {}",
         branches.join(" UNION "),
         MAX_ROWS + 1
     )
+}
+
+fn malformed() -> SdError {
+    SdError::failed("directive rank malformed row")
+}
+
+/// One packed item identifier. One outside the item namespace packs as empty
+/// and carries no signal.
+fn packed_id(s: &str) -> Option<String> {
+    (!s.is_empty() && !s.contains('/')).then(|| vocab::decode(s))
+}
+
+/// The links packed in [`links_query`]'s rows, without the shared links of a
+/// child that an ephemeral item shadows.
+pub fn links_of(rows: &[String]) -> Result<Links> {
+    let (mut shared, mut links) = (Links::new(), Links::new());
+    let mut shadowed = BTreeSet::new();
+    for row in rows {
+        let parts: Vec<&str> = row.split(' ').collect();
+        match parts[..] {
+            ["s", child] => {
+                shadowed.extend(packed_id(child));
+            }
+            [tag @ ("p" | "e"), child, parent] => {
+                if let (Some(child), Some(parent)) = (packed_id(child), packed_id(parent)) {
+                    let graph = if tag == "p" { &mut shared } else { &mut links };
+                    graph.entry(child).or_default().insert(parent);
+                }
+            }
+            _ => return Err(malformed()),
+        }
+    }
+    for (child, parents) in shared {
+        if !shadowed.contains(&child) {
+            links.entry(child).or_default().extend(parents);
+        }
+    }
+    Ok(links)
+}
+
+/// `id`'s dotted ancestors, nearest first, as many as a walk can use.
+fn dotted(id: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(id), |id| id.rsplit_once('.').map(|(parent, _)| parent))
+        .skip(1)
+        .take(MAX_NODES)
 }
 
 /// Convert only recognized item identities; never match a directive's title.
@@ -94,27 +181,59 @@ impl Evidence {
         }
     }
 
-    /// One packed board row from [`board_query`]. A target outside the item
-    /// namespace packs as empty and carries no signal.
-    pub fn add_board(&mut self, row: &str) -> crate::error::Result<()> {
-        let id = |s: &str| (!s.is_empty() && !s.contains('/')).then(|| vocab::decode(s));
-        let mut parts = row.split(' ');
-        match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some("l"), Some(target), None, None) => {
-                if let Some(target) = id(target) {
-                    self.targets.insert(target);
-                }
+    /// One packed row of [`label_query`].
+    pub fn add_label(&mut self, row: &str) -> Result<()> {
+        let target = row.strip_prefix("l ").filter(|t| !t.contains(' '));
+        self.targets
+            .extend(packed_id(target.ok_or_else(malformed)?));
+        Ok(())
+    }
+
+    /// Read the parent links `candidates` reach, one level of ancestry per
+    /// `read`, which answers the links of exactly the children it is given.
+    /// Dotted ancestors are known from the identifier, so they join the level
+    /// of their child. A candidate loaded without a parent has no link to read.
+    ///
+    /// Ends after [`MAX_NODES`] levels: a link not read by then lies beyond
+    /// what [`Evidence::linked`] walks. More than [`MAX_LINKS`] links is an
+    /// error. Without any target no ancestor can carry a signal, so nothing
+    /// is read.
+    pub fn climb(
+        &mut self,
+        candidates: &[Seed],
+        mut read: impl FnMut(&[String]) -> Result<Links>,
+    ) -> Result<()> {
+        if self.targets.is_empty() {
+            return Ok(());
+        }
+        let mut known: BTreeSet<String> = candidates
+            .iter()
+            .filter(|s| s.parent.is_none())
+            .map(|s| s.id.clone())
+            .collect();
+        let mut level = BTreeSet::new();
+        for seed in candidates {
+            level.extend(std::iter::once(&*seed.id).chain(dotted(&seed.id)));
+        }
+        let mut level: Vec<String> = level.into_iter().map(str::to_string).collect();
+        let mut links = 0;
+        for _ in 0..MAX_NODES {
+            level.retain(|id| !id.is_empty() && known.insert(id.clone()));
+            if level.is_empty() {
+                break;
             }
-            (Some("p"), Some(child), Some(parent), None) => {
-                if let (Some(child), Some(parent)) = (id(child), id(parent)) {
-                    self.parents.entry(child).or_default().insert(parent);
-                }
+            let found = read(&level)?;
+            links += found.values().map(BTreeSet::len).sum::<usize>();
+            if links > MAX_LINKS {
+                return Err(SdError::failed("directive rank link bound"));
             }
-            _ => {
-                return Err(crate::error::SdError::failed(
-                    "directive rank malformed row",
-                ))
-            }
+            level = found
+                .values()
+                .flatten()
+                .flat_map(|id| std::iter::once(&**id).chain(dotted(id)))
+                .map(str::to_string)
+                .collect();
+            self.parents.extend(found);
         }
         Ok(())
     }
@@ -129,7 +248,7 @@ impl Evidence {
             if !seen.insert(current.clone()) {
                 continue;
             }
-            if seen.len() > 128 {
+            if seen.len() > MAX_NODES {
                 return false;
             }
             linked |= self.targets.contains(&current);

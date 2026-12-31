@@ -1317,6 +1317,9 @@ pub struct Page {
     pub directive_partial: bool,
     /// Age in seconds of typed Directive links from a cached side-read.
     pub directive_typed_age_s: Option<u64>,
+    /// Why the directive tiebreak could not be read at all, so that this page
+    /// has the ordinary order. Ready only.
+    pub directive_unavailable: Option<String>,
 }
 
 /// `sd list`, as of `at`.
@@ -1452,6 +1455,7 @@ fn page_at_counted(
         dependent_counts,
         directive_partial: false,
         directive_typed_age_s: None,
+        directive_unavailable: None,
     }
 }
 
@@ -2893,30 +2897,36 @@ fn ready_inner(
     }
     let mut directive_partial = false;
     let mut directive_typed_age_s = None;
+    let mut directive_unavailable = None;
     if at.is_none() && sort == "priority,rank" {
-        // One advisory read before pagination. Any error preserves ordinary order.
-        if let Ok(Some(evidence)) = b.directive_rank_evidence() {
-            // Known label evidence is never dropped; typed-only seeds keep
-            // ordinary order, and the page says the ordering is partial.
-            directive_partial = evidence.typed_unknown;
-            directive_typed_age_s = evidence.typed_age_s;
-            let linked: BTreeSet<String> = seeds
-                .iter()
-                .filter(|s| evidence.linked(&s.id, &snap))
-                .map(|s| s.id.clone())
-                .collect();
-            seeds.sort_by_key(|s| {
-                (
-                    s.priority,
-                    s.rank.is_none(),
-                    s.rank.as_deref().and_then(|r| crate::rank::parse(r).ok()),
-                    !linked.contains(&s.id),
-                    s.rank.is_some() && s.due_at.is_none(),
-                    s.rank.as_ref().and(s.due_at.as_ref()).cloned(),
-                    s.created_at.clone(),
-                    s.id.clone(),
-                )
-            });
+        // Advisory reads before pagination. A failure keeps the ordinary order
+        // and a successful answer, and the page says so.
+        match b.directive_rank_evidence(&seeds) {
+            Ok(None) => {}
+            Err(e) => directive_unavailable = Some(e.message),
+            Ok(Some(evidence)) => {
+                // Known label evidence is never dropped; typed-only seeds keep
+                // ordinary order, and the page says the ordering is partial.
+                directive_partial = evidence.typed_unknown;
+                directive_typed_age_s = evidence.typed_age_s;
+                let linked: BTreeSet<String> = seeds
+                    .iter()
+                    .filter(|s| evidence.linked(&s.id, &snap))
+                    .map(|s| s.id.clone())
+                    .collect();
+                seeds.sort_by_key(|s| {
+                    (
+                        s.priority,
+                        s.rank.is_none(),
+                        s.rank.as_deref().and_then(|r| crate::rank::parse(r).ok()),
+                        !linked.contains(&s.id),
+                        s.rank.is_some() && s.due_at.is_none(),
+                        s.rank.as_ref().and(s.due_at.as_ref()).cloned(),
+                        s.created_at.clone(),
+                        s.id.clone(),
+                    )
+                });
+            }
         }
     }
     if let Some(bound) = bound {
@@ -2956,6 +2966,7 @@ fn ready_inner(
     let mut page = page_at_counted(seeds, 0, req.limit.unwrap_or(0), &snap, false);
     page.directive_partial = directive_partial;
     page.directive_typed_age_s = directive_typed_age_s;
+    page.directive_unavailable = directive_unavailable;
     Ok(page)
 }
 

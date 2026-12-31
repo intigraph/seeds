@@ -150,27 +150,45 @@ can go stale even at the same board revision.
 
 ## Operator directive evidence
 
-The default `priority,rank` order uses one bounded advisory read before
+The default `priority,rank` order uses bounded advisory reads before
 pagination. An item qualifies through a `stiwi-directive` label, a typed
 operator Directive named `stiwi-directive-*` or `om-*` linked to it, or a
-parent/dotted ancestor with that evidence. Flat label and parent relations
-are read from the selected board and its ephemeral graph; shared records
-shadowed by ephemeral items are excluded. Ancestry is resolved locally,
-with cycle detection and a 128-node bound. Priority and explicit rank keep
+parent/dotted ancestor with that evidence. Priority and explicit rank keep
 precedence; this signal never changes stored priority, rank or lane.
 
-Native remote reads have a two-second timeout, a 512 KiB response bound and
-no retries. A partial, malformed, unsupported, over-bound or failed read
-preserves ordinary ordering and successful readiness. Historical reads and
-explicit alternate sorts do not request current directive evidence.
+There are three kinds of read, the same on a local store, a push reader and a
+direct remote read:
 
-Directive evidence is two bounded reads: label and parent edges from the
-board graphs, and typed operator Directive links, which live outside the
-board. A failed board read leaves ordinary order. A failed, overflowing or
-stale typed read is UNKNOWN, never an empty answer: the label and parent
-evidence still orders the page, typed-only work keeps ordinary order, and the
-page is marked. Each `--json` row then carries `"directive_ordering":
-"partial"`, and a warning says the ordering is partial.
+1. The labelled items, from the board graph and its ephemeral graph.
+2. The typed operator Directive links, which live outside the board.
+3. The parent links the candidates of this page need. The read starts at the
+   candidates and climbs one level of ancestry at a time; dotted ancestors
+   follow from the ID. The board's other parent links are never read, so their
+   number does not matter. If the first two reads find nothing, no parent can
+   pass on a signal and this read is skipped.
+
+Shared records shadowed by ephemeral items are excluded. Cycles end the walk,
+and an item with more than 128 items in its ancestry, itself included, gets no
+signal.
+
+Each read has its own bound: 8192 labelled items, 1024 typed links, and 8192
+parent links needed by one page. Native remote reads also have a two-second
+timeout for each of the three kinds, a 512 KiB bound per response and no
+retries.
+
+When evidence is missing, `ready` still succeeds and the page says so:
+
+| What failed | Order | `"directive_ordering"` on each `--json` row |
+|---|---|---|
+| The label or parent read failed, was malformed or passed its bound | ordinary order | `"unavailable"` |
+| Only the typed read failed, overflowed or is stale | label and parent evidence still orders the page; typed-only work keeps ordinary order | `"partial"` |
+| Nothing | directive order | absent |
+
+Both marks come with a warning on stderr. The one for `unavailable` gives the
+reason. Text output has only the warning. Historical reads and explicit
+alternate sorts do not request directive evidence, so they are never marked.
+A [composed board](../graph-set-client.md) has no directive evidence either:
+it keeps the ordinary order without a mark.
 
 A push-read projection holds only the board graphs, and its reader holds only
 a replication credential, so the client reads the typed links itself: one

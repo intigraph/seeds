@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.54.1] - 2026-12-31
+
+### CI/CD
+
+- Cache the pinned Quipu archive for the two-agent acceptance (#645) ([b318c3e](https://github.com/scbrown/seeds/commit/b318c3ec8ab0296eec377f4dd4fcf08b5eb469cd))
+
 ## [0.54.0] - 2026-12-31
 
 ### Added

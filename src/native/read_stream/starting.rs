@@ -21,6 +21,8 @@ const MAX_MARKER: u64 = 256;
 /// Releases that wrote the marker in place had half of one for a moment. One
 /// that is still not whole after this was left by a start that died.
 const WRITTEN_WITHIN: Duration = Duration::from_secs(1);
+/// How many taken names a start passes over for its temporary file.
+const TEMP_NAMES: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,8 +43,8 @@ fn unix_ms(at: SystemTime) -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Removes the marker when the reader is ready or its start failed, unless
-/// another reader has put its own in place since.
+/// A marker this process wrote. Dropped when the reader is ready or its start
+/// failed, which removes it, unless another file has the path since.
 pub(super) struct Starting {
     path: PathBuf,
     /// Kept open, so the inode cannot be reused while it is compared.
@@ -74,12 +76,10 @@ pub(super) fn announce(socket: &Path) -> Result<Starting> {
 }
 pub(super) fn announce_at(socket: &Path, pid: u32, at: SystemTime) -> Result<Starting> {
     let path = marker_path(socket);
-    let (temp, file) = written(&path, pid, at)?;
-    if let Err(e) = fs::rename(&temp, &path) {
-        let _ = fs::remove_file(&temp);
-        return io(Err(e));
-    }
-    Ok(Starting { path, file })
+    let mut marker = written(&path, pid, at)?;
+    io(fs::rename(&marker.path, &path))?;
+    marker.path = path;
+    Ok(marker)
 }
 
 /// The same for a reader that does not own the socket: never over the marker
@@ -100,36 +100,42 @@ pub(super) fn announce_if_free(socket: &Path) -> Option<Starting> {
         }
         fs::remove_file(&path).ok()?;
     }
-    let (temp, file) = written(&path, std::process::id(), SystemTime::now()).ok()?;
+    let temp = written(&path, std::process::id(), SystemTime::now()).ok()?;
+    let file = temp.file.try_clone().ok()?;
     // A link never replaces a marker that appeared meanwhile.
-    let linked = fs::hard_link(&temp, &path);
-    let _ = fs::remove_file(&temp);
-    linked.ok().map(|()| Starting { path, file })
+    fs::hard_link(&temp.path, &path).ok()?;
+    Some(Starting { path, file })
 }
 
-/// A whole marker in a private temporary file beside `path`.
-fn written(path: &Path, pid: u32, at: SystemTime) -> Result<(PathBuf, fs::File)> {
+/// A whole marker in a private temporary file beside `path`, removed on drop
+/// unless it was renamed. A name that is taken belongs to somebody else,
+/// whatever it is, so it stays and the next one is tried.
+fn written(path: &Path, pid: u32, at: SystemTime) -> Result<Starting> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.{n}.tmp", std::process::id()));
-    let temp = path.with_file_name(name);
-    let _ = fs::remove_file(&temp); // left by a dead process that had this pid
-    let mut file = io(OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temp))?;
     let marker = encode(&Marker {
         pid,
         started_unix_ms: unix_ms(at),
     })?;
-    if let Err(e) = file.write_all(&marker) {
-        let _ = fs::remove_file(&temp);
-        return io(Err(e));
+    for _ in 0..TEMP_NAMES {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".{}.{n}.tmp", std::process::id()));
+        let temp = path.with_file_name(name);
+        let file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temp)
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            other => io(other)?,
+        };
+        let mut temp = Starting { path: temp, file };
+        io(temp.file.write_all(&marker))?;
+        return Ok(temp);
     }
-    Ok((temp, file))
+    Err(unknown("no free name for the start marker"))
 }
 
 fn alive(pid: u32) -> bool {

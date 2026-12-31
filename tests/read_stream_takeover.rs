@@ -27,7 +27,7 @@ use std::{
     net::{TcpListener, TcpStream},
     os::unix::{
         fs::{symlink, MetadataExt, PermissionsExt},
-        net::UnixStream,
+        net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
@@ -783,7 +783,7 @@ fn a_waiting_reader_is_ready_only_with_a_marker_that_clients_can_read() {
     let (code, log) = w.usual("never.log", &["--take-over-within", "6"]).ended();
     assert_eq!(code, 5, "{log}");
     assert!(
-        log.contains("a start marker that clients can read"),
+        log.contains("a start marker of its own that clients can read"),
         "{log}"
     );
     assert!(!log.contains("ready to take over"), "{log}");
@@ -801,6 +801,71 @@ fn a_waiting_reader_is_ready_only_with_a_marker_that_clients_can_read() {
     next.said("took over");
     w.answered(&mut next);
     assert!(!marker.exists());
+}
+
+/// The marker of a reader that still loads says BUSY only while that reader
+/// lives, so a waiting one is not ready until it has put its own in place.
+#[test]
+fn a_waiting_reader_is_not_ready_on_the_marker_of_another_process() {
+    let w = World::new(150, Duration::ZERO);
+    let marker = w.at("read.sock.starting");
+    let mut owner = w.usual("owner.log", &[]);
+    wait("the start marker", || marker.exists().then_some(()));
+    owner.signal("-STOP");
+    let before = owned(&w);
+    assert!(before[0].is_none() && before[2].is_some(), "{before:?}");
+
+    // Stopped while it loads, the owner keeps its marker, up to the limit.
+    let (code, log) = w.usual("never.log", &["--take-over-within", "6"]).ended();
+    assert_eq!(code, 5, "{log}");
+    assert!(log.contains("a start marker of its own"), "{log}");
+    assert!(!log.contains("ready to take over"), "{log}");
+    assert_eq!(owned(&w), before);
+
+    // Ready once the owner has loaded and removed its marker. From then on the
+    // owner may end while the waiting reader does not run.
+    let mut next = w.usual("next.log", &["--take-over-within", "80"]);
+    owner.signal("-CONT");
+    next.said("ready to take over");
+    next.signal("-STOP");
+    owner.kill();
+    let busy = w.read();
+    assert_eq!(busy.code, 9, "{}", busy.stderr);
+    next.signal("-CONT");
+    next.said("took over");
+    w.answered(&mut next);
+    assert!(!marker.exists());
+}
+
+/// Whatever has the name of a temporary file is somebody else's.
+#[test]
+fn a_waiting_reader_never_removes_a_file_it_did_not_make() {
+    let w = World::new(20, Duration::ZERO);
+    let mut owner = w.usual("owner.log", &[]);
+    w.answered(&mut owner);
+    let mut next = w.usual("next.log", &["--take-over-within", "80"]);
+    next.said("ready to take over");
+    // The names it would use for its next markers.
+    let name = |n: usize| w.at(&format!("read.sock.starting.{}.{n}.tmp", next.child.id()));
+    let listener = UnixListener::bind(name(1)).unwrap();
+    fs::write(name(2), b"somebody's notes").unwrap();
+    let inode = |path: PathBuf| fs::symlink_metadata(path).unwrap().ino();
+    let before = (inode(name(1)), inode(name(2)));
+    let names = [name(1), name(2)];
+    owner.kill();
+    next.said("took over");
+    w.answered(&mut next);
+    let [one, two] = names;
+    assert_eq!((inode(one.clone()), inode(two.clone())), before);
+    UnixStream::connect(&one).unwrap();
+    drop(listener);
+    assert_eq!(fs::read(&two).unwrap(), b"somebody's notes");
+    let left = fs::read_dir(w.dir.path()).unwrap();
+    let left = left.filter(|e| {
+        let name = e.as_ref().unwrap().file_name();
+        name.to_string_lossy().ends_with(".tmp")
+    });
+    assert_eq!(left.count(), 2, "its own temporary files are gone");
 }
 
 #[test]

@@ -221,7 +221,8 @@ impl TakeOver {
 
     /// Clients that find no reader are told BUSY from the first moment, so the
     /// marker is there before the old reader ends. A live marker of another
-    /// reader says the same and is left alone. Tried again on every pass.
+    /// reader is left alone, but this one is not ready while it is there. Tried
+    /// again on every pass.
     fn announce(&mut self) {
         if self.marker.as_ref().is_none_or(|m| !m.in_place()) {
             self.marker = starting::announce_if_free(&self.socket);
@@ -273,9 +274,12 @@ impl TakeOver {
         };
         if !self.ready {
             // Ready means that the old reader may end now, so its clients must
-            // be told BUSY from then on. Ask what they will ask.
-            if starting::busy(&self.socket, SystemTime::now()).is_none() {
-                self.waiting_for = "a start marker that clients can read";
+            // be told BUSY from then on. Ask what they will ask. Another
+            // process's marker is no answer: it says BUSY only while that
+            // process lives, and that may be the old reader.
+            let told = starting::busy(&self.socket, SystemTime::now()).is_some();
+            if !told || !self.marker.as_ref().is_some_and(|m| m.in_place()) {
+                self.waiting_for = "a start marker of its own that clients can read";
                 return Ok(Step::Wait);
             }
             self.ready = true;
@@ -292,9 +296,12 @@ impl TakeOver {
             if self.lock.is_none() {
                 return Ok(Step::Wait);
             }
-            // The wait clients are told about starts here.
+            // The wait clients are told about starts here. The marker already
+            // there stays when a new one cannot be written.
             if self.marker.is_some() {
-                self.marker = starting::announce(&self.socket).ok();
+                if let Ok(marker) = starting::announce(&self.socket) {
+                    self.marker = Some(marker);
+                }
             }
         }
         let Some(vacant) = self.vacant else {

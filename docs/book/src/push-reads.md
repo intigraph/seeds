@@ -93,8 +93,8 @@ sd read-stream --config /absolute/private/reader.json --take-over-within 600
 1. It loads its copy, follows the stream and stays current, without the lock and
    without a socket. It answers nobody. It does not write, clean or remove the
    restart image, which still belongs to the old reader.
-2. When it is current, and clients can read its start marker, it says so once,
-   with its last transaction:
+2. When it is current, and its own start marker is in place where clients can
+   read it, it says so once, with its last transaction:
    `sd read-stream: ready to take over: source_tx=… after_ms=… limit_s=…`.
    **Wait for this line, then end the old reader.** The new one never ends it.
 3. It takes the lock as soon as it is free. If a reader without a lock still
@@ -112,9 +112,12 @@ socket, the lock and the old reader's files as they were. The lock file may be
 new if the old reader had none.
 
 A start marker (`read.sock.starting`) that a dead start left behind, whole or
-not, is replaced. One that is not a private file of this user is left alone: the
-reader is then never ready, and says so when the limit passes. Remove the marker
-and start again.
+not, is replaced. The marker of another live process is left alone, because it
+says BUSY only while that process lives. The reader is ready once that marker is
+gone: when the old reader has finished loading, or when another waiting reader
+has taken over or ended. A marker that is not a private file of this user is left
+alone too: the reader is then never ready, and says so when the limit passes.
+Remove that marker and start again.
 
 Between the two readers clients get the same BUSY answer as during a start (exit
 9), because the new reader has put its start marker in place before. A read that

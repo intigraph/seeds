@@ -74,7 +74,7 @@ pub fn typed_query() -> String {
 /// column. A shared record an ephemeral item shadows is left out.
 pub fn label_query(graph: &str) -> String {
     let item = format!("{}item/", vocab::SEEDS_BASE);
-    let ephemeral = format!("{graph}#seeds-ephemeral");
+    let ephemeral = vocab::ephemeral_graph(graph);
     let schema = vocab::SCHEMA;
     let labelled = |g: &str, shadow: &str| {
         format!("{{ GRAPH <{g}> {{ ?t <{schema}keywords> \"stiwi-directive\" }} {shadow} BIND(CONCAT(\"l \", STRAFTER(STR(?t), \"{item}\")) AS ?e) }}")
@@ -100,7 +100,7 @@ pub fn label_query(graph: &str) -> String {
 /// applies the shadowing.
 pub fn links_query(graph: &str, children: &[String]) -> String {
     let item = format!("{}item/", vocab::SEEDS_BASE);
-    let ephemeral = format!("{graph}#seeds-ephemeral");
+    let ephemeral = vocab::ephemeral_graph(graph);
     let schema = vocab::SCHEMA;
     let branches: Vec<String> = children
         .iter()

@@ -1148,6 +1148,82 @@ fn search_shadowing_and_identifier_counts_match_effective_snapshot() {
     );
 }
 
+/// A direct ready on a board of 12,000 parent links orders by directive from
+/// the few links its own candidates need, on a real server.
+#[test]
+fn direct_ready_keeps_the_directive_order_past_the_old_link_limit() {
+    let Some(server) = quipu_server() else {
+        eprintln!("SKIPPED: set SEEDS_TEST_QUIPU_SERVER");
+        return;
+    };
+    let graph = "https://seeds.local/project/many-links";
+    let mut remote = RemoteBackend::connect(&server.base, graph, None, None, &[]).unwrap();
+    let item = |id: &str, status: &str, parent: &str, label: &str| {
+        let mut triples = format!(
+            "<{}> a <{}> ; <{}> \"{id}\" ; <{}> \"{id}\" ; <{}> \"{status}\" ; <{}> <{}> .\n",
+            vocab::item_iri(id),
+            term::work_item(),
+            term::identifier(),
+            term::name(),
+            term::status(),
+            term::child_of(),
+            vocab::item_iri(parent),
+        );
+        if !label.is_empty() {
+            triples += &format!(
+                "<{}> <{}> \"{label}\" .\n",
+                vocab::item_iri(id),
+                term::label()
+            );
+        }
+        triples
+    };
+    let mut triples: Vec<String> = (0..12_000)
+        .map(|n| item(&format!("old-{n}"), "closed", &format!("old-{}", n / 2), ""))
+        .collect();
+    // Two levels up, outside the candidates, every odd one carries the label.
+    for n in 0..150 {
+        let label = ["", "stiwi-directive"][n % 2];
+        triples.push(item(
+            &format!("work-{n:03}"),
+            "open",
+            &format!("mid-{n}"),
+            "",
+        ));
+        triples.push(item(
+            &format!("mid-{n}"),
+            "closed",
+            &format!("top-{n}.1"),
+            "",
+        ));
+        triples.push(item(&format!("top-{n}"), "closed", "none", label));
+    }
+    for chunk in triples.chunks(1000) {
+        let update = format!("INSERT DATA {{ GRAPH <{graph}> {{ {} }} }}", chunk.concat());
+        remote
+            .post("/update", "application/sparql-update", &update, true)
+            .unwrap();
+    }
+    let req = ReadyReq {
+        limit: Some(0),
+        ..ReadyReq::default()
+    };
+    let started = std::time::Instant::now();
+    let page = engine::ready(&remote, &ctx(), &req, None).unwrap();
+    eprintln!("direct ready, 12,450 links: {:?}", started.elapsed());
+    assert_eq!(page.directive_unavailable, None);
+    let odd = (0..150).filter(|n| n % 2 == 1);
+    let expected: Vec<String> = odd
+        .chain((0..150).filter(|n| n % 2 == 0))
+        .map(|n| format!("work-{n:03}"))
+        .collect();
+    let found: Vec<String> = page.issues.iter().map(|s| s.id.clone()).collect();
+    assert_eq!(found, expected);
+    // Without the evidence the same page is in the ordinary order.
+    let plain = engine::ready(&Whole(&mut remote), &ctx(), &req, None).unwrap();
+    assert!(plain.issues.iter().map(|s| &s.id).is_sorted());
+}
+
 // Owner history must not amplify a routine ready read. This runs against an
 // isolated real server; the request counter measures discovery and readiness,
 // while the unscoped ready query is the independent membership reference.

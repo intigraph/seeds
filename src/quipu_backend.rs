@@ -16,7 +16,7 @@ use quipu::types::{Op, Value};
 
 use crate::backend::{Backend, Ctx, WriteBatch};
 use crate::error::{Result, SdError};
-use crate::model::{Fact, Obj, Snapshot};
+use crate::model::{Fact, Obj, Seed, Snapshot};
 use crate::validate;
 use crate::vocab::{self, term};
 
@@ -403,6 +403,58 @@ impl QuipuBackend {
 
     /// The current facts of one entity in the project graph, as seeds facts.
     /// `None` when it holds none.
+    /// One advisory SELECT of a single string column, refused rather than cut
+    /// at `max_rows`.
+    fn directive_column(&self, query: &str, column: &str, max_rows: usize) -> Result<Vec<String>> {
+        let result = self.current_rows(query)?;
+        if result.rows().len() > max_rows {
+            return Err(SdError::failed("directive rank row bound"));
+        }
+        result
+            .rows()
+            .iter()
+            .map(|row| match row.get(column) {
+                Some(Value::Str(v)) => Ok(v.clone()),
+                _ => Err(SdError::failed("directive rank malformed row")),
+            })
+            .collect()
+    }
+
+    /// The parent links of `children`, read from their own facts: the same
+    /// answer as [`crate::directive_rank::links_query`], and the ready read
+    /// has already loaded most of them. An ephemeral item shadows the shared
+    /// one, whose links then do not count.
+    fn directive_links(&self, children: &[String]) -> Result<crate::directive_rank::Links> {
+        let mut links = crate::directive_rank::Links::new();
+        let shared = self.store.lookup(&self.graph_iri)?;
+        let ephemeral = self
+            .store
+            .lookup(&vocab::ephemeral_graph(&self.graph_iri))?;
+        for id in children {
+            let iri = vocab::item_iri(id);
+            for graph in [ephemeral, shared].into_iter().flatten() {
+                let Some(facts) = self.facts_of(graph, &iri)? else {
+                    continue;
+                };
+                let parents = facts.iter().filter_map(|(p, o)| match o {
+                    Obj::Iri(parent) if *p == term::child_of() => vocab::item_id(parent),
+                    _ => None,
+                });
+                for parent in parents.filter(|p| !p.is_empty()) {
+                    links.entry(id.clone()).or_default().insert(parent);
+                }
+                let item = Obj::Iri(term::work_item());
+                if facts
+                    .iter()
+                    .any(|(p, o)| p == vocab::RDF_TYPE && *o == item)
+                {
+                    break;
+                }
+            }
+        }
+        Ok(links)
+    }
+
     fn facts_of(&self, g: i64, iri: &str) -> Result<Option<Vec<Fact>>> {
         if let Some(hit) = self.memo().and_then(|m| m.facts(g, iri)) {
             return Ok(hit.map(|f| f.as_ref().clone()));
@@ -1285,26 +1337,14 @@ impl Backend for QuipuBackend {
         Ok(n)
     }
 
-    fn directive_rank_evidence(&self) -> Result<Option<crate::directive_rank::Evidence>> {
-        use crate::directive_rank::{MAX_ROWS, MAX_TYPED};
-        let ctx = Self::ctx(None)?;
-        let string = |row: &quipu::sparql::Bindings, key: &str| match row.get(key) {
-            Some(Value::Str(v)) => Some(v.clone()),
-            _ => None,
-        };
-        let mut evidence = crate::directive_rank::Evidence::default();
-        let board = query_temporal(
-            &self.store,
-            &crate::directive_rank::board_query(&self.graph_iri),
-            &ctx,
-        )?;
-        if board.rows().len() > MAX_ROWS {
-            return Err(SdError::failed("directive rank row bound"));
-        }
-        for row in board.rows() {
-            let packed =
-                string(row, "e").ok_or_else(|| SdError::failed("directive rank malformed row"))?;
-            evidence.add_board(&packed)?;
+    fn directive_rank_evidence(
+        &self,
+        candidates: &[Seed],
+    ) -> Result<Option<crate::directive_rank::Evidence>> {
+        use crate::directive_rank::{label_query, Evidence, MAX_ROWS};
+        let mut evidence = Evidence::default();
+        for row in self.directive_column(&label_query(&self.graph_iri), "e", MAX_ROWS)? {
+            evidence.add_label(&row)?;
         }
         if self.board_scope_only {
             // Typed links live outside a board projection: a client's bounded
@@ -1316,18 +1356,17 @@ impl Backend for QuipuBackend {
                 }
                 None => evidence.typed_unknown = true,
             }
-            return Ok(Some(evidence));
+        } else {
+            match self.directive_column(
+                &crate::directive_rank::typed_query(),
+                "target",
+                crate::directive_rank::MAX_TYPED,
+            ) {
+                Ok(targets) => targets.iter().for_each(|t| evidence.add_typed(t)),
+                Err(_) => evidence.typed_unknown = true,
+            }
         }
-        let typed = query_temporal(&self.store, &crate::directive_rank::typed_query(), &ctx)?;
-        if typed.rows().len() > MAX_TYPED {
-            evidence.typed_unknown = true;
-            return Ok(Some(evidence));
-        }
-        for row in typed.rows() {
-            let target = string(row, "target")
-                .ok_or_else(|| SdError::failed("directive rank malformed row"))?;
-            evidence.add_typed(&target);
-        }
+        evidence.climb(candidates, |children| self.directive_links(children))?;
         Ok(Some(evidence))
     }
 

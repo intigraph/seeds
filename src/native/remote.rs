@@ -33,13 +33,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value as Json};
 
 use crate::backend::{Backend, Ctx, WriteBatch};
 use crate::error::{ErrorKind, Result, SdError};
-use crate::model::{Fact, Obj, Snapshot};
+use crate::model::{Fact, Obj, Seed, Snapshot};
 use crate::validate::{self, escape_literal};
 use crate::vocab::{self, term};
 
@@ -181,6 +181,9 @@ fn live_message_windows(project: &str, value: &Json) -> Result<Vec<String>> {
 /// truncated answer is split anyway), and the branch count stays far below
 /// the nesting that aborts quipu-server (2,000 branches, aegis-rq1afp).
 const SUBJECTS_PER_READ: usize = 100;
+/// Each advisory directive read, and all parent-link reads of one page
+/// together, may take this long.
+const DIRECTIVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 // Full seed bodies may be large. Keep each facts response smaller than the
 // id-only discovery queries, which can still use 100 bound branches.
@@ -975,18 +978,45 @@ impl RemoteBackend {
             ));
         }
         let mut evidence = Evidence::default();
-        for target in self.directive_column(&typed_query(), "target", MAX_TYPED)? {
+        for target in
+            self.directive_column(&typed_query(), "target", MAX_TYPED, DIRECTIVE_TIMEOUT)?
+        {
             evidence.add_typed(&target);
         }
         Ok(evidence.targets)
     }
 
-    /// One advisory SELECT of a single string column: 2 s, no retries or
-    /// fallback query, and byte and row bounds that refuse rather than truncate.
-    fn directive_column(&self, query: &str, column: &str, max_rows: usize) -> Result<Vec<String>> {
+    /// The parent links of `children` in as few requests as the query size
+    /// allows, all of them before `deadline`.
+    fn directive_links(
+        &self,
+        children: &[String],
+        deadline: Instant,
+    ) -> Result<crate::directive_rank::Links> {
+        use crate::directive_rank::{links_of, links_query, MAX_ROWS};
+        let mut rows = Vec::new();
+        for chunk in children.chunks(SUBJECTS_PER_READ) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(SdError::failed("directive rank link reads took too long"));
+            }
+            let query = links_query(&self.graph, chunk);
+            rows.extend(self.directive_column(&query, "e", MAX_ROWS, left)?);
+        }
+        links_of(&rows)
+    }
+
+    /// One advisory SELECT of a single string column: no retries or fallback
+    /// query, and time, byte and row bounds that refuse rather than truncate.
+    fn directive_column(
+        &self,
+        query: &str,
+        column: &str,
+        max_rows: usize,
+        timeout: Duration,
+    ) -> Result<Vec<String>> {
         use crate::directive_rank::MAX_BYTES;
         use std::io::Read;
-        use std::time::Duration;
         let body = json!({"query": query}).to_string();
         let request = if let Some(token) = self.read_token.as_deref() {
             quipu_read_request(
@@ -1006,7 +1036,7 @@ impl RemoteBackend {
             )
         };
         let response = request
-            .timeout(Duration::from_secs(2))
+            .timeout(timeout)
             .set("Content-Type", "application/json")
             .set("Accept", "application/sparql-results+json")
             .send_string(&body)
@@ -3256,23 +3286,31 @@ impl Backend for RemoteBackend {
         message_listing::collect_unread(windows, recipient, since, |q| self.select_marked(q, None))
     }
 
-    fn directive_rank_evidence(&self) -> Result<Option<crate::directive_rank::Evidence>> {
-        use crate::directive_rank::{board_query, Evidence, MAX_ROWS};
+    fn directive_rank_evidence(
+        &self,
+        candidates: &[Seed],
+    ) -> Result<Option<crate::directive_rank::Evidence>> {
+        use crate::directive_rank::{label_query, Evidence, MAX_ROWS};
         // A composed/pilot board cannot silently escape its declared dataset.
         #[cfg(unix)]
         if self.graph_sets.is_some() {
             return Ok(None);
         }
-        // Two reads with separate bounds. Label and parent evidence failing
-        // is UNKNOWN for the whole signal; typed failing leaves it partial.
+        // Separate bounds per read. Label or link evidence failing is UNKNOWN
+        // for the whole signal; typed failing leaves it partial.
         let mut evidence = Evidence::default();
-        for row in self.directive_column(&board_query(&self.graph), "e", MAX_ROWS)? {
-            evidence.add_board(&row)?;
+        let labels = label_query(&self.graph);
+        for row in self.directive_column(&labels, "e", MAX_ROWS, DIRECTIVE_TIMEOUT)? {
+            evidence.add_label(&row)?;
         }
         match self.directive_typed_targets() {
             Ok(targets) => evidence.targets.extend(targets),
             Err(_) => evidence.typed_unknown = true,
         }
+        let deadline = Instant::now() + DIRECTIVE_TIMEOUT;
+        evidence.climb(candidates, |children| {
+            self.directive_links(children, deadline)
+        })?;
         Ok(Some(evidence))
     }
 

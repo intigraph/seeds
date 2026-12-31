@@ -819,7 +819,7 @@ fn directive_rank_negotiates_the_decodable_wire_format() {
         captured
     });
     let backend = RemoteBackend::connect(&base, "urn:fixture", None, None, &[]).unwrap();
-    let result = backend.directive_rank_evidence();
+    let result = backend.directive_rank_evidence(&[]);
     let requests = worker.join().unwrap();
     assert_eq!(requests.len(), 3);
     let evidence = result.unwrap().unwrap();
@@ -831,27 +831,97 @@ fn directive_rank_negotiates_the_decodable_wire_format() {
     }
 }
 
+/// A ready candidate with one explicit parent.
+fn child_of(id: &str, parent: &str) -> crate::model::Seed {
+    crate::model::Seed {
+        id: id.into(),
+        parent: Some(parent.into()),
+        ..Default::default()
+    }
+}
+
+/// A SPARQL answer of one packed string column.
+fn packed(rows: &[&str]) -> &'static str {
+    let bindings: Vec<_> = rows
+        .iter()
+        .map(|row| serde_json::json!({"e": {"type": "literal", "value": row}}))
+        .collect();
+    let body = serde_json::json!({"results": {"bindings": bindings}});
+    Box::leak(body.to_string().into_boxed_str())
+}
+
+const NO_TYPED: &str = r#"{"results":{"bindings":[]}}"#;
+
 #[test]
 fn a_failed_typed_read_keeps_board_evidence_and_is_partial() {
-    const BOARD: &str = r#"{"results":{"bindings":[{"e":{"type":"literal","value":"l control"}},{"e":{"type":"literal","value":"p control.1 control"}}]}}"#;
-    let (base, worker) = server(vec![(200, "ok"), (200, BOARD), (500, "refused")]);
+    let (base, worker) = server(vec![
+        (200, "ok"),
+        (200, packed(&["l control"])),
+        (500, "refused"),
+        (200, packed(&["p task control.1"])),
+        (200, packed(&[])),
+    ]);
     let backend = RemoteBackend::connect(&base, "urn:fixture", None, None, &[]).unwrap();
-    let evidence = backend.directive_rank_evidence().unwrap().unwrap();
+    let evidence = backend
+        .directive_rank_evidence(&[child_of("task", "control.1")])
+        .unwrap()
+        .unwrap();
     assert!(evidence.typed_unknown);
     assert!(evidence.targets.contains("control"));
-    assert!(evidence.parents["control.1"].contains("control"));
+    assert!(evidence.parents["task"].contains("control.1"));
     let requests = worker.join().unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 5);
     assert!(requests[2].contains("trackedBy"));
+    // Only the candidate is asked for, then its parent and that one's dotted
+    // ancestor.
+    assert!(requests[3].contains("item/task>") && !requests[3].contains("item/control"));
+    assert!(requests[4].contains("item/control.1>") && requests[4].contains("item/control>"));
+}
+
+#[test]
+fn a_refused_malformed_or_cut_link_read_is_an_error() {
+    let cut = r#"{"results":{"bindings":[]},"truncated":true}"#;
+    for (code, body, why) in [
+        (500, "refused", "read UNKNOWN"),
+        (200, packed(&["p task"]), "malformed row"),
+        (200, cut, "row bound"),
+    ] {
+        let (base, worker) = server(vec![
+            (200, "ok"),
+            (200, packed(&["l control"])),
+            (200, NO_TYPED),
+            (code, body),
+        ]);
+        let backend = RemoteBackend::connect(&base, "urn:fixture", None, None, &[]).unwrap();
+        let error = backend
+            .directive_rank_evidence(&[child_of("task", "control")])
+            .err()
+            .unwrap();
+        assert!(error.message.contains(why), "{error:?}");
+        // One attempt, no replay.
+        assert_eq!(worker.join().unwrap().len(), 4);
+    }
+}
+
+#[test]
+fn a_board_without_any_signal_asks_for_no_link() {
+    let (base, worker) = server(vec![(200, "ok"), (200, packed(&[])), (200, NO_TYPED)]);
+    let backend = RemoteBackend::connect(&base, "urn:fixture", None, None, &[]).unwrap();
+    let evidence = backend
+        .directive_rank_evidence(&[child_of("task", "control")])
+        .unwrap()
+        .unwrap();
+    assert!(evidence.targets.is_empty() && evidence.parents.is_empty());
+    assert_eq!(worker.join().unwrap().len(), 3);
 }
 
 #[test]
 fn directive_rank_refusals_make_one_attempt_without_replaying() {
-    // A refused board read is UNKNOWN for the whole signal: no typed read.
+    // A refused label read is UNKNOWN for the whole signal: no further read.
     for code in [400, 403, 408, 500] {
         let (base, worker) = server(vec![(200, "ok"), (code, "refused")]);
         let backend = RemoteBackend::connect(&base, "urn:fixture", None, None, &[]).unwrap();
-        assert!(backend.directive_rank_evidence().is_err());
+        assert!(backend.directive_rank_evidence(&[]).is_err());
         assert_eq!(worker.join().unwrap().len(), 2);
     }
 }

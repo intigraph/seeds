@@ -22,7 +22,8 @@ env:
 
 jobs:
   macos-key:
-    name: macOS key initialization and reader handover
+    # Branch protection of main requires this exact name.
+    name: macOS key initialization
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

@@ -28,8 +28,8 @@ pub(super) fn seed(n: usize, status: &str) -> Seed {
         acceptance_criteria: Some("Made-up criterion. ".repeat(20)),
         status: status.into(),
         priority: (n % 5) as u8,
-        issue_type: if n % 23 == 0 { "ops" } else { "task" }.into(),
-        assignee: (n % 3 == 0).then(|| format!("worker-{}", n % 17)),
+        issue_type: if n.is_multiple_of(23) { "ops" } else { "task" }.into(),
+        assignee: n.is_multiple_of(3).then(|| format!("worker-{}", n % 17)),
         labels: [
             format!("group-{}", n % 8),
             format!("repo:made/up-{}", n % 30),

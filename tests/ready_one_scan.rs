@@ -307,7 +307,8 @@ fn an_uncached_ready_scans_each_board_graph_once() {
             ..task("side")
         },
     );
-    assert_eq!(scans(&reader), 2, "project and ephemeral graph");
+    assert_eq!(scans(&reader), 1, "the project graph's scan is kept");
+    assert_eq!(scans(&board.reader()), 2, "project and ephemeral graph");
 
     // More items, statuses and kinds never add a scan.
     for (n, status) in ["blocked", "deferred", "elsewhere", "closed", "open"]
@@ -323,7 +324,8 @@ fn an_uncached_ready_scans_each_board_graph_once() {
                 &[status],
             );
         }
-        assert_eq!(scans(&reader), 2, "after adding {status}");
+        assert_eq!(scans(&reader), 0, "kept, after adding {status}");
+        assert_eq!(scans(&board.reader()), 2, "after adding {status}");
     }
 }
 
@@ -367,11 +369,13 @@ fn a_shared_scan_answers_exactly_like_an_uncached_backend() {
     for now in [36, 60] {
         for req in &requests {
             let expected = answer(&plain, now, req);
-            drop_memo(&reader, &board);
+            let reader = board.reader();
+            reader.sync_read_memo().unwrap();
             assert_eq!(answer(&reader, now, req), expected, "cold {now} {req:?}");
             assert_eq!(answer(&reader, now, req), expected, "warm {now} {req:?}");
         }
     }
+    reader.sync_read_memo().unwrap();
     let ready = ready_ids(&reader, 60);
     for id in [
         &ids.open,
@@ -483,14 +487,6 @@ fn a_warm_ready_index_rechecks_gates_in_both_time_directions() {
     }
 }
 
-/// Start the next read cold: another handle commits a fact outside the board.
-fn drop_memo(reader: &QuipuBackend, board: &Board) {
-    let mut other =
-        QuipuBackend::writable(Store::open(&board.path).unwrap(), "urn:test:unrelated").unwrap();
-    mk(&mut other, 1, task("elsewhere"));
-    reader.sync_read_memo().unwrap();
-}
-
 #[test]
 fn a_commit_is_never_answered_from_the_previous_scan() {
     let mut board = Board::new();
@@ -516,11 +512,12 @@ fn a_commit_is_never_answered_from_the_previous_scan() {
     let moved = reader.snapshot_where(&with_status("in_progress")).unwrap();
     assert!(moved.seeds.contains_key(&id), "{moved:?}");
 
-    // A new read rebuilds the scan and agrees with an uncached backend.
+    // A new read takes the commit in without a scan, and agrees with an
+    // uncached backend.
     let plain = board.uncached();
     for (n, status) in [(4, "open"), (5, "in_progress"), (6, "open")] {
         update(&mut board, n, status);
-        assert_eq!(scans(&reader), 1, "{status}");
+        assert_eq!(scans(&reader), 0, "{status}");
         let req = ReadyReq::default();
         assert_eq!(answer(&reader, 60, &req), answer(&plain, 60, &req));
         assert_eq!(ready_ids(&reader, 60).contains(&id), status == "open");
@@ -616,8 +613,9 @@ fn add_ready_with_dependents(b: &mut QuipuBackend, from: u32, count: u32) {
 }
 
 /// Queries one uncached `ready` sends, as text (with its footer) or as JSON.
-fn ready_queries(reader: &QuipuBackend, board: &Board, text: bool) -> (usize, usize) {
-    drop_memo(reader, board);
+fn ready_queries(board: &Board, text: bool) -> (usize, usize) {
+    let reader = &board.reader();
+    reader.sync_read_memo().unwrap();
     QUERIES.with(|n| n.set(0));
     let req = ReadyReq::default();
     let page = engine::ready(reader, &ctx(900), &req, None).unwrap();
@@ -641,10 +639,9 @@ fn the_queries_of_an_uncached_ready_do_not_grow_with_the_ready_items() {
         },
     );
     add_ready_with_dependents(&mut board.writer, 2, 4);
-    let reader = board.reader();
-    let small = [true, false].map(|text| ready_queries(&reader, &board, text));
+    let small = [true, false].map(|text| ready_queries(&board, text));
     add_ready_with_dependents(&mut board.writer, 6, 60);
-    let large = [true, false].map(|text| ready_queries(&reader, &board, text));
+    let large = [true, false].map(|text| ready_queries(&board, text));
     for ((few, before), (many, after)) in small.into_iter().zip(large) {
         assert!(few > 0, "the observer counts queries");
         assert!(after >= before + 60, "{before} -> {after} ready items");
@@ -668,7 +665,7 @@ fn only_list_prints_dependent_counts() {
         seeds::output::list_json(&page)
     };
     let expected = list(&board.uncached());
-    drop_memo(&reader, &board);
+    reader.sync_read_memo().unwrap();
     let page = engine::ready(&reader, &ctx(900), &ReadyReq::default(), None).unwrap();
     assert!(page.dependent_counts.is_empty());
     assert_eq!(list(&reader), expected, "list after ready");

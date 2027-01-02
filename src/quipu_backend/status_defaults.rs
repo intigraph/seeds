@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 /// The interned terms a [`StatusIndex`] is decoded with. An absent term is one
 /// the store never interned, so no fact can carry it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct StatusTerms {
     /// `rdf:type` and the WorkItem class.
     pub(super) item: Option<(i64, i64)>,
@@ -12,12 +13,25 @@ pub(super) struct StatusTerms {
     pub(super) status: Option<i64>,
 }
 
+impl StatusTerms {
+    pub(super) fn attributes(&self) -> Vec<i64> {
+        let mut attributes: Vec<i64> = self.item.iter().map(|(ty, _)| *ty).collect();
+        attributes.extend(self.issue_type);
+        attributes.extend(self.status);
+        attributes
+    }
+}
+
 /// Which entities of ONE graph carry which status, decoded from one attribute
 /// scan. It answers every status selection a ready read makes: deferred,
 /// blocked and the hidden-kind footer. It holds stored facts only, so whether
 /// a deferral or gate has lapsed is still decided per request.
-#[derive(Default)]
+///
+/// What it holds of one entity comes from that entity's facts alone, so after a
+/// commit [`Self::replace`] for the touched entities equals a new scan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct StatusIndex {
+    terms: StatusTerms,
     items: HashSet<i64>,
     hidden: HashSet<i64>,
     /// Entities with a plain literal status; the others read as `open`.
@@ -27,34 +41,59 @@ pub(super) struct StatusIndex {
 }
 
 impl StatusIndex {
-    pub(super) fn from_facts(facts: &[quipu::types::Fact], terms: &StatusTerms) -> Self {
-        let mut index = Self::default();
+    pub(super) fn from_facts(facts: &[quipu::types::Fact], terms: StatusTerms) -> Self {
+        let mut index = Self {
+            terms,
+            ..Self::default()
+        };
+        index.add(facts);
+        index
+    }
+
+    pub(super) fn terms(&self) -> &StatusTerms {
+        &self.terms
+    }
+
+    fn add(&mut self, facts: &[quipu::types::Fact]) {
         for fact in facts {
-            if terms
+            if self
+                .terms
                 .item
                 .is_some_and(|(ty, class)| fact.attribute == ty && fact.value == Value::Ref(class))
             {
-                index.items.insert(fact.entity);
+                self.items.insert(fact.entity);
             }
-            if Some(fact.attribute) == terms.issue_type
+            if Some(fact.attribute) == self.terms.issue_type
                 && matches!(&fact.value, Value::Str(kind) if matches!(kind.as_str(), "ask" | "ops" | "haul"))
             {
-                index.hidden.insert(fact.entity);
+                self.hidden.insert(fact.entity);
             }
-            if Some(fact.attribute) == terms.status {
+            if Some(fact.attribute) == self.terms.status {
                 if let Value::Str(value) = &fact.value {
-                    index.explicit.insert(fact.entity);
-                    if let Some(entities) = index.by_status.get_mut(value) {
+                    self.explicit.insert(fact.entity);
+                    if let Some(entities) = self.by_status.get_mut(value) {
                         entities.insert(fact.entity);
                     } else {
-                        index
-                            .by_status
+                        self.by_status
                             .insert(value.clone(), HashSet::from([fact.entity]));
                     }
                 }
             }
         }
-        index
+    }
+
+    /// Put `facts`, all that `entities` now hold, in place of what was held.
+    pub(super) fn replace(&mut self, entities: &[i64], facts: &[quipu::types::Fact]) {
+        for entity in entities {
+            self.items.remove(entity);
+            self.hidden.remove(entity);
+            self.explicit.remove(entity);
+            for held in self.by_status.values_mut() {
+                held.remove(entity);
+            }
+        }
+        self.by_status.retain(|_, held| !held.is_empty());
+        self.add(facts);
     }
 
     /// Entities matching the status part of `q`, among WorkItems or, for the
@@ -157,7 +196,7 @@ impl QuipuBackend {
         let facts = self
             .store
             .current_facts_for_attributes_in_graph(&attributes, g)?;
-        self.resolve_subjects(StatusIndex::from_facts(&facts, &terms).select(q, hidden_only))
+        self.resolve_subjects(StatusIndex::from_facts(&facts, terms).select(q, hidden_only))
     }
 
     fn resolve_subjects(&self, entities: BTreeSet<i64>) -> Result<BTreeSet<String>> {
@@ -166,6 +205,18 @@ impl QuipuBackend {
             subjects.insert(self.store.resolve(entity)?);
         }
         Ok(subjects)
+    }
+
+    /// The terms of an index shared by every status selection of a graph.
+    pub(super) fn status_terms(&self) -> Result<StatusTerms> {
+        Ok(StatusTerms {
+            item: self
+                .store
+                .lookup(vocab::RDF_TYPE)?
+                .zip(self.store.lookup(&term::work_item())?),
+            issue_type: self.store.lookup(&term::issue_type())?,
+            status: self.store.lookup(&term::status())?,
+        })
     }
 
     /// The status index a ready read already paid for at this exact transaction
@@ -186,21 +237,11 @@ impl QuipuBackend {
             None => StatusIndex::default(),
             Some(g) => {
                 let _phase = self.phase(ReadPhase::SelectionQuery);
-                let terms = StatusTerms {
-                    item: self
-                        .store
-                        .lookup(vocab::RDF_TYPE)?
-                        .zip(self.store.lookup(&term::work_item())?),
-                    issue_type: self.store.lookup(&term::issue_type())?,
-                    status: self.store.lookup(&term::status())?,
-                };
-                let mut attributes: Vec<i64> = terms.item.iter().map(|(ty, _)| *ty).collect();
-                attributes.extend(terms.issue_type);
-                attributes.extend(terms.status);
+                let terms = self.status_terms()?;
                 let facts = self
                     .store
-                    .current_facts_for_attributes_in_graph(&attributes, g)?;
-                StatusIndex::from_facts(&facts, &terms)
+                    .current_facts_for_attributes_in_graph(&terms.attributes(), g)?;
+                StatusIndex::from_facts(&facts, terms)
             }
         };
         if self.store.transaction_head()? != head {
@@ -380,5 +421,81 @@ mod tests {
         assert!(!backend.has_default_status_candidates("urn:board").unwrap());
         apply(&mut backend, g, vec![datum(status, plain, Op::Retract)]);
         assert!(backend.has_default_status_candidates("urn:board").unwrap());
+    }
+
+    /// Replacing what one entity holds equals a new scan, in both indexes that
+    /// a commit changes in place.
+    #[test]
+    fn a_replaced_entity_leaves_the_indexes_as_a_new_scan_would() {
+        use super::super::ready_index::Candidates;
+
+        let mut backend = QuipuBackend::read_only(Store::open_in_memory().unwrap(), "urn:board");
+        let g = backend.store_mut().graph_create("urn:board").unwrap();
+        let store = backend.store();
+        let term = |iri: &str| store.intern(iri).unwrap();
+        let class = Value::Ref(term(&term::work_item()));
+        let (one, two) = (term("urn:one"), term("urn:two"));
+        let text = |s: &str| Value::Str(s.into());
+        let before = vec![
+            (term(vocab::RDF_TYPE), class.clone()),
+            (term(&term::identifier()), text("one")),
+            (term(&term::status()), text("open")),
+            (term(&term::status()), text("deferred")),
+            (term(&term::issue_type()), text("ops")),
+            (term(&term::label()), text(vocab::DEPLOY_OPERATION)),
+            (term(&term::blocked_on()), Value::Ref(two)),
+        ];
+        let after = [
+            vec![],
+            vec![(term(&term::status()), text("closed"))],
+            vec![
+                (term(vocab::RDF_TYPE), class),
+                (term(&term::identifier()), text("uno")),
+                (term(&term::status()), text("blocked")),
+            ],
+            before[1..4].to_vec(),
+            before.clone(),
+        ];
+        let write = |backend: &mut QuipuBackend, entity, facts: &[(i64, Value)], op| {
+            let datums: Vec<_> = facts
+                .iter()
+                .map(|(attribute, value)| Datum {
+                    entity,
+                    attribute: *attribute,
+                    value: value.clone(),
+                    valid_from: "2026-01-01T00:00:00Z".into(),
+                    valid_to: None,
+                    op,
+                })
+                .collect();
+            backend
+                .store_mut()
+                .transact_to_graph(&datums, "2026-01-01T00:00:00Z", None, None, g)
+                .unwrap();
+        };
+        let scan = |backend: &QuipuBackend| {
+            let terms = backend.candidate_terms().unwrap().unwrap();
+            let facts = backend
+                .store()
+                .current_facts_for_attributes_in_graph(&terms.attributes(), g)
+                .unwrap();
+            let index = StatusIndex::from_facts(&facts, terms.status_terms());
+            (index, Candidates::from_facts(terms, &facts), facts)
+        };
+        write(&mut backend, two, &before, Op::Assert);
+        write(&mut backend, one, &before, Op::Assert);
+        let (mut index, mut candidates, _) = scan(&backend);
+        let mut held = before;
+        for new in after {
+            write(&mut backend, one, &held, Op::Retract);
+            write(&mut backend, one, &new, Op::Assert);
+            let (new_index, new_candidates, mut facts) = scan(&backend);
+            facts.retain(|f| f.entity == one);
+            index.replace(&[one], &facts);
+            candidates.replace(&[one], &facts);
+            assert_eq!(index, new_index, "{new:?}");
+            assert_eq!(candidates, new_candidates, "{new:?}");
+            held = new;
+        }
     }
 }

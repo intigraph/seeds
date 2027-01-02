@@ -279,14 +279,16 @@ fn ready_selection_excludes_reservations_and_tracks_signed_prerequisite_changes(
         assert_eq!(ids, f.source.ready_ids(None).unwrap());
         ids
     };
-    let prove_and_check = |f: &mut Fixture, nonce, now, expected: &str| {
+    // A scan for the first read, and for the first label and edge, whose terms
+    // the scan before them did not know. Other commits need none.
+    let prove_and_check = |f: &mut Fixture, nonce, now, scans, expected: &str| {
         f.prove(nonce, now);
         let ids = [expected];
-        assert_eq!(select(f, now + 1, 1), ids);
+        assert_eq!(select(f, now + 1, scans), ids);
         assert_eq!(select(f, now + 2, 0), ids);
     };
     let prerequisite = f.id.clone();
-    prove_and_check(&mut f, 1, 3, &prerequisite);
+    prove_and_check(&mut f, 1, 3, 1, &prerequisite);
     engine::create(
         &mut f.source,
         &context(),
@@ -309,17 +311,17 @@ fn ready_selection_excludes_reservations_and_tracks_signed_prerequisite_changes(
     .0
     .id;
     engine::dep_add(&mut f.source, &context(), &waiting, &prerequisite, "blocks").unwrap();
-    prove_and_check(&mut f, 2, 1503, &prerequisite);
+    prove_and_check(&mut f, 2, 1503, 1, &prerequisite);
 
     let ids = std::slice::from_ref(&prerequisite);
     engine::close(&mut f.source, &context(), ids, Some("done"), false).unwrap();
-    prove_and_check(&mut f, 3, 3003, &waiting);
+    prove_and_check(&mut f, 3, 3003, 0, &waiting);
 
     engine::reopen(&mut f.source, &context(), ids, None).unwrap();
-    prove_and_check(&mut f, 4, 4503, &prerequisite);
+    prove_and_check(&mut f, 4, 4503, 0, &prerequisite);
 
     engine::close(&mut f.source, &context(), ids, Some("done"), false).unwrap();
-    prove_and_check(&mut f, 5, 6003, &waiting);
+    prove_and_check(&mut f, 5, 6003, 0, &waiting);
 }
 
 #[test]
@@ -4480,6 +4482,9 @@ fn snapshot_read_contention() {
         report("write", took);
     }
 }
+
+#[path = "tests/ready_cost.rs"]
+mod ready_cost;
 
 #[path = "tests/owner.rs"]
 mod owner;

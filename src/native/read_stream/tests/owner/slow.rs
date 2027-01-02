@@ -532,6 +532,7 @@ fn render_times_on_both_kinds_of_replica() {
             f.prove(2 + chunk, 20 + u64::from(chunk));
         }
         let show = ["sd", "--json", "show", &f.id.clone()];
+        let mut nonce = 10;
         for args in [&READY[..], &LIST[..], &show[..]] {
             let cli = Cli::try_parse_from(args).unwrap();
             let mut took: Vec<Duration> = (0..16)
@@ -539,7 +540,8 @@ fn render_times_on_both_kinds_of_replica() {
                     // A commit before each read: no answer comes from a memo.
                     f.title(&format!("time {n}"));
                     if !shared_replica {
-                        f.prove(20 + n, 30);
+                        nonce += 1;
+                        f.prove(nonce, 30);
                     }
                     let cfg = &f.cfg;
                     let run = |b: &QuipuBackend| {

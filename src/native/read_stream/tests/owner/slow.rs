@@ -263,6 +263,34 @@ fn a_full_lane_refuses_and_renders_nothing_for_clients_that_left() {
     b.reader.stop();
 }
 
+/// A reader that ends finishes the read it has and no other: those behind it are
+/// refused at once and not rendered.
+#[test]
+fn an_ending_reader_renders_none_of_the_reads_that_wait() {
+    let b = Board::new();
+    let gate = Gate::on(&b.c, "ready");
+    let slow = sent(&b.c, &request_for(&b.c, &READY));
+    wait("the ready to start", || gate.entered() == 1);
+    let waiting: Vec<_> = (0..5)
+        .map(|_| sent(&b.c, &request_for(&b.c, &READY)))
+        .collect();
+    // Accepted after them, so they all wait in their lane now.
+    ask(&b.c, &LIST).unwrap();
+    b.reader.stop.store(true, Ordering::Release);
+    thread::sleep(Duration::from_millis(300));
+    assert!(!b.reader.running.is_finished(), "it left the read it has");
+    gate.open();
+    let _ = got(slow);
+    for stream in waiting {
+        let e = got(stream)
+            .err()
+            .expect("an answer from a reader that ended");
+        assert!(e.contains("[reason=replica_unavailable]"), "{e}");
+    }
+    assert_eq!(gate.entered(), 1);
+    b.reader.stop();
+}
+
 /// A render thread that dies ends the reader, as a panic in the loop does: a
 /// supervisor then starts it again. It never leaves reads waiting for nothing.
 #[test]
@@ -455,19 +483,19 @@ fn a_shared_replica_writes_a_plain_image_and_empties_its_log() {
     let resumed = f.config.resume(&path).unwrap();
     assert_eq!(resumed.applied_source_tx(), f.board.applied_source_tx());
 
-    let (log, pages) = f.board.log_pages(false).unwrap();
-    assert!(log > 0 && pages > 0);
+    let log = f.board.log().unwrap();
+    assert!(log.bytes() > 0 && log.pages().unwrap() > 0);
     // A read in progress keeps its state, and the log with it.
     let (title, _) = views[0]
         .read(None, |b, _| {
             f.title("later");
-            f.board.log_pages(true);
+            assert!(!f.board.log().unwrap().empty());
             Ok(b.snapshot(None)?.seeds[&f.id].title.clone())
         })
         .unwrap();
     assert_eq!(title, "in the log");
-    f.board.log_pages(true).unwrap();
-    assert_eq!(f.board.log_pages(false).unwrap().0, 0);
+    assert!(f.board.log().unwrap().empty());
+    assert_eq!(f.board.log().unwrap().bytes(), 0);
     let read = |view: &mut BoardView| {
         let id = f.id.clone();
         view.read(None, |b, _| Ok(b.snapshot(None)?.seeds[&id].title.clone()))

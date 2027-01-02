@@ -541,7 +541,7 @@ fn a_replica_that_gets_full_while_it_is_built_leaves_nothing_and_the_old_way_ser
     let root = tempfile::tempdir().unwrap();
     let mut f = Fixture::new();
     assert_eq!(started(&mut f, root.path(), u64::MAX), 2);
-    let (_, one_item) = f.board.log_pages(false).unwrap();
+    let one_item = f.board.log().unwrap().pages().unwrap();
     items(&mut f, 60);
     recut(&mut f);
     let faults = Arc::new(Faults::default());
@@ -621,7 +621,7 @@ fn a_bootstrap_never_holds_the_replica_twice() {
     assert_eq!(started(&mut f, root.path(), u64::MAX), 2);
     done.store(true, Ordering::Release);
     let most = watch.join().unwrap();
-    let (_, pages) = f.board.log_pages(false).unwrap();
+    let pages = f.board.log().unwrap().pages().unwrap();
     let replica = pages * 4096;
     let cut = fs::metadata(&f.config.bootstrap).unwrap().len();
     eprintln!("cut {cut}, replica {replica}, most at once {most}");

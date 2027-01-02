@@ -724,7 +724,8 @@ read-only connection:
 A render can therefore take long without delaying a commit, a proof or a read
 of the other thread. Reads of the same thread still wait for one another. At
 most 64 wait for each thread; the next is refused at once. A read whose client
-has already given up is refused without being rendered.
+has already given up is refused without being rendered. So is a read that still
+waits when the reader ends.
 
 **One answer is one state.** The replica is a database in WAL mode. A render
 holds one read transaction, and SQLite shows that transaction the same
@@ -753,7 +754,8 @@ reader that is killed while it starts can leave a directory `sd-replica-…`
 there, which the next start removes.
 
 The start asks for room for the most that the replica and its write-ahead log
-take together: one and a half times the replica, and 128 MiB for the log. The
+take together: one and a half times the replica, and 128 MiB, the
+[bound of the log](#the-write-ahead-log). The
 replica is as large as the snapshot, or about five times the bootstrap cut. The
 limit of the process for one file (`RLIMIT_FSIZE`) counts as well. Filling the
 replica never takes more than that. A snapshot is copied in with no journal. A
@@ -780,7 +782,8 @@ connection must see the committed cursor. If it does not, or if the database
 reports a failed write, the reader takes no more frames. It refuses the reads it
 still has, logs the cause and ends. Its cursor is never past the last commit, in
 memory or in a restart image. The next start builds the replica again, so run the
-reader under a supervisor that restarts it. Reads are refused until then.
+reader under a supervisor that restarts it. Reads are refused until then. Reads
+and transactions alone do not get it there: the log has a bound.
 
 ```text
 sd read-stream: a write to the replica was not committed; no read is answered until the replica is built again (sqlite error: database or disk is full)
@@ -789,15 +792,54 @@ sd read-stream: a write to the replica was not committed; no read is answered un
 This does not make `ready` itself faster. It only keeps one slow `ready` from
 holding up `show`, `list` and the applier.
 
-Every ten minutes each render thread logs its answers, the longest time a read
-waited for it and the longest time one answer took. Another line has the size of
-the replica and of its write-ahead log, in pages of usually 4 KiB. The log is
-memory too. The reader empties it above 16,384 pages once no read runs.
+### The write-ahead log
+
+The log is memory too. SQLite can use it again from its start only at a moment
+when no read needs it, and reads that overlap never leave such a moment. So the
+reader makes one. The log has a bound of 128 MiB:
+
+| Size | What happens |
+|---|---|
+| above 64 MiB | The render threads make a moment without a read, and the log is emptied. |
+| above 96 MiB | The applier also takes no more transactions until the log is empty. |
+| 96 to 128 MiB | Room for the one transaction that passes 96 MiB. |
+
+Only one transaction that alone writes more than 32 MiB of log can pass the
+bound, by what it writes more.
+
+**How long a read waits for this.** First only the `long` thread stops. Its next
+reads wait behind the running one anyway, and `show` and `list` go on. When that
+read is done, the `short` thread stops too, until its running read is done and
+the log is empty. So a `ready` waits for the rest of one `show` or `list`, and a
+`show` waits for the log to be emptied, not for a `ready`. No read waits longer
+than about 500 ms for it. The wait is part of the answer: it counts in the
+freshness limit of 5 s, and a read that gets too old by it is refused.
+
+**A read that runs very long** keeps the log from being emptied. It does not
+hold up the other thread for longer than those 500 ms: that thread then goes on,
+and the slow read's own thread begins no other read before the log is empty.
+(Only after a slow `show` or `list` can a `show` wait for a `ready`, for at most
+the same 500 ms.) If the read still runs when the log reaches 96 MiB, the applier
+waits, and the proofs wait with the transactions. Reads are answered from the
+last state until it is 5 s old, and then refused. When the slow read ends, the
+log is emptied and the applier continues where it stopped. Nothing is lost and
+the reader does not end. The reader logs both moments:
 
 ```text
-sd read-stream: render_lane=short answers=812 max_wait_ms=14 max_answer_ms=96
-sd read-stream: render_lane=long answers=133 max_wait_ms=611 max_answer_ms=702
-sd read-stream: shared_replica pages=1003520 log_pages=1204
+sd read-stream: a read keeps the replica's log full; the applier waits for it
+sd read-stream: the replica's log is empty again after 1840 ms
+```
+
+Every ten minutes each render thread logs its answers, the longest time a read
+waited for it, the longest time one answer took, and how many reads waited for
+the log and how long. Another line has the size of the replica, in pages of
+usually 4 KiB, and of its log, the most that the log had, how often it was
+emptied between reads and the longest time the applier waited for that.
+
+```text
+sd read-stream: render_lane=short answers=812 max_wait_ms=14 max_answer_ms=96 log_waits=2 median_log_wait_ms=31 max_log_wait_ms=31
+sd read-stream: render_lane=long answers=133 max_wait_ms=611 max_answer_ms=702 log_waits=3 median_log_wait_ms=44 max_log_wait_ms=58
+sd read-stream: shared_replica pages=1003520 log_bytes=4931640 max_log_bytes=68214112 log_emptied=3 max_applier_wait_ms=0
 ```
 
 ## Memory

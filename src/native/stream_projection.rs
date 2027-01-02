@@ -20,6 +20,8 @@ use std::path::Path;
 
 #[cfg(unix)]
 mod view;
+#[cfg(all(target_os = "linux", test))]
+pub(in crate::native) use view::bench_log;
 #[cfg(all(unix, test))]
 pub(in crate::native) use view::{bench, shared_replicas};
 #[cfg(unix)]
@@ -138,8 +140,9 @@ pub struct StreamBoard {
     /// Read access for other threads; none when the replica is not shared.
     #[cfg(unix)]
     views: Vec<BoardView>,
+    /// The write-ahead log of a shared replica.
     #[cfg(unix)]
-    shared: bool,
+    log: Option<view::Log>,
     /// Set while a shared replica is filled from its bootstrap.
     #[cfg(unix)]
     building: Option<view::Building>,
@@ -550,6 +553,8 @@ impl StreamBoard {
             image,
             witness,
             readers,
+            #[cfg(unix)]
+            log,
         } = replica;
         let backend = |store| {
             let mut backend = QuipuBackend::read_only(store, graph);
@@ -592,7 +597,7 @@ impl StreamBoard {
             #[cfg(unix)]
             debug_phases: false,
             #[cfg(unix)]
-            shared: !views.is_empty(),
+            log,
             #[cfg(unix)]
             views,
             #[cfg(unix)]
@@ -621,23 +626,11 @@ impl StreamBoard {
         }
     }
 
-    /// Pages in the shared replica's write-ahead log and in the replica. With
-    /// `reset`, which is for when nobody reads, the log is also emptied: it is
-    /// memory, and SQLite only ever reuses it. Never waits for anything.
+    /// The write-ahead log, if the replica is shared: memory that only grows
+    /// until it is emptied.
     #[cfg(unix)]
-    pub(super) fn log_pages(&self, reset: bool) -> Option<(u64, u64)> {
-        if !self.shared {
-            return None;
-        }
-        // An image copy is using the connection: another time.
-        let db = self.image.0.try_lock().ok()?;
-        db.busy_timeout(std::time::Duration::ZERO).ok()?;
-        let mode = if reset { "TRUNCATE" } else { "PASSIVE" };
-        let log: i64 = db
-            .query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| r.get(1))
-            .ok()?;
-        let pages: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0)).ok()?;
-        Some((u64::try_from(log).ok()?, u64::try_from(pages).ok()?))
+    pub(super) fn log(&self) -> Option<&view::Log> {
+        self.log.as_ref()
     }
 
     /// Feed an unchanged transport frame to the ONE shared applier.
@@ -983,6 +976,8 @@ struct Replica {
     image: rusqlite::Connection,
     witness: rusqlite::Connection,
     readers: Vec<(Store, rusqlite::Connection)>,
+    #[cfg(unix)]
+    log: Option<view::Log>,
 }
 
 #[cfg(unix)]
@@ -993,6 +988,7 @@ impl From<view::SharedDb> for Replica {
             image: db.image,
             witness: db.witness,
             readers: db.readers,
+            log: db.log,
         }
     }
 }
@@ -1054,6 +1050,8 @@ fn memory_db(image: Option<&Path>) -> Result<Replica> {
         image: copies,
         witness: open()?,
         readers: vec![],
+        #[cfg(unix)]
+        log: None,
     })
 }
 
@@ -1079,6 +1077,8 @@ fn file_db(path: &Path) -> Result<Replica> {
         image: copies,
         witness: open()?,
         readers: vec![],
+        #[cfg(unix)]
+        log: None,
     })
 }
 

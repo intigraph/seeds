@@ -34,16 +34,76 @@ pub(super) struct SharedDb {
     pub image: Connection,
     pub witness: Connection,
     pub readers: Vec<(Store, Connection)>,
+    /// None while the replica is built: it has no log then.
+    pub log: Option<Log>,
 }
 
-/// Room for the write-ahead log beside a replica that serves. The reader empties
-/// the log above 64 MiB as soon as nobody reads, so it can get larger than that.
+/// The most that the write-ahead log beside a replica that serves may take. From
+/// half of it on the reader empties the log, and at three quarters it takes no
+/// transaction before that is done. The last quarter is for the transaction that
+/// passes that mark.
 const LOG_ROOM: u64 = 128 << 20;
 
+/// The write-ahead log of a shared replica. It is memory too, and SQLite uses it
+/// again from its start only when no read needs it, and never makes it smaller.
+pub(in crate::native) struct Log {
+    /// A connection of its own, so that an image copy never keeps the log long.
+    db: Connection,
+    /// The log itself, which has no name any more.
+    file: fs::File,
+    room: u64,
+}
+
+impl Log {
+    fn open(db: Connection, path: &Path) -> Result<Self> {
+        // The log's index has the locks, so closing this file releases none.
+        let mut name = path.as_os_str().to_owned();
+        name.push("-wal");
+        let file = fs::File::open(name)
+            .map_err(|_| SdError::refused("the replica's write-ahead log does not open"))?;
+        db.busy_timeout(std::time::Duration::ZERO)
+            .map_err(image_error)?;
+        let room = LOG_ROOM;
+        #[cfg(test)]
+        let room = tests::BENCH.with_borrow(|b| b.log).unwrap_or(room);
+        Ok(Self { db, file, room })
+    }
+    /// The size of its file. One that cannot be read counts as too large.
+    pub fn bytes(&self) -> u64 {
+        self.file.metadata().map_or(u64::MAX, |m| m.len())
+    }
+    /// It should be emptied.
+    pub fn large(&self) -> bool {
+        self.bytes() > self.room / 2
+    }
+    /// It must be emptied before the next transaction.
+    pub fn full(&self) -> bool {
+        self.bytes() > self.room / 4 * 3
+    }
+    /// Write all of it into the replica and make its file empty, if no read uses
+    /// it. Never waits for anything.
+    pub fn empty(&self) -> bool {
+        let busy = self
+            .db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            });
+        busy.is_ok_and(|busy| busy == 0) && self.bytes() == 0
+    }
+    /// Pages in the replica without its log.
+    pub fn pages(&self) -> Option<u64> {
+        let pages: i64 = self
+            .db
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .ok()?;
+        u64::try_from(pages).ok()
+    }
+}
+
 /// The most that a replica of `db` bytes takes: itself, half of that again for
-/// what the stream adds, and its log. Filling one takes no more than this. A
-/// snapshot is copied with no journal, and a bootstrap is built with a rollback
-/// journal ([`build`]), which for a new database stays almost empty.
+/// what the stream adds, and the bound of its log. Filling one takes no more than
+/// this. A snapshot is copied with no journal, and a bootstrap is built with a
+/// rollback journal ([`build`]), which for a new database stays almost empty.
 pub(super) fn room_for(db: u64) -> u64 {
     db.saturating_add(db / 2).saturating_add(LOG_ROOM)
 }
@@ -215,6 +275,7 @@ pub(super) fn build(need: u64) -> Option<(SharedDb, Building)> {
         image,
         witness,
         readers: vec![],
+        log: None,
     };
     (mode == "delete").then_some((db, Building { dir }))
 }
@@ -265,7 +326,14 @@ pub(in crate::native) fn bench(root: Option<&Path>, room: Option<u64>) {
     tests::BENCH.set(tests::Bench {
         root: root.map(Path::to_owned),
         room,
+        log: None,
     });
+}
+
+/// How much room the logs of this thread's shared replicas have (tests).
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::native) fn bench_log(room: u64) {
+    tests::BENCH.with_borrow_mut(|b| b.log = Some(room));
 }
 
 fn connect(path: &Path, image: Option<&Path>) -> Result<SharedDb> {
@@ -294,6 +362,7 @@ fn connect(path: &Path, image: Option<&Path>) -> Result<SharedDb> {
     };
     let image = open(write)?;
     let witness = open(read)?;
+    let log = Log::open(open(write)?, path)?;
     let readers = (0..VIEWS)
         .map(|_| {
             let mut reader = Store::open_read_only(name)?;
@@ -307,6 +376,7 @@ fn connect(path: &Path, image: Option<&Path>) -> Result<SharedDb> {
         image,
         witness,
         readers,
+        log: Some(log),
     })
 }
 
@@ -435,12 +505,14 @@ mod tests {
     pub(super) struct Bench {
         pub root: Option<PathBuf>,
         pub room: Option<u64>,
+        pub log: Option<u64>,
     }
     thread_local! {
         pub(super) static BENCH: std::cell::RefCell<Bench> = const {
             std::cell::RefCell::new(Bench {
                 root: None,
                 room: None,
+                log: None,
             })
         };
     }

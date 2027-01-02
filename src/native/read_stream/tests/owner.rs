@@ -14,6 +14,9 @@ use std::{
 
 #[path = "owner/broken.rs"]
 mod broken;
+#[cfg(target_os = "linux")]
+#[path = "owner/log.rs"]
+mod log;
 #[path = "owner/slow.rs"]
 mod slow;
 

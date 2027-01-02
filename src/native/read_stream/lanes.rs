@@ -11,16 +11,22 @@
 //!
 //! Short reads (`show`, `list`) have one lane. `ready`, `blocked` and the
 //! projection queries have the other and wait for one another, as before.
+//!
+//! When the replica's write-ahead log gets too large, the lanes stop reading for
+//! a moment so that it can be emptied (`turns.rs`). A read takes its proof before
+//! that wait, and its state after: the wait counts as part of the answer.
 use super::super::stream_projection::{BoardView, Standing};
 use super::*;
 use crate::{projection::AppliedProgress, quipu_backend::QuipuBackend};
 use std::{
     collections::BTreeSet,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex, MutexGuard,
     },
 };
+
+mod turns;
 
 /// Reads one lane holds at most; past this a read is refused at once.
 const MAX_WAITING: usize = 64;
@@ -50,6 +56,9 @@ struct Posted {
 struct Shared {
     posted: Mutex<Posted>,
     changed: Condvar,
+    turns: turns::Turns,
+    /// The reader ends: no lane renders another read.
+    ending: AtomicBool,
 }
 
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -69,7 +78,8 @@ impl Shared {
                 .proven
                 .as_ref()
                 .is_ok_and(|sent| now.saturating_sub(*sent) + READ_HEADROOM_MS <= MAX_FRESH_MS);
-            if fresh || !posted.connected || now >= deadline {
+            let ending = self.ending.load(Ordering::Acquire);
+            if fresh || ending || !posted.connected || now >= deadline {
                 return posted.clone();
             }
             let wait = Duration::from_millis((deadline - now).min(100));
@@ -99,13 +109,13 @@ struct Stats {
     answers: u64,
     max_wait_ms: u64,
     max_answer_ms: u64,
+    /// How long reads waited, in ms, because the log was emptied.
+    log_waits: Vec<u64>,
 }
 
 struct Lane {
     jobs: Option<mpsc::SyncSender<Job>>,
     worker: Option<thread::JoinHandle<()>>,
-    /// Reads given and not yet answered.
-    open: Arc<AtomicUsize>,
     stats: Arc<Mutex<Stats>>,
 }
 
@@ -141,13 +151,15 @@ impl Lanes {
                 voids: 0,
             }),
             changed: Condvar::new(),
+            turns: turns::Turns::new(),
+            ending: AtomicBool::new(false),
         });
         let mut lanes = Vec::new();
-        for (name, view) in LANES.into_iter().zip(views) {
+        for (lane, (name, view)) in LANES.into_iter().zip(views).enumerate() {
             let (jobs, work) = mpsc::sync_channel::<Job>(MAX_WAITING);
-            let open = Arc::new(AtomicUsize::new(0));
             let stats = Arc::new(Mutex::new(Stats::default()));
             let worker = Worker {
+                lane,
                 view,
                 shared: shared.clone(),
                 c: c.clone(),
@@ -156,21 +168,22 @@ impl Lanes {
                 refusals: refusals.clone(),
                 stats: stats.clone(),
             };
-            let given = open.clone();
             let worker =
                 io(thread::Builder::new()
                     .name(format!("render-{name}"))
                     .spawn(move || {
                         let mut worker = worker;
                         while let Ok(job) = work.recv() {
-                            worker.answer(job);
-                            given.fetch_sub(1, Ordering::Release);
+                            if worker.shared.ending.load(Ordering::Acquire) {
+                                worker.turn_away(job);
+                            } else {
+                                worker.answer(job);
+                            }
                         }
                     }))?;
             lanes.push(Lane {
                 jobs: Some(jobs),
                 worker: Some(worker),
-                open,
                 stats,
             });
         }
@@ -228,11 +241,9 @@ impl Lanes {
     ) -> Result<()> {
         let lane = &self.lanes[lane_of(&job.request.command)];
         let stopped = || unknown("render thread stopped");
-        lane.open.fetch_add(1, Ordering::Acquire);
         match lane.jobs.as_ref().ok_or_else(stopped)?.try_send(job) {
             Ok(()) => Ok(()),
             Err(mpsc::TrySendError::Full(job)) => {
-                lane.open.fetch_sub(1, Ordering::Release);
                 let message = format!("{MAX_WAITING} reads wait in front of this one");
                 let reason = held(refusals).report(now, &message);
                 refuse(job.stream, &job.request, reason);
@@ -255,11 +266,10 @@ impl Lanes {
         Ok(())
     }
 
-    /// No lane has a read, and none gets one before the loop gives it.
-    pub(super) fn idle(&self) -> bool {
-        self.lanes
-            .iter()
-            .all(|l| l.open.load(Ordering::Acquire) == 0)
+    /// Bring the lanes closer to a moment without a read, and run `empty` at that
+    /// moment. Once per pass while the log is too large.
+    pub(super) fn shorten_log(&self, empty: impl FnOnce() -> bool) -> bool {
+        self.shared.turns.shorten(empty)
     }
 
     /// One line for each lane since the last report, then start again.
@@ -268,10 +278,18 @@ impl Lanes {
             .iter()
             .zip(&self.lanes)
             .map(|(name, lane)| {
-                let s = std::mem::take(&mut *held(&lane.stats));
+                let mut s = std::mem::take(&mut *held(&lane.stats));
+                s.log_waits.sort_unstable();
+                let waits = &s.log_waits;
                 format!(
-                    "sd read-stream: render_lane={name} answers={} max_wait_ms={} max_answer_ms={}",
-                    s.answers, s.max_wait_ms, s.max_answer_ms
+                    "sd read-stream: render_lane={name} answers={} max_wait_ms={} \
+                     max_answer_ms={} log_waits={} median_log_wait_ms={} max_log_wait_ms={}",
+                    s.answers,
+                    s.max_wait_ms,
+                    s.max_answer_ms,
+                    waits.len(),
+                    waits.get(waits.len() / 2).unwrap_or(&0),
+                    waits.last().unwrap_or(&0)
                 )
             })
             .collect()
@@ -279,9 +297,12 @@ impl Lanes {
 }
 
 /// Ends every lane after the read it has, so that no answer comes from a
-/// reader that gave up its socket.
+/// reader that gave up its socket. The reads behind that one are refused at once
+/// and not rendered.
 impl Drop for Lanes {
     fn drop(&mut self) {
+        self.shared.ending.store(true, Ordering::Release);
+        self.shared.changed.notify_all();
         for lane in &mut self.lanes {
             lane.jobs = None;
         }
@@ -311,6 +332,7 @@ pub(super) fn refuse(mut stream: UnixStream, request: &Request, reason: String) 
 }
 
 struct Worker {
+    lane: usize,
     view: BoardView,
     shared: Arc<Shared>,
     c: Config,
@@ -321,6 +343,17 @@ struct Worker {
 }
 
 impl Worker {
+    /// Refuse a read that the ending reader does not render any more.
+    fn turn_away(&self, job: Job) {
+        let now = spans::millis(self.origin.elapsed());
+        let why = match &held(&self.shared.posted).standing.proven {
+            Err(why) => why.clone(),
+            Ok(_) => "the replica's reader ended before this read".into(),
+        };
+        let reason = held(&self.refusals).report(now, &why);
+        refuse(job.stream, &job.request, reason);
+    }
+
     fn answer(&mut self, mut job: Job) {
         let deadline = job.since.saturating_add(job.park_ms);
         let posted = self.shared.proof_for(self.origin, deadline);
@@ -342,14 +375,17 @@ impl Worker {
         } else {
             0
         };
+        let mut board = LaneBoard {
+            lane: self.lane,
+            view: &mut self.view,
+            shared: &self.shared,
+            posted,
+            log_wait: None,
+        };
         answer(
             &mut job.stream,
             job.request,
-            &mut LaneBoard {
-                view: &mut self.view,
-                shared: &self.shared,
-                posted,
-            },
+            &mut board,
             &self.c,
             &self.cfg,
             &mut clock,
@@ -357,20 +393,27 @@ impl Worker {
             shown,
             &self.refusals,
         );
+        let log_wait = board.log_wait;
+        #[cfg(test)]
+        super::hold::waited(&self.c, log_wait);
         let mut stats = held(&self.stats);
         stats.answers += 1;
         stats.max_wait_ms = stats.max_wait_ms.max(waited);
         stats.max_answer_ms = stats
             .max_answer_ms
             .max(clock.elapsed_ms().saturating_sub(now));
+        stats.log_waits.extend(log_wait.map(spans::millis));
     }
 }
 
 /// A lane's board for one read: its view, under the proof it took before.
 struct LaneBoard<'a> {
+    lane: usize,
     view: &'a mut BoardView,
     shared: &'a Shared,
     posted: Posted,
+    /// How long this read waited because the log was emptied, if it did.
+    log_wait: Option<Duration>,
 }
 
 impl Board for LaneBoard<'_> {
@@ -381,6 +424,19 @@ impl Board for LaneBoard<'_> {
         typed: Option<(BTreeSet<String>, u64)>,
         render: impl FnOnce(&QuipuBackend, u64) -> Result<T>,
     ) -> Result<(T, AppliedProgress, u64)> {
+        let shared = self.shared;
+        // `now` is from before this wait, so the caller counts the wait as part
+        // of the render: it is charged to the freshness limit of this read.
+        let (_turn, waited) = shared.turns.enter(self.lane);
+        if waited.is_some() {
+            self.log_wait = waited;
+            // A proof that came meanwhile is as good: the state is opened after
+            // it. One that was withdrawn meanwhile counts no more.
+            let latest = held(&shared.posted);
+            if latest.standing.proven.is_ok() || latest.voids != self.posted.voids {
+                self.posted = latest.clone();
+            }
+        }
         let sent = self
             .posted
             .standing

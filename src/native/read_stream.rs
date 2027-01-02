@@ -1656,8 +1656,7 @@ fn serve(
             "no room for a shared in-memory replica: one thread applies frames and renders reads"
         }
     );
-    let mut replica_pages = None;
-    let mut trim_at = 0;
+    let mut log = LogUse::default();
     let refresher = remote.clone();
     let follower = snapshot::Follower::new(
         c.clone(),
@@ -1701,6 +1700,12 @@ fn serve(
         let mut moved = None;
         if let Some(stream) = incoming.as_ref() {
             for _ in 0..64 {
+                // No transaction goes into a log that is full: it waits with the
+                // stream until the log is emptied. The reads that keep the log
+                // are refused when what they have is too old.
+                if log.full(&board, now) {
+                    break;
+                }
                 match stream.try_recv() {
                     Ok(Ok((event, data, received))) => {
                         let outcome = board.apply_frame(&event, &data, now);
@@ -1873,15 +1878,8 @@ fn serve(
             snapshot::refresh_if_due(&board, path, &mut refresh, now);
         }
         if let Some(lanes) = &lanes {
-            // A log that is too large is emptied at the first pass without a read,
-            // not only at one every five seconds.
-            let large = |p: &Option<(u64, u64)>| p.is_some_and(|(log, _)| log > MAX_LOG_PAGES);
-            if now.saturating_sub(trim_at) >= TRIM_EVERY_MS {
-                trim_at = now;
-                replica_pages = board.log_pages(false).or(replica_pages);
-            }
-            if large(&replica_pages) && lanes.idle() {
-                replica_pages = board.log_pages(true).or(replica_pages);
+            if let Some(replica) = board.log().filter(|l| l.large()) {
+                log.emptied += u64::from(lanes.shorten_log(|| replica.empty()));
             }
         }
         if now.saturating_sub(stats_at) >= STATS_EVERY_MS {
@@ -1904,8 +1902,8 @@ fn serve(
             for line in lanes.iter().flat_map(lanes::Lanes::report) {
                 eprintln!("{line}");
             }
-            if let Some((log, pages)) = replica_pages {
-                eprintln!("sd read-stream: shared_replica pages={pages} log_pages={log}");
+            if let Some(line) = log.report(&board) {
+                eprintln!("{line}");
             }
         }
         if let Some(take_over) = &mut waiting {
@@ -2044,11 +2042,58 @@ fn serve(
     Ok(())
 }
 
-/// How often the loop looks at the shared replica's write-ahead log, and the
-/// size past which it empties it while nobody reads. SQLite reuses the log but
-/// never makes it smaller, and here it is memory (64 MiB at 4 KiB a page).
-const TRIM_EVERY_MS: u64 = 5_000;
-const MAX_LOG_PAGES: u64 = 16 * 1024;
+/// What the shared replica's write-ahead log took since the last report.
+#[derive(Default)]
+struct LogUse {
+    most: u64,
+    emptied: u64,
+    /// Since when the applier waits for the log to be emptied.
+    full: Option<u64>,
+    max_full_ms: u64,
+}
+
+impl LogUse {
+    /// Whether the next transaction has to wait. Asked before every frame.
+    fn full(&mut self, board: &StreamBoard, now: u64) -> bool {
+        let Some(log) = board.log() else {
+            return false;
+        };
+        self.most = self.most.max(log.bytes());
+        if log.full() {
+            if self.full.is_none() {
+                self.full = Some(now);
+                eprintln!(
+                    "sd read-stream: a read keeps the replica's log full; the applier waits for it"
+                );
+            }
+        } else if let Some(since) = self.full.take() {
+            let ms = now.saturating_sub(since);
+            self.max_full_ms = self.max_full_ms.max(ms);
+            eprintln!("sd read-stream: the replica's log is empty again after {ms} ms");
+        }
+        self.full.is_some()
+    }
+
+    fn report(&mut self, board: &StreamBoard) -> Option<String> {
+        let log = board.log()?;
+        let used = std::mem::replace(
+            self,
+            Self {
+                full: self.full,
+                ..Self::default()
+            },
+        );
+        Some(format!(
+            "sd read-stream: shared_replica pages={} log_bytes={} max_log_bytes={} \
+             log_emptied={} max_applier_wait_ms={}",
+            log.pages().map_or_else(|| "?".into(), |p| p.to_string()),
+            log.bytes(),
+            used.most.max(log.bytes()),
+            used.emptied,
+            used.max_full_ms
+        ))
+    }
+}
 
 /// How often the reader logs its challenge counters (challenges/h metric)
 /// and its own memory.
@@ -2321,6 +2366,19 @@ mod hold {
     pub(super) fn set(c: &Config, hold: impl Fn(&str) + Send + Sync + 'static) {
         let mut holds = HOLDS.lock().unwrap();
         holds.push((c.socket.clone(), Arc::new(hold)));
+    }
+    /// How long reads of this socket waited for the log to be emptied.
+    static WAITS: Mutex<Vec<(PathBuf, super::Duration)>> = Mutex::new(Vec::new());
+    pub(super) fn waited(c: &Config, wait: Option<super::Duration>) {
+        if let Some(wait) = wait {
+            WAITS.lock().unwrap().push((c.socket.clone(), wait));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn waits(c: &Config) -> Vec<super::Duration> {
+        let waits = WAITS.lock().unwrap();
+        let own = waits.iter().filter(|w| w.0 == c.socket);
+        own.map(|w| w.1).collect()
     }
     pub(super) fn during(c: &Config, command: &str) {
         let holds = HOLDS.lock().unwrap();

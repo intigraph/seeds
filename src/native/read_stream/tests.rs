@@ -1,3 +1,4 @@
+use super::super::stream_projection::{shared_replicas, BoardView};
 use super::*;
 use crate::{
     backend::Backend,
@@ -166,32 +167,36 @@ impl Fixture {
         }
     }
     fn request(&self, args: &[&str]) -> Request {
-        let cli = Cli::try_parse_from(args).unwrap();
-        let values = match &cli.command {
-            Command::List(a) => serde_json::to_value(a),
-            Command::Ready(a) => serde_json::to_value(a),
-            Command::Show(a) => serde_json::to_value(a),
-            Command::Blocked(a) => serde_json::to_value(a),
-            _ => panic!("read only"),
-        }
-        .unwrap();
-        Request {
-            version: 1,
-            primary_url: self.config.primary_url.clone(),
-            graph: GRAPH.into(),
-            principal: self.config.principal.clone(),
-            command: cli.command.name().into(),
-            args: values,
-            json: true,
-            format: None,
-            actor: context().actor,
-            now: context().now,
-            max_ms: 5000,
-            park_ms: None,
-            typed_directive: None,
-            debug_phases: false,
-            diagnostic: None,
-        }
+        request_for(&self.config, args)
+    }
+}
+/// What a client of this packet sends for `args`.
+fn request_for(c: &Config, args: &[&str]) -> Request {
+    let cli = Cli::try_parse_from(args).unwrap();
+    let values = match &cli.command {
+        Command::List(a) => serde_json::to_value(a),
+        Command::Ready(a) => serde_json::to_value(a),
+        Command::Show(a) => serde_json::to_value(a),
+        Command::Blocked(a) => serde_json::to_value(a),
+        _ => panic!("read only"),
+    }
+    .unwrap();
+    Request {
+        version: 1,
+        primary_url: c.primary_url.clone(),
+        graph: GRAPH.into(),
+        principal: c.principal.clone(),
+        command: cli.command.name().into(),
+        args: values,
+        json: true,
+        format: None,
+        actor: context().actor,
+        now: context().now,
+        max_ms: 5000,
+        park_ms: None,
+        typed_directive: None,
+        debug_phases: false,
+        diagnostic: None,
     }
 }
 
@@ -1862,7 +1867,7 @@ fn unparked_reply_decodes_with_an_older_client_and_parked_hold_starts_at_accept(
         &mut clock,
         now,
         0,
-        &mut refusals::Refusals::default(),
+        &Mutex::default(),
     );
     let mut header = [0; 4];
     client.read_exact(&mut header).unwrap();
@@ -1888,7 +1893,7 @@ fn unparked_reply_decodes_with_an_older_client_and_parked_hold_starts_at_accept(
         &mut clock,
         since,
         released - since,
-        &mut refusals::Refusals::default(),
+        &Mutex::default(),
     );
     let reply: std::result::Result<Reply, String> = receive(&mut client, MAX_REPLY).unwrap();
     let held = reply.unwrap().held_ms;
@@ -1984,7 +1989,7 @@ fn a_zero_park_never_waits() {
 fn refused_answer_sends_stable_code_and_counts_reason() {
     let mut f = Fixture::new();
     let mut clock = Clock::new();
-    let mut refusals = refusals::Refusals::default();
+    let refusals = Mutex::new(refusals::Refusals::default());
     let (mut server, mut client) = UnixStream::pair().unwrap();
     let request = f.request(&["sd", "list"]);
     answer(
@@ -1996,8 +2001,9 @@ fn refused_answer_sends_stable_code_and_counts_reason() {
         &mut clock,
         0,
         5006,
-        &mut refusals,
+        &refusals,
     );
+    let refusals = refusals.into_inner().unwrap();
     let reply: std::result::Result<Reply, String> = receive(&mut client, MAX_REPLY).unwrap();
     let error = relayed_refusal(&reply.err().expect("unproved replica must refuse"));
     assert!(
@@ -2137,6 +2143,7 @@ fn instrumented_reader_still_refuses_expired_proof_and_emits_span() {
     let (mut server, mut client) = UnixStream::pair().unwrap();
     let mut refusals = refusals::Refusals::default();
     refusals.freshness.proof(0, 4500);
+    let refusals = Mutex::new(refusals);
     let request = f.request(&["sd", "list"]);
     answer(
         &mut server,
@@ -2147,8 +2154,9 @@ fn instrumented_reader_still_refuses_expired_proof_and_emits_span() {
         &mut clock,
         5001,
         0,
-        &mut refusals,
+        &refusals,
     );
+    let refusals = refusals.into_inner().unwrap();
     let reply: std::result::Result<Reply, String> = receive(&mut client, MAX_REPLY).unwrap();
     assert!(reply
         .err()
@@ -2191,6 +2199,7 @@ fn list_backend_phase_receipt_preserves_outer_freshness_refusal() {
     request.max_ms = 500;
     let mut refusals = refusals::Refusals::default();
     refusals.freshness.proof(now, now + 1);
+    let refusals = Mutex::new(refusals);
     answer(
         &mut server,
         request,
@@ -2200,8 +2209,9 @@ fn list_backend_phase_receipt_preserves_outer_freshness_refusal() {
         &mut clock,
         now,
         0,
-        &mut refusals,
+        &refusals,
     );
+    let refusals = refusals.into_inner().unwrap();
     let reply: std::result::Result<Reply, String> = receive(&mut client, MAX_REPLY).unwrap();
     assert!(reply
         .err()
@@ -2271,7 +2281,7 @@ fn debug_phases_preserves_outputs_and_reports_refusals_over_private_ipc() {
                 &mut clock,
                 accepted,
                 0,
-                &mut refusals::Refusals::default(),
+                &Mutex::default(),
             );
         });
         let cli = Cli::try_parse_from(args).unwrap();
@@ -2329,7 +2339,7 @@ fn accept_wait_is_separate_from_the_wait_after_acceptance() {
                 &mut clock,
                 accepted,
                 0,
-                &mut refusals::Refusals::default(),
+                &Mutex::default(),
             );
         });
         let cli = Cli::try_parse_from(["sd", "--json", "list"]).unwrap();

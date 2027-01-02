@@ -54,7 +54,7 @@ impl Config {
     /// else the pinned bootstrap cut (then snapshotted, when configured).
     pub(super) fn startup_board(&self) -> Result<(StreamBoard, Origin)> {
         if let Some(path) = &self.snapshot {
-            match self.resume(path) {
+            match self.resume_at(path, true) {
                 Ok(board) => return Ok((board, Origin::Snapshot)),
                 Err(e) if path_exists(path) => {
                     eprintln!(
@@ -65,7 +65,7 @@ impl Config {
                 Err(_) => {}
             }
         }
-        let board = self.bootstrap()?;
+        let board = self.bootstrap_at(MAX_BOOTSTRAP, true)?;
         Ok((board, Origin::Bootstrap))
     }
 
@@ -210,6 +210,12 @@ impl Config {
     }
 
     pub(super) fn resume(&self, path: &Path) -> Result<StreamBoard> {
+        self.resume_at(path, false)
+    }
+
+    /// `shared`: into a replica the render threads can read too, when there is
+    /// room for it.
+    fn resume_at(&self, path: &Path, shared: bool) -> Result<StreamBoard> {
         let pinned = private_file(&self.manifest, 1024 * 1024)?;
         if super::super::attest::sha256_hex(&pinned) != self.manifest_sha256 {
             return Err(unknown("bootstrap manifest differs from its operator pin"));
@@ -218,14 +224,13 @@ impl Config {
         // read into one buffer. The checked file must still be the one at
         // that path, unchanged, once the copy is done.
         let (file, len) = private_open(path, MAX_BOOTSTRAP)?;
-        let board = StreamBoard::resume_of(
-            self.source_kind(),
-            &self.graph,
-            decode(&pinned)?,
-            &self.binding(),
-            &self.stream_key,
-            path,
-        )?;
+        let (kind, manifest, binding) = (self.source_kind(), decode(&pinned)?, self.binding());
+        let (graph, key) = (&self.graph, &self.stream_key);
+        let board = if shared {
+            StreamBoard::resume_shared(len, kind, graph, manifest, &binding, key, path)?
+        } else {
+            StreamBoard::resume_of(kind, graph, manifest, &binding, key, path)?
+        };
         let checked = io(file.metadata())?;
         let named = io(fs::symlink_metadata(path))?;
         if checked.len() != len

@@ -1,6 +1,7 @@
 //! How long one pass of the serving loop holds up the next, with and without
-//! an image write running. One thread applies frames and renders reads, so a
-//! gap is how long an arriving read or proof can wait. Metadata only.
+//! an image write running. A gap is how long an arriving read or proof can wait
+//! for the loop. Renders are part of it only without a shared replica, when the
+//! loop's thread also renders (see lanes.rs). Metadata only.
 use std::time::{Duration, Instant};
 
 #[derive(Default)]

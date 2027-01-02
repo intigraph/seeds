@@ -12,6 +12,14 @@ use std::{
     },
 };
 
+#[path = "owner/broken.rs"]
+mod broken;
+#[cfg(target_os = "linux")]
+#[path = "owner/log.rs"]
+mod log;
+#[path = "owner/slow.rs"]
+mod slow;
+
 const MOVED: &str = "a replication graph moved to another owner; this stream no longer covers it";
 const BOUNDARY_TEXT: &str =
     "requested change range crosses a member migration boundary; rebootstrap the member graph";
@@ -439,15 +447,19 @@ impl World {
         answer.recv_timeout(PATIENCE).unwrap()
     }
     fn start(&self, packet: &Path) -> Reader {
+        self.start_with(packet, || {})
+    }
+    /// Start a reader whose own thread first runs `setup`.
+    fn start_with(&self, packet: &Path, setup: impl FnOnce() + Send + 'static) -> Reader {
         let c = Config::load(packet, &self.cfg).unwrap();
         let (cfg, socket) = (self.cfg.clone(), c.socket.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let running = thread::spawn(move || {
+            setup();
             serve(&cfg, &c, RECHECK_MS, None, || {
                 stopped.load(Ordering::Acquire)
             })
-            .unwrap();
         });
         Reader {
             stop,
@@ -536,14 +548,14 @@ impl World {
 
 struct Reader {
     stop: Arc<AtomicBool>,
-    running: thread::JoinHandle<()>,
+    running: thread::JoinHandle<Result<()>>,
     socket: PathBuf,
 }
 impl Reader {
     /// Stop the reader and retire its socket, as its operator does.
     fn stop(self) {
         self.stop.store(true, Ordering::Release);
-        self.running.join().unwrap();
+        self.running.join().unwrap().unwrap();
         fs::remove_file(self.socket).unwrap();
     }
 }

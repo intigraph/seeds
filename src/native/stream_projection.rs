@@ -18,6 +18,13 @@ use serde_json::Value as Json;
 use std::collections::BTreeSet;
 use std::path::Path;
 
+#[cfg(unix)]
+mod view;
+#[cfg(all(unix, test))]
+pub(in crate::native) use view::{bench, bench_log, shared_replicas};
+#[cfg(unix)]
+pub(in crate::native) use view::{database_failed, BoardView, Log, VIEWS};
+
 /// Which log a replica follows, and so which cursor its stream request sends.
 /// The operator's packet states it; no response is ever taken as evidence of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,6 +40,10 @@ pub enum SourceKind {
 /// Without this table an image is one of the server's own store: released
 /// readers wrote no kind.
 const KIND_TABLE: &str = "seeds_replica_source";
+
+/// Why nothing is answered after a write to the replica failed.
+const BROKEN: &str = "a write to the replica was not committed; no read is answered until the \
+                      replica is built again";
 
 /// What the source said changed, so that this replica is not the board now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +117,13 @@ pub struct StreamBoard {
     /// API). The image never passes through one buffer: SQLite refuses any
     /// single allocation over about 2 GiB, which a full board exceeds.
     image: ImageSource,
+    /// A connection of its own that only reads the committed cursor. It sees
+    /// nothing of a transaction the store has open, so it is what proves a commit.
+    witness: rusqlite::Connection,
+    /// The source transaction of the last commit the witness saw.
+    committed: Option<i64>,
+    /// Why this replica is not used again, if a write failed ([`Self::whole`]).
+    broken: Option<String>,
     applier: Applier,
     manifest: Manifest,
     bootstrapped: bool,
@@ -117,6 +135,38 @@ pub struct StreamBoard {
     returned: bool,
     #[cfg(unix)]
     debug_phases: bool,
+    /// Read access for other threads; none when the replica is not shared.
+    #[cfg(unix)]
+    views: Vec<BoardView>,
+    /// The write-ahead log of a shared replica.
+    #[cfg(unix)]
+    log: Option<view::Log>,
+    /// Set while a shared replica is filled from its bootstrap.
+    #[cfg(unix)]
+    building: Option<view::Building>,
+}
+
+/// What the replica can prove about its freshness, without its database: for
+/// threads that read a [`BoardView`]. Nothing here is a read permission for a
+/// state older than the proof; the reader takes it first and its state after.
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+pub(super) struct Standing {
+    /// When the challenge that the latest proof answers was sent, or why no
+    /// read may be served.
+    pub proven: std::result::Result<u64, String>,
+    pub source_tx: Option<i64>,
+    pub last_frame: Option<u64>,
+}
+
+/// The observer a board's backend reports its read phases to.
+#[cfg(unix)]
+fn observer(debug: bool) -> crate::quipu_backend::ReadObserver {
+    if debug {
+        super::read_stream::debug_phases::observe
+    } else {
+        super::list_spans::observe_backend
+    }
 }
 
 impl StreamBoard {
@@ -139,20 +189,72 @@ impl StreamBoard {
         expected: &SourceBinding,
         key: &str,
     ) -> Result<Self> {
+        Self::empty_at(memory_db(None)?, kind, graph, manifest, expected, key)
+    }
+
+    /// [`Self::empty_of`] in a place where other threads can read it once its
+    /// bootstrap is complete ([`Self::share`]). `None` without room for a replica
+    /// of `db` bytes.
+    #[cfg(unix)]
+    pub(super) fn empty_shared(
+        db: u64,
+        kind: SourceKind,
+        graph: &str,
+        manifest: Manifest,
+        expected: &SourceBinding,
+        key: &str,
+    ) -> Result<Option<Self>> {
+        let Some((replica, building)) = view::build(view::room_for(db)) else {
+            return Ok(None);
+        };
+        let mut board = Self::empty_at(replica.into(), kind, graph, manifest, expected, key)?;
+        board.building = Some(building);
+        Ok(Some(board))
+    }
+
+    /// Open a replica from [`Self::empty_shared`], its bootstrap complete, for
+    /// other threads to read too. It passes the guards of a resumed image.
+    #[cfg(unix)]
+    pub(super) fn share(
+        mut self,
+        graph: &str,
+        expected: &SourceBinding,
+        key: &str,
+    ) -> Result<Self> {
+        let building = self
+            .building
+            .take()
+            .filter(|_| self.bootstrapped && self.broken.is_none())
+            .ok_or_else(|| SdError::refused("replica bootstrap is incomplete"))?;
+        let (kind, manifest) = (self.kind, self.manifest.clone());
+        // Closes every connection of the builder.
+        drop(self);
         let trust = Self::trust(graph, &manifest, expected, key)?;
-        let (store, image) = replica_db(None)?;
+        Self::resumed(kind, graph, manifest, trust, building.open()?.into())
+    }
+
+    fn empty_at(
+        replica: Replica,
+        kind: SourceKind,
+        graph: &str,
+        manifest: Manifest,
+        expected: &SourceBinding,
+        key: &str,
+    ) -> Result<Self> {
+        let trust = Self::trust(graph, &manifest, expected, key)?;
         if kind == SourceKind::Owner {
-            image
+            replica
+                .image
                 .execute_batch(&format!(
                     "CREATE TABLE {KIND_TABLE} (id INTEGER PRIMARY KEY CHECK (id = 1), \
                      kind TEXT NOT NULL); INSERT INTO {KIND_TABLE} VALUES (1, 'owner');"
                 ))
                 .map_err(image_error)?;
         }
-        let mut applier = Applier::open(&store)?;
+        let mut applier = Applier::open(&replica.store)?;
         applier.require_signed_bootstrap(trust)?;
         Ok(Self::assemble(
-            store, image, applier, graph, manifest, false, kind,
+            replica, applier, graph, manifest, None, kind,
         ))
     }
 
@@ -187,9 +289,32 @@ impl StreamBoard {
         image: &Path,
     ) -> Result<Self> {
         let trust = Self::trust(graph, &manifest, expected, key)?;
-        let (store, image) = replica_db(Some(image))
+        let replica = memory_db(Some(image))
             .map_err(|_| SdError::refused("replica snapshot is not a store image"))?;
-        Self::resumed(kind, graph, manifest, trust, store, image)
+        Self::resumed(kind, graph, manifest, trust, replica)
+    }
+
+    /// [`Self::resume_of`], for other threads to read too ([`Self::views`]) if
+    /// there is room for a replica of `db` bytes. Whatever fails there, a replica
+    /// in this process's own memory decides whether the image is good.
+    #[cfg(unix)]
+    pub(super) fn resume_shared(
+        db: u64,
+        kind: SourceKind,
+        graph: &str,
+        manifest: Manifest,
+        expected: &SourceBinding,
+        key: &str,
+        image: &Path,
+    ) -> Result<Self> {
+        let trust = Self::trust(graph, &manifest, expected, key)?;
+        if let Some(shared) = view::open(image, view::room_for(db)) {
+            let board = Self::resumed(kind, graph, manifest.clone(), trust, shared.into());
+            if board.is_ok() {
+                return board;
+            }
+        }
+        Self::resume_of(kind, graph, manifest, expected, key, image)
     }
 
     /// [`Self::resume_of`], but the replica is the image FILE itself, opened
@@ -204,9 +329,9 @@ impl StreamBoard {
         image: &Path,
     ) -> Result<Self> {
         let trust = Self::trust(graph, &manifest, expected, key)?;
-        let (store, image) = file_db(image)
+        let replica = file_db(image)
             .map_err(|_| SdError::refused("replica snapshot is not a store image"))?;
-        Self::resumed(kind, graph, manifest, trust, store, image)
+        Self::resumed(kind, graph, manifest, trust, replica)
     }
 
     /// The guards every resumed image passes, wherever its pages live.
@@ -215,10 +340,9 @@ impl StreamBoard {
         graph: &str,
         manifest: Manifest,
         trust: BootstrapTrust,
-        store: Store,
-        image: rusqlite::Connection,
+        replica: Replica,
     ) -> Result<Self> {
-        if image_kind(&image)? != kind {
+        if image_kind(&replica.image)? != kind {
             return Err(SdError::refused(match kind {
                 SourceKind::Store => {
                     "replica snapshot has another source kind: a graph-set owner's, not the \
@@ -230,7 +354,7 @@ impl StreamBoard {
                 }
             }));
         }
-        let mut applier = Applier::open(&store)?;
+        let mut applier = Applier::open(&replica.store)?;
         if let Some(held) = applier.progress().map(|p| &p.source) {
             if held.store_id != manifest.source.store_id {
                 return Err(SdError::refused("replica snapshot is of another store"));
@@ -247,13 +371,17 @@ impl StreamBoard {
                 && p.source.log_epoch == manifest.source.log_epoch
                 && p.source_tx >= manifest.watermark_tx
         });
-        if !resumable {
+        let committed = applier
+            .progress()
+            .filter(|p| resumable && witnessed(&replica.witness, p))
+            .map(|p| p.source_tx);
+        if committed.is_none() {
             return Err(SdError::refused(
                 "replica snapshot has no committed bootstrap",
             ));
         }
         Ok(Self::assemble(
-            store, image, applier, graph, manifest, true, kind,
+            replica, applier, graph, manifest, committed, kind,
         ))
     }
 
@@ -269,19 +397,70 @@ impl StreamBoard {
         let source = self.image_source()?;
         let mut file = ImageSource::destination(path)?;
         let connection = source.connection()?;
-        copy(&connection, &mut file)
+        copy(&connection, &mut file)?;
+        plain_journal(&file)
     }
 
     pub(super) fn image_source(&self) -> Result<ImageSource> {
         if !self.bootstrapped {
             return Err(SdError::refused("replica bootstrap is incomplete"));
         }
+        self.unbroken()?;
         Ok(self.image.clone())
     }
 
-    /// The committed source transaction this replica holds, if any.
+    /// The source transaction this replica holds, if any: of the last commit
+    /// that was seen from outside the connection that made it.
     pub fn applied_source_tx(&self) -> Option<i64> {
-        self.applier.progress().map(|p| p.source_tx)
+        self.committed
+    }
+
+    /// Why this replica answers nothing any more, if a write to it failed.
+    pub fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
+    }
+
+    fn unbroken(&self) -> Result<()> {
+        self.broken().map_or(Ok(()), |e| Err(SdError::refused(e)))
+    }
+
+    /// Whether the replica is whole after a frame, with every write committed.
+    ///
+    /// A commit that fails leaves the store inside its transaction, with no way
+    /// to end it from here. Every later frame would then be applied in there and
+    /// answer `Ok`, while no other connection sees any of it. So an `Ok` is not
+    /// taken as a commit: the witness must see the cursor. And a write that
+    /// failed in the database itself is never repaired in place, because what the
+    /// store still has in its memory may be from the lost transaction.
+    fn whole(&mut self, applied: &quipu::Result<Outcome>) -> bool {
+        match applied {
+            Err(quipu::Error::Sqlite(_)) => return false,
+            Ok(Outcome::Bootstrapped { .. }) => {}
+            // Nothing is committed before the end of the bootstrap, and until
+            // then the witness must not look.
+            _ if !self.bootstrapped => return true,
+            // Held outside the store.
+            Ok(Outcome::Buffered { .. } | Outcome::Ignored) => return true,
+            // The applier undid what it had begun. Opening another one refuses a
+            // store that still has a transaction open.
+            Err(_)
+            | Ok(Outcome::Refused { .. } | Outcome::Resume { .. } | Outcome::Stopped { .. }) => {
+                let closed = Applier::open(self.backend.store())
+                    .is_ok_and(|again| again.progress() == self.applier.progress());
+                if !closed {
+                    return false;
+                }
+            }
+            Ok(_) => {}
+        }
+        let Some(progress) = self.applier.progress() else {
+            return false;
+        };
+        let seen = witnessed(&self.witness, progress);
+        if seen {
+            self.committed = Some(progress.source_tx);
+        }
+        seen
     }
 
     /// Check the operator pin and build the applier's bootstrap trust.
@@ -353,39 +532,105 @@ impl StreamBoard {
         })
     }
 
+    /// `committed`: the cursor of a complete bootstrap, as the witness saw it.
     fn assemble(
-        store: Store,
-        image: rusqlite::Connection,
+        replica: Replica,
         applier: Applier,
         graph: &str,
         manifest: Manifest,
-        bootstrapped: bool,
+        committed: Option<i64>,
         kind: SourceKind,
     ) -> Self {
-        let mut backend = QuipuBackend::read_only(store, graph);
-        backend.set_read_observer(Some(super::list_spans::observe_backend));
-        // The manifest admits exactly the board graphs (checked above), so
-        // typed Directive links are outside this store.
-        backend.set_board_scope_only(true);
-        // Reuse store answers across proof renewals until the local head moves.
-        backend.set_read_memo(true);
+        let Replica {
+            store,
+            image,
+            witness,
+            readers,
+            #[cfg(unix)]
+            log,
+        } = replica;
+        let backend = |store| {
+            let mut backend = QuipuBackend::read_only(store, graph);
+            backend.set_read_observer(Some(super::list_spans::observe_backend));
+            // The manifest admits exactly the board graphs (checked above), so
+            // typed Directive links are outside this store.
+            backend.set_board_scope_only(true);
+            // Reuse store answers across proof renewals until the local head moves.
+            backend.set_read_memo(true);
+            backend
+        };
+        #[cfg(unix)]
+        let views: Vec<BoardView> = readers
+            .into_iter()
+            .map(|(store, cut)| {
+                let binding = SourceBinding {
+                    store_id: manifest.source.store_id.clone(),
+                    log_epoch: manifest.source.log_epoch.clone(),
+                    scope_digest: manifest.scope_digest.clone(),
+                    policy_digest: manifest.policy_digest.clone(),
+                };
+                let graphs = manifest.scope.iter().cloned().collect();
+                BoardView::new(backend(store), cut, binding, graphs)
+            })
+            .collect();
+        #[cfg(not(unix))]
+        drop(readers);
         Self {
-            backend,
+            backend: backend(store),
             image: ImageSource(std::sync::Arc::new(std::sync::Mutex::new(image))),
+            witness,
+            bootstrapped: committed.is_some(),
+            committed,
+            broken: None,
             applier,
             manifest,
-            bootstrapped,
             kind,
             moved: None,
             returned: false,
             #[cfg(unix)]
             debug_phases: false,
+            #[cfg(unix)]
+            log,
+            #[cfg(unix)]
+            views,
+            #[cfg(unix)]
+            building: None,
         }
+    }
+
+    /// Take the read access for other threads: [`VIEWS`] of them, or none when
+    /// the replica is not shared or they were taken before.
+    #[cfg(unix)]
+    pub(super) fn views(&mut self) -> Vec<BoardView> {
+        std::mem::take(&mut self.views)
+    }
+
+    /// The proof other threads read under, as of `now_ms`.
+    #[cfg(unix)]
+    pub(super) fn standing(&self, now_ms: u64) -> Standing {
+        let fresh = self.applier.freshness(now_ms);
+        Standing {
+            proven: self
+                .proven(now_ms, u64::MAX)
+                .map(|(_, bound)| now_ms.saturating_sub(bound))
+                .map_err(|e| e.message),
+            source_tx: self.committed,
+            last_frame: fresh.last_frame_age_ms.map(|a| now_ms.saturating_sub(a)),
+        }
+    }
+
+    /// The write-ahead log, if the replica is shared: memory that only grows
+    /// until it is emptied.
+    #[cfg(unix)]
+    pub(super) fn log(&self) -> Option<&view::Log> {
+        self.log.as_ref()
     }
 
     /// Feed an unchanged transport frame to the ONE shared applier.
     /// Legacy unsigned change pages are deliberately not an input here.
+    /// After a write that failed, every frame is refused ([`Self::broken`]).
     pub fn apply_frame(&mut self, event: &str, data: &str, now_ms: u64) -> Result<Outcome> {
+        self.unbroken()?;
         if data.len() > quipu::feed_parts::MAX_FRAME_BYTES {
             self.applier.end_session();
             return Err(SdError::refused(
@@ -417,14 +662,22 @@ impl StreamBoard {
                 "replica needs its committed bootstrap and signed stream",
             ));
         }
-        let outcome = match self
+        let applied = self
             .backend
-            .apply_replica_frame(&mut self.applier, event, data, now_ms)
-        {
+            .apply_replica_frame(&mut self.applier, event, data, now_ms);
+        if !self.whole(&applied) {
+            self.applier.end_session();
+            self.broken = Some(match &applied {
+                Err(e) => format!("{BROKEN} ({e})"),
+                Ok(_) => BROKEN.into(),
+            });
+            self.unbroken()?;
+        }
+        let outcome = match applied {
             Ok(o) => o,
             Err(e) => {
                 self.applier.end_session();
-                return Err(e);
+                return Err(e.into());
             }
         };
         match &outcome {
@@ -508,6 +761,7 @@ impl StreamBoard {
         if !self.bootstrapped {
             return Err(SdError::refused("replica bootstrap is incomplete"));
         }
+        self.unbroken()?;
         let applied = self.applier.progress().map_or(0, |p| p.source_tx);
         Ok(quipu::replicate_source::StreamRequest {
             graphs: self.manifest.scope.clone(),
@@ -548,7 +802,7 @@ impl StreamBoard {
     /// The current staleness bound (ms since the latest answered challenge was
     /// sent), or None while freshness is UNKNOWN.
     pub(crate) fn staleness_bound(&self, now_ms: u64) -> Option<u64> {
-        if !self.bootstrapped || self.moved.is_some() {
+        if !self.bootstrapped || self.moved.is_some() || self.broken.is_some() {
             return None;
         }
         self.applier.freshness(now_ms).staleness_bound_ms
@@ -561,13 +815,15 @@ impl StreamBoard {
         let fresh = self.applier.freshness(now_ms);
         let ms = |v: Option<u64>| v.map_or("UNKNOWN".to_owned(), |v| format!("{v} ms"));
         let source_tx = self
-            .applier
-            .progress()
-            .map_or("UNKNOWN".to_owned(), |p| p.source_tx.to_string());
+            .committed
+            .map_or("UNKNOWN".to_owned(), |tx| tx.to_string());
+        // A broken replica's own head can be one that no commit has.
         let local_tx = self
             .backend
             .store()
             .transaction_head()
+            .ok()
+            .filter(|_| self.broken.is_none())
             .map_or("UNKNOWN".to_owned(), |t| t.to_string());
         format!(
             "staleness bound {}, last frame {} ago, source tx {source_tx}, local tx {local_tx}",
@@ -576,7 +832,9 @@ impl StreamBoard {
         )
     }
 
-    fn progress(&self, now_ms: u64, max_ms: u64) -> Result<(AppliedProgress, u64)> {
+    /// The applier's cursor and the staleness bound, when a read may be served.
+    fn proven(&self, now_ms: u64, max_ms: u64) -> Result<(&quipu::applier::Progress, u64)> {
+        self.unbroken()?;
         if self.returned {
             return Err(SdError::refused(
                 "the board source moved and is back, but it ended this replica's log: restart the \
@@ -599,6 +857,14 @@ impl StreamBoard {
         {
             return Err(SdError::refused("replica source or epoch changed"));
         }
+        let bound = fresh
+            .staleness_bound_ms
+            .ok_or_else(|| SdError::refused("replica proof missing"))?;
+        Ok((p, bound))
+    }
+
+    fn progress(&self, now_ms: u64, max_ms: u64) -> Result<(AppliedProgress, u64)> {
+        let (p, bound) = self.proven(now_ms, max_ms)?;
         self.backend.sync_read_memo()?;
         let local_tx = u64::try_from(self.backend.store().transaction_head()?)
             .map_err(|_| SdError::refused("invalid local replica cursor"))?;
@@ -616,11 +882,9 @@ impl StreamBoard {
                 local_tx,
                 graphs: self.manifest.scope.iter().cloned().collect::<BTreeSet<_>>(),
                 complete: true,
-                heartbeat_age_ms: fresh.last_frame_age_ms,
+                heartbeat_age_ms: self.applier.freshness(now_ms).last_frame_age_ms,
             },
-            fresh
-                .staleness_bound_ms
-                .ok_or_else(|| SdError::refused("replica proof missing"))?,
+            bound,
         ))
     }
 
@@ -634,11 +898,7 @@ impl StreamBoard {
     #[cfg(unix)]
     pub(super) fn debug_phases(&mut self, enabled: bool) {
         self.debug_phases = enabled;
-        self.backend.set_read_observer(Some(if enabled {
-            super::read_stream::debug_phases::observe
-        } else {
-            super::list_spans::observe_backend
-        }));
+        self.backend.set_read_observer(Some(observer(enabled)));
     }
 
     /// Render an existing CLI read against this applier's committed local cut.
@@ -695,6 +955,48 @@ impl StreamBoard {
 /// enough that no step needs much memory.
 const COPY_PAGES: std::os::raw::c_int = 1024;
 
+/// A replica database: the applier's store, the connection that copies images,
+/// the one that proves commits, and a pair of read-only connections for each
+/// other thread that reads it.
+struct Replica {
+    store: Store,
+    image: rusqlite::Connection,
+    witness: rusqlite::Connection,
+    readers: Vec<(Store, rusqlite::Connection)>,
+    #[cfg(unix)]
+    log: Option<view::Log>,
+}
+
+#[cfg(unix)]
+impl From<view::SharedDb> for Replica {
+    fn from(db: view::SharedDb) -> Self {
+        Self {
+            store: db.store,
+            image: db.image,
+            witness: db.witness,
+            readers: db.readers,
+            log: db.log,
+        }
+    }
+}
+
+/// Whether `witness` sees `progress` committed. What it cannot read is not.
+fn witnessed(witness: &rusqlite::Connection, progress: &quipu::applier::Progress) -> bool {
+    witness
+        .prepare_cached(
+            "SELECT 1 FROM replica_progress \
+             WHERE id = 1 AND store_id = ?1 AND log_epoch = ?2 AND source_tx = ?3",
+        )
+        .and_then(|mut cursor| {
+            cursor.exists(rusqlite::params![
+                progress.source.store_id,
+                progress.source.log_epoch,
+                progress.source_tx
+            ])
+        })
+        .unwrap_or(false)
+}
+
 /// A new replica database: an in-memory store with a second connection to
 /// the same database for image copies. With `image`, the database is filled
 /// from that file before the store opens it, so the store initializes the
@@ -703,21 +1005,24 @@ const COPY_PAGES: std::os::raw::c_int = 1024;
 /// The database is a named in-memory database with a shared cache, unique to
 /// this process and call. It holds no file and lives as long as either
 /// connection; unlike a `memdb` image, its pages are allocated one by one.
-fn replica_db(image: Option<&Path>) -> Result<(Store, rusqlite::Connection)> {
+fn memory_db(image: Option<&Path>) -> Result<Replica> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let uri = format!(
         "file:sd-replica-{}-{n}?mode=memory&cache=shared",
         std::process::id()
     );
-    let mut copies = rusqlite::Connection::open_with_flags(
-        &uri,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-            | rusqlite::OpenFlags::SQLITE_OPEN_URI
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(image_error)?;
+    let open = || {
+        rusqlite::Connection::open_with_flags(
+            &uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(image_error)
+    };
+    let mut copies = open()?;
     if let Some(path) = image {
         let source = rusqlite::Connection::open_with_flags(
             path,
@@ -727,24 +1032,41 @@ fn replica_db(image: Option<&Path>) -> Result<(Store, rusqlite::Connection)> {
         copy(&source, &mut copies)?;
     }
     let store = Store::open(&uri)?;
-    Ok((store, copies))
+    Ok(Replica {
+        store,
+        image: copies,
+        witness: open()?,
+        readers: vec![],
+        #[cfg(unix)]
+        log: None,
+    })
 }
 
 /// A replica that is an image file opened in place, with a second connection
 /// to the same file.
-fn file_db(path: &Path) -> Result<(Store, rusqlite::Connection)> {
+fn file_db(path: &Path) -> Result<Replica> {
     let name = path
         .to_str()
         .ok_or_else(|| SdError::refused("replica snapshot path is not UTF-8"))?;
-    let copies = rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(image_error)?;
+    let open = || {
+        rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(image_error)
+    };
+    let copies = open()?;
     // Refuse what is not a database before the store would initialize it.
     image_kind(&copies)?;
     let store = Store::open(name)?;
-    Ok((store, copies))
+    Ok(Replica {
+        store,
+        image: copies,
+        witness: open()?,
+        readers: vec![],
+        #[cfg(unix)]
+        log: None,
+    })
 }
 
 /// The source kind an image was written for.
@@ -770,11 +1092,30 @@ fn image_kind(db: &rusqlite::Connection) -> Result<SourceKind> {
     }
 }
 
-/// Copy one whole database into another, a bounded number of pages per step.
+/// Copy one whole database into another, a bounded number of pages per step. A
+/// source that stays locked past its connection's own wait is an error.
 fn copy(from: &rusqlite::Connection, to: &mut rusqlite::Connection) -> Result<()> {
-    rusqlite::backup::Backup::new(from, to)
-        .and_then(|b| b.run_to_completion(COPY_PAGES, std::time::Duration::ZERO, None))
-        .map_err(image_error)
+    use rusqlite::backup::{Backup, StepResult};
+    let backup = Backup::new(from, to).map_err(image_error)?;
+    loop {
+        match backup.step(COPY_PAGES).map_err(image_error)? {
+            StepResult::Done => return Ok(()),
+            StepResult::More => {}
+            _ => return Err(SdError::refused("snapshot source busy")),
+        }
+    }
+}
+
+/// Leave a copied image in the rollback journal format every image has, so any
+/// reader version opens it read-only. A copy of a shared replica says WAL.
+fn plain_journal(image: &rusqlite::Connection) -> Result<()> {
+    let mode: String = image
+        .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+        .map_err(image_error)?;
+    if mode != "delete" {
+        return Err(SdError::refused("replica image journal not closed"));
+    }
+    Ok(())
 }
 
 /// The same failure a store error is (`quipu: sqlite error: ...`).
@@ -818,10 +1159,20 @@ impl ImageSource {
         path: &Path,
         mut before_step: impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        use rusqlite::backup::{Backup, StepResult};
         let mut file = Self::destination(path)?;
         let source = self.connection()?;
-        let backup = Backup::new(&source, &mut file).map_err(image_error)?;
+        Self::copy_steps(&source, &mut file, &mut before_step)?;
+        plain_journal(&file)
+    }
+
+    #[cfg(unix)]
+    fn copy_steps(
+        source: &rusqlite::Connection,
+        file: &mut rusqlite::Connection,
+        mut before_step: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        use rusqlite::backup::{Backup, StepResult};
+        let backup = Backup::new(source, file).map_err(image_error)?;
         let mut budget = None;
         let mut busy = 0;
         let mut copied = 0;

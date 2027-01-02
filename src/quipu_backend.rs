@@ -331,9 +331,9 @@ impl QuipuBackend {
         event: &str,
         data: &str,
         now_ms: u64,
-    ) -> Result<quipu::applier::Outcome> {
+    ) -> quipu::Result<quipu::applier::Outcome> {
         let store = self.store.owned_mut().expect("owned backend");
-        Ok(applier.apply_frame(store, event, data, now_ms)?)
+        applier.apply_frame(store, event, data, now_ms)
     }
 
     fn ctx(at: Option<u64>) -> Result<TemporalContext> {

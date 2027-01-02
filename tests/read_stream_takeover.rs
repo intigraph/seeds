@@ -22,18 +22,19 @@ use seeds::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, Write},
     net::{TcpListener, TcpStream},
     os::unix::{
         fs::{symlink, MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
     },
     thread,
     time::{Duration, Instant},
@@ -41,6 +42,139 @@ use std::{
 
 const GRAPH: &str = "urn:test:takeover-board";
 const PATIENCE: Duration = Duration::from_secs(90);
+/// How long one test may take. CI ends the step some minutes later, and then
+/// nobody says what it waited for.
+const TEST_LIMIT: Duration = Duration::from_secs(300);
+/// A test that runs over its limit ends the whole test process with this code.
+const OVER_LIMIT: i32 = 101;
+
+/// What every test of this process runs and waits for at the moment.
+struct Now {
+    /// Child processes that have not been reaped, so their ids are still
+    /// theirs. With the log, when it has one.
+    children: BTreeMap<u32, (String, Option<PathBuf>)>,
+    /// By a running number: since when, which test, and for what.
+    waits: BTreeMap<u64, (Instant, String, String)>,
+    next: u64,
+}
+
+static NOW: Mutex<Now> = Mutex::new(Now {
+    children: BTreeMap::new(),
+    waits: BTreeMap::new(),
+    next: 0,
+});
+
+fn now() -> MutexGuard<'static, Now> {
+    NOW.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Listed in [`NOW`] as something a thread waits for, until dropped.
+struct Waiting(u64);
+
+impl Waiting {
+    fn new(what: &str) -> Self {
+        let test = thread::current().name().unwrap_or("a helper").to_owned();
+        let mut now = now();
+        now.next += 1;
+        let n = now.next;
+        now.waits.insert(n, (Instant::now(), test, what.to_owned()));
+        Self(n)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        now().waits.remove(&self.0);
+    }
+}
+
+/// Say what is being waited for, end every child process and then this one.
+/// The stuck threads cannot be unwound, so no destructor would do it. Written
+/// to the real stderr: a captured message would be lost here.
+fn over_limit(test: &str, limit: Duration) -> ! {
+    use std::fmt::Write as _;
+    let now = now();
+    let mut say = format!("\nOVER LIMIT: {test} still ran after {limit:?}\n");
+    for (since, test, what) in now.waits.values() {
+        let _ = writeln!(say, "  {test} waits for {what} since {:?}", since.elapsed());
+    }
+    for (pid, (what, log)) in &now.children {
+        let _ = writeln!(say, "  ending process {pid}: {what}");
+        let log = log.as_ref().and_then(|l| fs::read_to_string(l).ok());
+        for line in log.iter().flat_map(|l| l.lines()) {
+            let _ = writeln!(say, "    {line}");
+        }
+        // SAFETY: plain call; the child is not reaped, so the id is its own.
+        unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
+    }
+    let _ = std::io::stderr().write_all(say.as_bytes());
+    std::process::exit(OVER_LIMIT)
+}
+
+/// A child process that does not outlive this value or the test's limit.
+struct Running(Child);
+
+impl Running {
+    fn start(command: &mut Command, what: &str, log: Option<&Path>) -> Self {
+        let mut now = now();
+        let child = command.spawn().unwrap();
+        let entry = (what.to_owned(), log.map(Path::to_owned));
+        now.children.insert(child.id(), entry);
+        Self(child)
+    }
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+    /// Its status, once it has ended by itself.
+    fn ended(&mut self) -> Option<ExitStatus> {
+        // Reaping frees the id, so the list changes in the same moment.
+        let mut now = now();
+        let status = self.0.try_wait().unwrap();
+        if status.is_some() {
+            now.children.remove(&self.0.id());
+        }
+        status
+    }
+    /// SIGKILL, as an out-of-memory kill or a crash would end it.
+    fn kill(&mut self) {
+        let _ = self.0.kill();
+        now().children.remove(&self.0.id());
+        self.0.wait().unwrap();
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Run a command to its end, for at most [`PATIENCE`].
+///
+/// Not `Command::output`: that reads pipes until nobody has their other end.
+/// macOS cannot make a pipe that is closed on exec from the start, so a reader
+/// started by another thread at that moment inherits it, and the call returns
+/// only when that reader ends. A file needs no end, and is never inherited.
+fn output(command: &mut Command, what: &str) -> Output {
+    let mut files = [(); 2].map(|()| tempfile::tempfile().unwrap());
+    let [out, err] = &files;
+    command
+        .stdout(out.try_clone().unwrap())
+        .stderr(err.try_clone().unwrap());
+    let mut child = Running::start(command, what, None);
+    let status = wait(what, || child.ended());
+    let [stdout, stderr] = files.each_mut().map(|file| {
+        let mut bytes = Vec::new();
+        file.rewind().unwrap();
+        file.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
 
 fn ctx() -> Ctx {
     Ctx {
@@ -106,7 +240,12 @@ impl Host {
     }
     fn serve(&mut self, mut peer: TcpStream) {
         peer.set_nonblocking(false).unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        // Writes too: the store is locked meanwhile. macOS refuses the option
+        // when the reader has been killed since it connected.
+        let limit = Some(Duration::from_secs(2));
+        if peer.set_read_timeout(limit).is_err() || peer.set_write_timeout(limit).is_err() {
+            return;
+        }
         let mut reader = BufReader::new(peer.try_clone().unwrap());
         let (mut path, mut length) = (String::new(), 0);
         loop {
@@ -206,6 +345,10 @@ impl Drop for World {
 
 impl World {
     fn new(items: usize, proof_delay: Duration) -> Self {
+        Self::within(TEST_LIMIT, items, proof_delay)
+    }
+    /// For a test that may take this long.
+    fn within(limit: Duration, items: usize, proof_delay: Duration) -> Self {
         let dir = tempfile::Builder::new().prefix("rs").tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let mut store = QuipuBackend::in_memory(GRAPH).unwrap();
@@ -295,6 +438,16 @@ impl World {
             lag: Duration::ZERO,
         }));
         let ended = Arc::new(AtomicBool::new(false));
+        let (stop, started) = (ended.clone(), Instant::now());
+        let test = thread::current().name().unwrap_or("a test").to_owned();
+        thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                if started.elapsed() >= limit {
+                    over_limit(&test, limit);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
         let (served, stop) = (host.clone(), ended.clone());
         thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
@@ -325,6 +478,7 @@ impl World {
             title: Some(title.into()),
             ..Default::default()
         };
+        let _waiting = Waiting::new("a commit at the source");
         let mut host = self.host.lock().unwrap();
         engine::update(
             &mut host.store,
@@ -358,15 +512,10 @@ impl World {
     fn reader(&self, log: &str, packet: &Path, extra: &[&str]) -> Reader {
         let log = self.at(log);
         let out = fs::File::create(&log).unwrap();
-        let child = self
-            .sd()
-            .args(["read-stream", "--config"])
-            .arg(packet)
-            .args(extra)
-            .stdout(Stdio::null())
-            .stderr(out)
-            .spawn()
-            .unwrap();
+        let mut sd = self.sd();
+        sd.args(["read-stream", "--config"]).arg(packet).args(extra);
+        sd.stdout(Stdio::null()).stderr(out);
+        let child = Running::start(&mut sd, "a reader", Some(&log));
         Reader { child, log }
     }
     fn usual(&self, log: &str, extra: &[&str]) -> Reader {
@@ -374,11 +523,9 @@ impl World {
     }
     fn read(&self) -> Read1 {
         let start = Instant::now();
-        let out = self
-            .sd()
-            .args(["--json", "show", &self.id])
-            .output()
-            .unwrap();
+        let mut sd = self.sd();
+        sd.args(["--json", "show", &self.id]);
+        let out = output(&mut sd, "a client's read");
         Read1::new(start, &out)
     }
     /// Wait until a read is answered.
@@ -419,14 +566,8 @@ impl Read1 {
 }
 
 struct Reader {
-    child: Child,
+    child: Running,
     log: PathBuf,
-}
-
-impl Drop for Reader {
-    fn drop(&mut self) {
-        self.kill();
-    }
 }
 
 impl Reader {
@@ -434,13 +575,11 @@ impl Reader {
         fs::read_to_string(&self.log).unwrap()
     }
     fn running(&mut self) {
-        let ended = self.child.try_wait().unwrap();
+        let ended = self.child.ended();
         assert!(ended.is_none(), "reader ended {ended:?}: {}", self.log());
     }
-    /// SIGKILL, as an out-of-memory kill or a crash would end it.
     fn kill(&mut self) {
-        let _ = self.child.kill();
-        self.child.wait().unwrap();
+        self.child.kill();
     }
     fn signal(&self, name: &str) {
         let status = Command::new("kill")
@@ -450,7 +589,7 @@ impl Reader {
     }
     /// Its exit code and what it said, once it ends by itself.
     fn ended(&mut self) -> (i32, String) {
-        let status = wait("the reader to end", || self.child.try_wait().unwrap());
+        let status = wait("the reader to end", || self.child.ended());
         (status.code().unwrap(), self.log())
     }
     /// It must end by itself as the one that is not the owner.
@@ -462,11 +601,14 @@ impl Reader {
         }
         assert!(!log.contains("replay_load"), "it loaded a copy: {log}");
     }
+    /// The whole line with this text: a line is written in several pieces, so
+    /// one without its end still lacks some.
     fn said(&mut self, text: &str) -> String {
         wait(text, || {
             self.running();
             self.log()
-                .lines()
+                .split_inclusive('\n')
+                .filter_map(|l| l.strip_suffix('\n'))
                 .find(|l| l.contains(text) && l.contains("source_tx="))
                 .map(str::to_owned)
         })
@@ -475,6 +617,7 @@ impl Reader {
 
 fn wait<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
     let started = Instant::now();
+    let _waiting = Waiting::new(what);
     loop {
         if let Some(t) = ready() {
             return t;
@@ -604,7 +747,7 @@ fn two_starts_at_the_same_moment_always_give_one_owner() {
         let mut both = [w.usual("a.log", &[]), w.usual("b.log", &[])];
         // One ends by itself; until then neither may be missing.
         let loser = wait("one refusal", || {
-            (0..2).find(|i| both[*i].child.try_wait().unwrap().is_some())
+            (0..2).find(|i| both[*i].child.ended().is_some())
         });
         both[loser].refused("another reader owns this socket");
         let winner = &mut both[1 - loser];
@@ -929,6 +1072,99 @@ fn the_option_has_a_limit_and_excludes_the_other_modes() {
     assert!(!w.at("read.sock.lock").exists());
 }
 
+/// A process that runs `script` in the world's directory, as a reader would:
+/// its stderr is the log.
+fn scripted(w: &World, script: &str) -> Reader {
+    let log = w.at("script.log");
+    let mut sh = Command::new("/bin/sh");
+    sh.args(["-c", script]).current_dir(w.dir.path());
+    sh.stdin(Stdio::null()).stdout(Stdio::null());
+    sh.stderr(fs::File::create(&log).unwrap());
+    let child = Running::start(&mut sh, "a script", Some(&log));
+    Reader { child, log }
+}
+
+#[test]
+fn a_line_that_is_only_half_written_is_not_read_yet() {
+    let w = World::new(1, Duration::ZERO);
+    let mut reader = scripted(
+        &w,
+        "printf 'x: took over: source_tx=7' >&2; sleep 0.3; printf ' vacant_ms=1' >&2; \
+         sleep 0.3; printf '2\\n' >&2; exec sleep 60",
+    );
+    let line = reader.said("took over");
+    assert_eq!(line, "x: took over: source_tx=7 vacant_ms=12");
+    assert_eq!(field(&line, "vacant_ms="), 12);
+}
+
+/// As when a reader that another thread started has inherited the other end.
+#[test]
+fn a_command_has_ended_even_while_another_process_holds_its_output() {
+    let w = World::new(1, Duration::ZERO);
+    let held = w.at("held");
+    fs::write(&held, b"").unwrap();
+    let mut sh = Command::new("/bin/sh");
+    sh.current_dir(w.dir.path()).args([
+        "-c",
+        "(while [ -e held ]; do sleep 0.1; done) & echo out; echo err >&2; exit 3",
+    ]);
+    let got = output(&mut sh, "a command with a child of its own");
+    assert!(held.exists(), "the other process still has the output");
+    assert_eq!(got.status.code(), Some(3));
+    assert_eq!(
+        (&got.stdout[..], &got.stderr[..]),
+        (&b"out\n"[..], &b"err\n"[..])
+    );
+    fs::remove_file(&held).unwrap();
+}
+
+const STUCK: &str = "SEEDS_TEST_STUCK";
+
+/// Does nothing unless the next test runs it.
+#[test]
+#[ignore = "run by a_stuck_test_says_what_it_waits_for_and_ends_its_processes"]
+fn stuck_on_purpose() {
+    if std::env::var_os(STUCK).is_none() {
+        return;
+    }
+    let w = World::within(Duration::from_secs(10), 1, Duration::ZERO);
+    let mut reader = w.usual("reader.log", &[]);
+    w.answered(&mut reader);
+    println!("SOCKET {}", w.at("read.sock").display());
+    let _waiting = Waiting::new("something that never comes");
+    loop {
+        thread::park();
+    }
+}
+
+#[test]
+fn a_stuck_test_says_what_it_waits_for_and_ends_its_processes() {
+    let w = World::new(1, Duration::ZERO);
+    let mut stuck = Command::new(std::env::current_exe().unwrap());
+    stuck
+        .args(["--ignored", "--exact", "stuck_on_purpose", "--nocapture"])
+        .env(STUCK, "1")
+        // What it cannot clean up goes with this test's directory.
+        .env("TMPDIR", w.dir.path());
+    let got = output(&mut stuck, "the stuck test");
+    let stdout = String::from_utf8_lossy(&got.stdout);
+    let stderr = String::from_utf8_lossy(&got.stderr);
+    assert_eq!(got.status.code(), Some(OVER_LIMIT), "{stdout}{stderr}");
+    for text in [
+        "OVER LIMIT: stuck_on_purpose still ran after 10s",
+        "stuck_on_purpose waits for something that never comes",
+        ": a reader\n    sd read-stream: replay_load",
+    ] {
+        assert!(stderr.contains(text), "no {text:?} in: {stderr}");
+    }
+    let (_, socket) = stdout.split_once("SOCKET ").unwrap();
+    let socket = Path::new(socket.lines().next().unwrap());
+    assert!(socket.exists());
+    wait("its reader to be gone", || {
+        UnixStream::connect(socket).is_err().then_some(())
+    });
+}
+
 /// Each reader takes over from the one before it, under 16 clients (`sd`
 /// processes) and a commit every 0.5 s. `SEEDS_HANDOVERS` sets how many, and
 /// `SEEDS_PROOF_DELAY_MS` how long the source takes to answer a challenge.
@@ -938,7 +1174,8 @@ fn a_handover_under_load_never_goes_back_and_its_gap_is_short() {
         |name: &str, default: u64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
     let handovers = number("SEEDS_HANDOVERS", 5);
     let delay = number("SEEDS_PROOF_DELAY_MS", 200);
-    let w = World::new(200, Duration::from_millis(delay));
+    let limit = TEST_LIMIT.max(Duration::from_secs(20 * handovers));
+    let w = World::within(limit, 200, Duration::from_millis(delay));
     w.host.lock().unwrap().lag = Duration::from_millis(1_200);
     let mut serving = w.usual("reader-0.log", &[]);
     w.answered(&mut serving);

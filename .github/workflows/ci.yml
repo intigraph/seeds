@@ -25,6 +25,8 @@ jobs:
     # Branch protection of main requires this exact name.
     name: macOS key initialization
     runs-on: macos-latest
+    # About 2 minutes with a warm cache. A lost runner keeps no log.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -32,6 +34,8 @@ jobs:
       - name: Default identity and explicit-session controls
         run: cargo test --test cli key_init_ -- --nocapture
       - name: One read-stream owner per socket, and the handover
+        # Over the limit of a single test, which says what it waited for.
+        timeout-minutes: 10
         run: cargo test --test read_stream_takeover -- --nocapture
 
   test:

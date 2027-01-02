@@ -1582,6 +1582,10 @@ fn serve(
     take_over: Option<Duration>,
     stopped: impl Fn() -> bool,
 ) -> Result<()> {
+    // A write past the process's limit for a file is an error then, as on a full
+    // file system, and the reader ends with its cause.
+    // SAFETY: sets no handler, only that the signal is ignored.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
     // Declared first, so freed last: held for the life of the reader. A normal
     // start owns the socket before it loads; one that takes over loads first.
     let mut owned = None;

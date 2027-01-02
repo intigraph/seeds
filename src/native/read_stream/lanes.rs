@@ -238,15 +238,18 @@ impl Lanes {
     /// whose thread died: the next [`Self::tend`] finds that.
     pub(super) fn give(&self, job: Job, now: u64, refusals: &Mutex<refusals::Refusals>) {
         let lane = &self.lanes[lane_of(&job.request.command)];
-        let (job, message) = match lane.jobs.as_ref().map(|jobs| jobs.try_send(job)) {
-            Some(Err(mpsc::TrySendError::Full(job))) => (
-                job,
-                format!("{MAX_WAITING} reads wait in front of this one"),
-            ),
-            Some(Err(mpsc::TrySendError::Disconnected(job))) => {
+        let Some(jobs) = &lane.jobs else {
+            return;
+        };
+        let (job, message) = match jobs.try_send(job) {
+            Ok(()) => return,
+            Err(mpsc::TrySendError::Full(job)) => {
+                let message = format!("{MAX_WAITING} reads wait in front of this one");
+                (job, message)
+            }
+            Err(mpsc::TrySendError::Disconnected(job)) => {
                 (job, "the replica's render thread stopped".into())
             }
-            Some(Ok(())) | None => return,
         };
         let reason = held(refusals).report(now, &message);
         refuse(job.stream, &job.request, reason);

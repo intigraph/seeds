@@ -606,10 +606,8 @@ fn a_reader_whose_write_failed_refuses_its_reads_and_ends() {
 
 /// Sets how large a file of this process can be; above it, a write fails.
 pub(super) fn limit_files(bytes: u64) {
-    // SAFETY: plain calls with a valid struct. The signal that would end the
-    // process is ignored, so that the write fails instead.
+    // SAFETY: plain calls with a valid struct.
     unsafe {
-        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
         let mut limit = std::mem::zeroed::<libc::rlimit>();
         assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
         limit.rlim_cur = bytes.min(limit.rlim_max);
@@ -641,6 +639,9 @@ fn a_replica_at_its_file_limit_refuses_everything() {
 #[test]
 #[ignore = "limits the whole process; a_replica_at_its_file_limit_refuses_everything runs it"]
 fn a_replica_at_its_file_limit_alone() {
+    // As the reader does.
+    // SAFETY: only ignores the signal that would end this process.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
     // Less than the log already has, so the first commit past it fails.
     a_failed_write(&Arc::default(), |_, on| {
         limit_files(if on { 64 << 10 } else { u64::MAX });

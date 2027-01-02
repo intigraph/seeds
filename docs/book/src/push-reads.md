@@ -879,6 +879,9 @@ above.
 | **End:** a read still runs when the reader ends | the loop waits for its thread | that read is refused if it took too long | Ends after 5 s at most |
 | A restart image cannot be copied or written | the copy's error | right answers | Goes on with the older image, and tries again later |
 
+Only the system itself can end the reader without a cause in its log, for example
+when the service reaches its memory limit.
+
 With one thread and no shared replica, there is no log and no render thread. The
 lines on writes, the proof, the clock and the image hold there too. A slow read
 holds up the others, as in versions before this one.

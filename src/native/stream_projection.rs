@@ -23,7 +23,7 @@ mod view;
 #[cfg(all(unix, test))]
 pub(in crate::native) use view::{bench, bench_log, shared_replicas};
 #[cfg(unix)]
-pub(in crate::native) use view::{BoardView, Log, VIEWS};
+pub(in crate::native) use view::{database_failed, BoardView, Log, VIEWS};
 
 /// Which log a replica follows, and so which cursor its stream request sends.
 /// The operator's packet states it; no response is ever taken as evidence of it.
@@ -434,14 +434,7 @@ impl StreamBoard {
     /// store still has in its memory may be from the lost transaction.
     fn whole(&mut self, applied: &quipu::Result<Outcome>) -> bool {
         match applied {
-            Err(quipu::Error::Sqlite(rusqlite::Error::SqliteFailure(e, _)))
-                if !matches!(
-                    e.code,
-                    rusqlite::ErrorCode::ConstraintViolation | rusqlite::ErrorCode::TooBig
-                ) =>
-            {
-                return false
-            }
+            Err(quipu::Error::Sqlite(_)) => return false,
             Ok(Outcome::Bootstrapped { .. }) => {}
             // Nothing is committed before the end of the bootstrap, and until
             // then the witness must not look.

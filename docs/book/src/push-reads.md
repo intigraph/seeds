@@ -778,16 +778,9 @@ sd read-stream: no room for a shared in-memory replica: one thread applies frame
 can fail and leave the applier's connection inside its transaction. Later
 transactions would then seem to be applied, while the render threads still read
 the old state. So the applier's word is not enough: after every frame another
-connection must see the committed cursor. If it does not, or if the database
-reports a failed write, the reader takes no more frames. It refuses the reads it
-still has, logs the cause and ends. Its cursor is never past the last commit, in
-memory or in a restart image. The next start builds the replica again, so run the
-reader under a supervisor that restarts it. Reads are refused until then. Reads
-and transactions alone do not get it there: the log has a bound.
-
-```text
-sd read-stream: a write to the replica was not committed; no read is answered until the replica is built again (sqlite error: database or disk is full)
-```
+connection must see the committed cursor. The cursor of the reader is never past
+the last commit, in memory or in a restart image. [What can
+fail](#what-can-fail) has every other case.
 
 This does not make `ready` itself faster. It only keeps one slow `ready` from
 holding up `show`, `list` and the applier.
@@ -809,26 +802,25 @@ bound, by what it writes more.
 
 **How long a read waits for this.** First only the `long` thread stops. Its next
 reads wait behind the running one anyway, and `show` and `list` go on. When that
-read is done, the `short` thread stops too, until its running read is done and
-the log is empty. So a `ready` waits for the rest of one `show` or `list`, and a
-`show` waits for the log to be emptied, not for a `ready`. No read waits longer
-than about 500 ms for it. The wait is part of the answer: it counts in the
-freshness limit of 5 s, and a read that gets too old by it is refused.
+read is done, the `short` thread stops too, and the log is emptied as soon as
+nobody reads. So a `ready` waits for the rest of one `show` or `list`, and a
+`show` waits for the log to be emptied, never for a `ready`. No read waits longer
+than about 500 ms for it, and then it goes on. The wait is part of the answer: it
+counts in the freshness limit of 5 s, and a read that gets too old by it is
+refused.
 
-**A read that runs very long** keeps the log from being emptied. It does not
-hold up the other thread for longer than those 500 ms: that thread then goes on,
-and the slow read's own thread begins no other read before the log is empty.
-(Only after a slow `show` or `list` can a `show` wait for a `ready`, for at most
-the same 500 ms.) If the read still runs when the log reaches 96 MiB, the applier
-waits, and the proofs wait with the transactions. Reads are answered from the
-last state until it is 5 s old, and then refused. When the slow read ends, the
-log is emptied and the applier continues where it stopped. Nothing is lost and
-the reader does not end. The reader logs both moments:
+**A read that runs very long** keeps the log from being emptied. If it still runs
+when the log reaches 96 MiB, the applier waits, and the proofs wait with the
+transactions. Reads are answered from the last state until it is 5 s old, and
+then refused. When the slow read ends, the log is emptied and the applier
+continues where it stopped. Nothing is lost. The reader logs both moments:
 
 ```text
-sd read-stream: a read keeps the replica's log full; the applier waits for it
+sd read-stream: the replica's log is full; the applier waits until it is emptied
 sd read-stream: the replica's log is empty again after 1840 ms
 ```
+
+This has a limit too: after 60 s the reader ends.
 
 Every ten minutes each render thread logs its answers, the longest time a read
 waited for it, the longest time one answer took, and how many reads waited for
@@ -841,6 +833,55 @@ sd read-stream: render_lane=short answers=812 max_wait_ms=14 max_answer_ms=96 lo
 sd read-stream: render_lane=long answers=133 max_wait_ms=611 max_answer_ms=702 log_waits=3 median_log_wait_ms=44 max_log_wait_ms=58
 sd read-stream: shared_replica pages=1003520 log_bytes=4931640 max_log_bytes=68214112 log_emptied=3 max_applier_wait_ms=0
 ```
+
+### What can fail
+
+There is one rule for the replica, its log and its connections. **What is busy may
+be so for a limited time. Every other error, and a wait past its limit, ends the
+reader.** Nothing is repaired in place. The reader refuses the reads it still has,
+and the error it ends with names the cause:
+
+```text
+sd: push read UNKNOWN: the replica's write-ahead log cannot be written back: disk I/O error; no primary polling fallback
+```
+
+The next start builds the replica again, so run the reader under a supervisor that
+restarts it. Until then every read is refused.
+
+So each case has one of three ends. *Goes on*: the answers stay right. *Recovers*:
+reads are refused for a limited time, and then it goes on by itself. *Ends*: as
+above.
+
+| What fails or waits | How it is noticed | What readers get | End, and how long at most |
+|---|---|---|---|
+| **Start:** no room, no directory, a connection that does not open, a file system that gets full | the call's error | answers from one thread | Goes on, without render threads |
+| The restart image stays locked | SQLite waits 5 s for each try | nothing yet | Goes on with the bootstrap cut, after two tries |
+| A render thread does not start | the call's error | nothing yet | Ends at once |
+| **Write:** a write, a commit or a rollback fails | the applier's error, or the cursor is not there for the other connection | refusals | Ends in the same pass of the loop |
+| The applier's `Ok` without a commit | the cursor is not there | refusals | Ends in the same pass |
+| The write lock stays busy | SQLite waits 5 s | answers until the proof is 5 s old, then refusals | Ends after 5 s |
+| The connection that checks the cursor cannot read | its error counts as "not there" | refusals | Ends in the same pass; if it is busy, after 5 s |
+| **Log:** SQLite's own write-back after a commit fails | not at once; the log grows | right answers, because the log has the state | Goes on up to 64 MiB, then the next line |
+| The log cannot be written back or cut off | the error of the checkpoint | refusals | Ends at the first try, above 64 MiB |
+| The log is busy: a read or an image copy uses it | the checkpoint says so | a wait of 500 ms at most; above 96 MiB answers until the proof is 5 s old, then refusals | Recovers when it is free; ends after 60 s above 96 MiB |
+| The log is being emptied | nothing fails | a read that begins meanwhile waits for it | Goes on after one copy inside memory, of the log's size at most |
+| The size of the log cannot be read | the error of the call | refusals | Ends in the same pass |
+| **Read:** a render thread cannot read the cursor or begin a transaction | its error; if busy, after 5 s | that read is refused with the cause | Ends in the next pass |
+| The database fails during a render (I/O, damage, no room for a temporary file, busy for 5 s) | the error's fixed text | that read is refused with the cause | Ends in the next pass |
+| A read asks for something that SQLite refuses, or runs into its own deadline | the error | that read is refused | Goes on |
+| Commits come faster than a read can find a state | 64 tries | that read is refused | Recovers with the next read |
+| A read takes longer than 5 s | the age of its proof | that read is refused; its thread's next reads wait for it | Recovers when it ends; ends after 60 s |
+| A render thread dies | the loop looks at each pass | refusals | Ends in the next pass |
+| **Queue:** 64 reads wait for a thread | the queue is full | the next one is refused at once | Recovers when one is taken |
+| No fresh proof comes | the age of the last one | a wait of `read_park_ms`, then a refusal | Recovers with the next proof |
+| A client does not take its answer | the socket's limit | that client gets nothing more | Goes on after 2 s without progress |
+| The clock jumps, or the host slept | both clocks are compared | refusals, also for a running read | Recovers with the next proof |
+| **End:** a read still runs when the reader ends | the loop waits for its thread | that read is refused if it took too long | Ends after 5 s at most |
+| A restart image cannot be copied or written | the copy's error | right answers | Goes on with the older image, and tries again later |
+
+With one thread and no shared replica, there is no log and no render thread. The
+lines on writes, the proof, the clock and the image hold there too. A slow read
+holds up the others, as in versions before this one.
 
 ## Memory
 

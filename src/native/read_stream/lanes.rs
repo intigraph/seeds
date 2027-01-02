@@ -17,7 +17,7 @@
 //! that wait, and its state after: the wait counts as part of the answer.
 //!
 //! What fails ends the reader, and [`Lanes::tend`] is where it finds out.
-use super::super::stream_projection::{BoardView, Log, Standing};
+use super::super::stream_projection::{database_failed, BoardView, Log, Standing};
 use super::*;
 use crate::{projection::AppliedProgress, quipu_backend::QuipuBackend};
 use std::{
@@ -442,7 +442,7 @@ impl Board for LaneBoard<'_> {
         let (_turn, waited) = self.shared.turns.enter(self.lane);
         self.log_wait = waited;
         let read = self.view.read(typed, render);
-        if let Some(e) = read.as_ref().err().filter(|_| self.view.lost()) {
+        if let Some(e) = read.as_ref().err().filter(|e| database_failed(e)) {
             self.shared
                 .turns
                 .lost(format!("a read of the replica failed: {}", e.message));

@@ -14,7 +14,6 @@ use super::{copy, image_error, AppliedProgress, QuipuBackend, Result, SdError, S
 use quipu::Store;
 use rusqlite::{Connection, OpenFlags};
 use std::{
-    cell::Cell,
     collections::BTreeSet,
     fs,
     os::{fd::AsRawFd, unix::fs::DirBuilderExt, unix::fs::MetadataExt},
@@ -102,25 +101,16 @@ impl Log {
         !self.bytes().is_ok_and(|n| n <= self.room / 4 * 3)
     }
     /// Write all of it into the replica and make its file empty. Never waits:
-    /// false when something uses it. Everything else that keeps it from being
-    /// empty is an error, and trying again would not help.
+    /// false when something uses it. What fails is an error, and trying again
+    /// would not help.
     pub fn empty(&self) -> Result<bool> {
-        let failed = |why: String| {
+        let checkpoint = "PRAGMA wal_checkpoint(TRUNCATE)";
+        let busy = self.db.query_row(checkpoint, [], |r| r.get::<_, bool>(0));
+        busy.map(|busy| !busy).map_err(|e| {
             SdError::refused(format!(
-                "the replica's write-ahead log cannot be written back: {why}"
+                "the replica's write-ahead log cannot be written back: {e}"
             ))
-        };
-        let busy: i64 = self
-            .db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
-            .map_err(|e| failed(e.to_string()))?;
-        if busy != 0 {
-            return Ok(false);
-        }
-        match self.bytes()? {
-            0 => Ok(true),
-            left => Err(failed(format!("{left} bytes are left"))),
-        }
+        })
     }
     /// Pages in the replica without its log.
     pub fn pages(&self) -> Option<u64> {
@@ -421,16 +411,17 @@ pub(in crate::native) struct BoardView {
     cut: Connection,
     binding: SourceBinding,
     graphs: BTreeSet<String>,
-    /// The database failed a read: [`Self::lost`].
-    lost: Cell<bool>,
 }
 
-/// Whether a render failed because the database did, and not because of what it
+/// Before the cause when a view cannot read which state it has.
+const NO_CUT: &str = "replica progress is UNKNOWN: ";
+
+/// Whether a read failed because the database did, and not because of what it
 /// was asked. Busy counts: SQLite has waited its five seconds by then. Only the
 /// text is left of the error here, and SQLite has one fixed text for each.
-fn database_failed(e: &SdError) -> bool {
+pub(in crate::native) fn database_failed(e: &SdError) -> bool {
     use rusqlite::ffi;
-    [
+    let codes = [
         ffi::SQLITE_BUSY,
         ffi::SQLITE_NOMEM,
         ffi::SQLITE_IOERR,
@@ -439,14 +430,14 @@ fn database_failed(e: &SdError) -> bool {
         ffi::SQLITE_CANTOPEN,
         ffi::SQLITE_PROTOCOL,
         ffi::SQLITE_NOTADB,
-    ]
-    .into_iter()
-    .any(|code| {
-        // SAFETY: a constant C string for every code.
-        let text = unsafe { std::ffi::CStr::from_ptr(ffi::sqlite3_errstr(code)) };
-        e.message
-            .ends_with(&format!("sqlite error: {}", text.to_string_lossy()))
-    })
+    ];
+    let text = e.message.rsplit_once("sqlite error: ").map(|t| t.1);
+    e.message.starts_with(NO_CUT)
+        || codes.into_iter().any(|code| {
+            // SAFETY: a constant C string for every code.
+            let name = unsafe { std::ffi::CStr::from_ptr(ffi::sqlite3_errstr(code)) };
+            text == name.to_str().ok()
+        })
 }
 
 impl BoardView {
@@ -461,14 +452,7 @@ impl BoardView {
             cut,
             binding,
             graphs,
-            lost: Cell::new(false),
         }
-    }
-
-    /// Whether this view could not read the replica. It is not used again then,
-    /// because the next read would most likely find the same.
-    pub(in crate::native) fn lost(&self) -> bool {
-        self.lost.get()
     }
 
     pub(in crate::native) fn debug_phases(&mut self, enabled: bool) {
@@ -495,7 +479,7 @@ impl BoardView {
                     ))
                 },
             )
-            .map_err(|e| SdError::refused(format!("replica progress is UNKNOWN: {e}")))?;
+            .map_err(|e| SdError::refused(format!("{NO_CUT}{e}")))?;
         if store != self.binding.store_id || epoch != self.binding.log_epoch {
             return Err(SdError::refused("replica source or epoch changed"));
         }
@@ -517,9 +501,6 @@ impl BoardView {
         self.backend.set_typed_directive(typed);
         let result = self.pinned(render);
         self.backend.set_typed_directive(None);
-        if result.as_ref().is_err_and(database_failed) {
-            self.lost.set(true);
-        }
         result
     }
 
@@ -527,14 +508,9 @@ impl BoardView {
         &self,
         render: impl FnOnce(&QuipuBackend, u64) -> Result<T>,
     ) -> Result<(T, AppliedProgress)> {
-        // The view's own statements never fail on a replica that is whole.
-        let own = |e: SdError| {
-            self.lost.set(true);
-            e
-        };
         let mut render = Some(render);
         for _ in 0..PIN_TRIES {
-            let (head, source_tx) = self.cut().map_err(own)?;
+            let (head, source_tx) = self.cut()?;
             let read = self.backend.store().query_snapshot(|held| {
                 // A commit came in between: neither state is the other's.
                 if held != head {
@@ -560,8 +536,8 @@ impl BoardView {
                         },
                     ))
                 })())
-            });
-            if let Some(read) = read.map_err(|e| own(e.into()))? {
+            })?;
+            if let Some(read) = read {
                 return read;
             }
         }

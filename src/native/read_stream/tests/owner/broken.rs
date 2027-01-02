@@ -5,7 +5,7 @@
 //! limit, its authorizer and the process's limit for a file. An extension that
 //! SQLite runs for each new connection puts them there, only for connections
 //! that a thread with a [`Faults`] opens on a file.
-use super::super::super::super::stream_projection::bench;
+use super::super::super::super::stream_projection::{bench, database_failed};
 use super::slow::{ask, wait, Gate, LIST, READY};
 use super::*;
 use rusqlite::ffi;
@@ -422,7 +422,7 @@ fn a_reader_that_cannot_read_its_replica_ends() {
 /// Which error of a render ends the reader: what the database could not do, and
 /// never what a client asked for.
 #[test]
-fn a_view_is_lost_when_the_database_fails_and_not_when_a_read_does() {
+fn only_a_failure_of_the_database_ends_the_reader_and_not_one_of_a_read() {
     let error = |code| {
         quipu::Error::from(rusqlite::Error::SqliteFailure(
             ffi::Error::new(code),
@@ -435,6 +435,7 @@ fn a_view_is_lost_when_the_database_fails_and_not_when_a_read_does() {
             ),
         ))
     };
+    let mut s = Shared::new(&Arc::default());
     for (code, lost) in [
         (ffi::SQLITE_IOERR, true),
         (ffi::SQLITE_CORRUPT, true),
@@ -444,12 +445,10 @@ fn a_view_is_lost_when_the_database_fails_and_not_when_a_read_does() {
         (ffi::SQLITE_INTERRUPT, false),
         (ffi::SQLITE_TOOBIG, false),
     ] {
-        let mut s = Shared::new(&Arc::default());
         let read = s
             .view
             .read(None, |_, _| -> Result<()> { Err(error(code).into()) });
-        assert!(read.is_err());
-        assert_eq!(s.view.lost(), lost, "{code}");
+        assert_eq!(database_failed(&read.unwrap_err()), lost, "{code}");
     }
 }
 

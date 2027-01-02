@@ -6,6 +6,10 @@ resident consumer of the existing Quipu replication applier. Short-lived
 The existing engine renders each result at one local transaction; source and
 local transaction identifiers remain distinct.
 
+One thread applies the source's frames, and two others render reads, so a slow
+`ready` holds up neither `show` and `list` nor the applier. See
+[Slow reads](#slow-reads).
+
 This is an opt-in transport, not a new tracker. Writes and claims retain the
 configured primary backend. Explicit historical `--at` reads retain their
 existing path. Configuring this reader does not route other clients or eliminate
@@ -162,7 +166,7 @@ the first image on a worker. After a successful write, the reader waits an hour
 and requires newly applied frames before refreshing. Only one write runs at a time.
 
 **The first image** after a full replay has no older image to start from.
-The worker copies the shared in-memory database with SQLite online backup,
+The worker copies the live replica with SQLite online backup,
 starting with one page and taking up to 64 pages per step. Reads and updates
 can contend with one step for SQLite's lock. The worker also flushes the
 private temporary file and renames it over the previous image. On Linux it
@@ -173,10 +177,8 @@ than the room left under `MemoryHigh` stalls the copy while it holds the lock,
 and every read waits with it.
 
 Every commit to the replica during that copy restarts SQLite's backup from
-its first page. The replica is an in-memory database, and such a pager has no
-file to write its committed pages through, so the backup cannot update the
-pages it has already copied (`sqlite3PagerCommitPhaseOne` restarts every
-backup of the pager instead). Each source transaction is two commits on the
+its first page. The commit comes from another connection than the copy's, so
+the backup cannot update the pages it has already copied. Each source transaction is two commits on the
 replica: its records, then the coverage frame that follows them. Reads,
 challenges and a proof that does not move the watermark commit nothing. On a
 busy board, a copy that takes longer than the gap between two source
@@ -273,14 +275,13 @@ Every 10 minutes the reader also logs two `loop_gap` lines, one for passes
 with an image write running (`image_write=true`) and one for all others.
 Each covers the time since the previous report:
 
-- `max_us` is the longest gap between passes. A read that arrives during it
-  waits that long, because one thread applies frames and answers reads.
-- `max_answering_us` is the part of that gap spent rendering and sending
-  replies. When the two are close, a slow read caused the gap.
-- `answers` and `answering_us` are the count and total time of all replies.
-  Their ratio is the mean cost of a read, which compares the two lines fairly:
-  the longest gap grows with the time observed, and writes run for a small
-  part of it.
+- `max_us` is the longest gap between passes. A read or a proof that arrives
+  during it waits that long for the loop.
+- `max_answering_us`, `answers` and `answering_us` count replies that the loop's
+  own thread rendered. They stay 0 while the render threads answer, and then
+  the `render_lane` lines have the replies ([Slow reads](#slow-reads)). Without
+  them, `max_answering_us` close to `max_us` says that a slow read caused the
+  gap, and `answering_us` over `answers` is the mean cost of a read.
 
 In one Linux run of the ignored `snapshot_peak_memory` test, a small signed
 replica padded with SQLite pages produced a 3.29 GiB image in 19.8 s.
@@ -710,9 +711,76 @@ user setting through the normal configuration procedure restores ordinary
 primary reads. Keep installation, authorization and measured traffic acceptance
 separate from source and local fixture checks.
 
+## Slow reads
+
+The reader has three threads for reads. The loop owns the socket, the applier
+and the only writable connection to the replica. Two render threads each own a
+read-only connection:
+
+| Thread | Commands |
+|---|---|
+| `short` | `show`, `list` |
+| `long` | `ready`, `blocked`, `read-stream-query` |
+
+A render can therefore take long without delaying a commit, a proof or a read
+of the other thread. Reads of the same thread still wait for one another. At
+most 64 wait for each thread; the next is refused at once. A read whose client
+has already given up is refused without being rendered.
+
+**One answer is one state.** The replica is a database in WAL mode. A render
+holds one read transaction, and SQLite shows that transaction the same
+committed state to its end, whatever the applier commits meanwhile. The thread
+takes the local head, the source transaction and the source identity in one
+statement, and renders only when its transaction is at that same head. The
+source transaction commits together with its facts, so the number in the reply
+always belongs to the facts in it.
+
+**No answer is older than its bound.** After each pass the loop posts the
+latest proof the applier has accepted. A render thread takes that proof first
+and opens its transaction after, so its state holds everything the proof
+covers. The bound is the age of the proof at the end of the render, checked
+against the freshness limit as before. A slow `ready` past the limit is refused,
+not answered late. A clock discontinuity, a source that moves or a log that
+ends during a render withdraws the proof, and the read is refused.
+
+**Typed links stay with their request.** Each thread answers one request at a
+time. The client's typed Directive links are set for that request and removed
+when it ends.
+
+On Linux the replica is a file in `/dev/shm`. The reader makes it in a private
+directory, opens every connection and then removes the name, so no other
+process can open it and the memory is free again however the reader ends. A
+reader that is killed while it starts can leave a directory `sd-replica-…`
+there, which the next start removes. The file system needs room for one and a
+half times the snapshot, or six times the bootstrap cut. Without that room, or
+without `/dev/shm`, the reader keeps the replica in its own memory, and one
+thread applies frames and renders, as versions before this one did. The start
+log says which:
+
+```text
+sd read-stream: reads are rendered beside the applier, on a shared in-memory replica
+sd read-stream: no room for a shared in-memory replica: one thread applies frames and renders reads
+```
+
+Every ten minutes each render thread logs its answers, the longest time a read
+waited for it and the longest time one answer took. Another line has the size of
+the replica and of its write-ahead log, in pages of usually 4 KiB. The log is
+memory too. The reader empties it above 16,384 pages once no read runs.
+
+```text
+sd read-stream: render_lane=short answers=812 max_wait_ms=14 max_answer_ms=96
+sd read-stream: render_lane=long answers=133 max_wait_ms=611 max_answer_ms=702
+sd read-stream: shared_replica pages=1003520 log_pages=1204
+```
+
 ## Memory
 
-The consumer holds the whole scoped board as an in-memory replica, so its
+The consumer holds the whole scoped board as an in-memory replica. A replica in
+`/dev/shm` is shared memory: it counts towards the service's memory limit as
+before, but `rss_kb` below holds only the part that is mapped, so read its size
+from the `shared_replica` line. Each render thread adds a page cache of at most
+32 MB and its own caches of terms and answers. The figures below are from
+versions that kept the replica in the process, where the
 resident set is large from the start: a `--check` bootstrap of a board of
 about two million facts peaks at about 3.4 GB before any stream traffic. That
 cost is the replica, not a leak. Measure growth from the first stats line
@@ -768,8 +836,8 @@ bindings and error text are never included in these spans. Each process emits
 at most one diagnostic per category per minute. A short-lived CLI emits at most
 one. Reader lines include the count suppressed since the previous line.
 
-Reader `accept_to_render_ms` covers request decoding and any parked wait after
-acceptance, `render_ms` covers local rendering, and `send_ms` covers reply
+Reader `accept_to_render_ms` covers request decoding, any parked wait and the
+wait for the render thread after acceptance, `render_ms` covers local rendering, and `send_ms` covers reply
 encoding and socket writes. Client `connect_ms` ends after socket connection;
 `connect_to_reply_ms` starts immediately before connection and ends after reply
 decoding. `observed_ms` also includes local reply validation. A stage not reached

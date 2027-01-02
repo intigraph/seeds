@@ -12,6 +12,16 @@ impl Phases {
     }
 }
 
+/// Match the proof used by this read, never an unverified or older answer.
+/// Reads without a verified bound have no duration to attribute.
+pub(super) fn phases(proof: Option<(u64, u64)>, now: u64, bound: u64) -> Option<Phases> {
+    let (sent, received) = proof?;
+    if now.checked_sub(sent)? != bound || received > now {
+        return None;
+    }
+    Some(Phases([received - sent, now - received]))
+}
+
 #[derive(Default)]
 struct Histogram {
     buckets: [u64; BUCKETS.len()],
@@ -40,14 +50,14 @@ impl Metrics {
         self.proof = (received >= sent).then_some((sent, received));
     }
 
-    /// Match the proof used by this read, never an unverified or older answer.
-    /// Reads without a verified bound have no duration to attribute.
+    /// The latest verified proof: when it was sent and received.
+    pub(super) fn latest(&self) -> Option<(u64, u64)> {
+        self.proof
+    }
+
+    #[cfg(test)]
     pub(super) fn phases(&self, now: u64, bound: u64) -> Option<Phases> {
-        let (sent, received) = self.proof?;
-        if now.checked_sub(sent)? != bound || received > now {
-            return None;
-        }
-        Some(Phases([received - sent, now - received]))
+        phases(self.proof, now, bound)
     }
 
     pub(super) fn observe(&mut self, phases: Phases, refused: bool) {

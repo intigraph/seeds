@@ -9,7 +9,8 @@ use super::{
 use crate::{
     backend::{Claims, Ctx},
     error::{ErrorKind, Result, SdError},
-    projection::SourceBinding,
+    projection::{AppliedProgress, SourceBinding},
+    quipu_backend::QuipuBackend,
 };
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -22,13 +23,14 @@ use std::{
         net::{UnixDatagram, UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant, SystemTime},
 };
 
 pub(super) mod debug_phases;
 mod freshness_metrics;
+mod lanes;
 mod ownership;
 mod pauses;
 mod query_scope;
@@ -66,8 +68,8 @@ const PROOF_DELIVERY_MS: u64 = 800;
 /// observed 4.5 reads/s a 5 s park holds ~23, so this leaves headroom.
 const MAX_PARKED: usize = 64;
 /// Parked reads answered in one pass before the loop goes back to applying
-/// frames. Renders run on the apply loop, so releasing all 64 at once could
-/// stall apply for up to 64 query deadlines (aegis-az3d.2).
+/// frames. Without a shared replica renders run on the apply loop, so releasing
+/// all 64 at once could stall apply for up to 64 query deadlines.
 const RELEASE_PER_PASS: usize = 8;
 /// Render time one pass may spend on released reads; past it the rest wait
 /// for the next pass, after its frames. At least one read goes per pass.
@@ -272,22 +274,29 @@ impl Config {
         self.bootstrap_bounded(MAX_BOOTSTRAP)
     }
     fn bootstrap_bounded(&self, ceiling: u64) -> Result<StreamBoard> {
+        self.bootstrap_at(ceiling, false)
+    }
+    /// Replay the pinned cut. `shared`: into a replica the render threads can
+    /// read too, which [`StreamBoard::views`] then has or has not.
+    fn bootstrap_at(&self, ceiling: u64, shared: bool) -> Result<StreamBoard> {
         let bytes = private_file(&self.manifest, 1024 * 1024)?;
         if super::attest::sha256_hex(&bytes) != self.manifest_sha256 {
             return Err(unknown("bootstrap manifest differs from its operator pin"));
         }
         let manifest = decode(&bytes)?;
-        let mut board = StreamBoard::empty_of(
-            self.source_kind(),
-            &self.graph,
-            manifest,
-            &self.binding(),
-            &self.stream_key,
-        )?;
         // Bounded regular input only; no network cut, symlink, FIFO or import.
         // Streamed: a full-board cut (~2.1M facts, ~0.8 GB measured) is far
         // larger than any in-memory read budget, and Frames bounds every line.
         let (file, len) = private_open(&self.bootstrap, ceiling)?;
+        let (kind, binding) = (self.source_kind(), self.binding());
+        let (graph, key) = (&self.graph, &self.stream_key);
+        let mut board = if shared {
+            // That cut made a replica of about 4 GB.
+            let need = len.saturating_mul(6);
+            StreamBoard::empty_shared(need, kind, graph, manifest, &binding, key)?
+        } else {
+            StreamBoard::empty_of(kind, graph, manifest, &binding, key)?
+        };
         let mut frames = Frames::new(BufReader::new(file.take(len + 1)));
         while let Some((event, data)) = frames.next_frame()? {
             // A refused bootstrap frame dooms the cut; name the applier's reason
@@ -320,8 +329,8 @@ pub fn eligible(command: &Command) -> bool {
 /// A bounded closed-inclusive list (`sd list --all`, `--status closed`) is
 /// served by the primary, not the reader (aegis-az3d.2). The reader renders
 /// it in more than the client's IO timeout on a production board (every one
-/// refused 'local transport or pinned input unavailable'), and that render
-/// runs on the loop that applies frames, so it also stalls every other read.
+/// refused 'local transport or pinned input unavailable'), and every `show`
+/// and `list` behind it would wait for that render.
 /// An unbounded page (`--limit 0`) stays on the reader and is refused there.
 pub fn primary_scope(command: &Command) -> bool {
     match command {
@@ -614,8 +623,68 @@ fn end_to_end_ms(bound_ms: u64, held_ms: u64, elapsed: u64) -> u64 {
     bound_ms.saturating_add(elapsed.saturating_sub(held_ms))
 }
 
+/// A board one read is rendered on: the applier's own, on the loop's thread, or
+/// a lane's view of the same replica. Both answer from one committed state and
+/// under a proof that state holds.
+trait Board {
+    /// Render under a proof no older than `max_ms`, and say which state it was
+    /// and the proof's age. `typed` belongs to this read only.
+    fn render<T>(
+        &mut self,
+        now: u64,
+        max_ms: u64,
+        typed: Option<(std::collections::BTreeSet<String>, u64)>,
+        render: impl FnOnce(&QuipuBackend, u64) -> Result<T>,
+    ) -> Result<(T, AppliedProgress, u64)>;
+    fn phases(&mut self, enabled: bool);
+    /// Discard every proof.
+    fn discontinuity(&mut self);
+    fn bound(&self, now: u64) -> Option<u64>;
+    fn lag_line(&self, now: u64) -> String;
+    /// When the proof in use was sent and received; `None`: the latest one.
+    fn proof(&self) -> Option<(u64, u64)> {
+        None
+    }
+    /// The proof was withdrawn after this read took it.
+    fn withdrawn(&self) -> bool {
+        false
+    }
+}
+
+impl Board for StreamBoard {
+    fn render<T>(
+        &mut self,
+        now: u64,
+        max_ms: u64,
+        typed: Option<(std::collections::BTreeSet<String>, u64)>,
+        render: impl FnOnce(&QuipuBackend, u64) -> Result<T>,
+    ) -> Result<(T, AppliedProgress, u64)> {
+        // `&mut self` is the proof here: the applier cannot write during it.
+        self.read(now, max_ms, |backend, local_tx| {
+            backend.set_typed_directive(typed);
+            let result = render(backend, local_tx);
+            // The backend outlives this request: never let one client's typed
+            // links answer another's read.
+            backend.set_typed_directive(None);
+            result
+        })
+    }
+    fn phases(&mut self, enabled: bool) {
+        self.debug_phases(enabled);
+    }
+    fn discontinuity(&mut self) {
+        self.clock_discontinuity();
+    }
+    fn bound(&self, now: u64) -> Option<u64> {
+        self.staleness_bound(now)
+    }
+    fn lag_line(&self, now: u64) -> String {
+        self.lag(now)
+    }
+}
+
 fn render(
-    board: &mut StreamBoard,
+    board: &mut impl Board,
     c: &Config,
     cfg: &Resolved,
     request: Request,
@@ -637,7 +706,9 @@ fn render(
         if request.version != args.version() {
             return Err(unknown("projection query version mismatch"));
         }
-        let (value, p, bound) = board.read(now, request.max_ms, |backend, tx| {
+        let (value, p, bound) = board.render(now, request.max_ms, None, |backend, tx| {
+            #[cfg(test)]
+            hold::during(c, &request.command);
             args.render(backend, &c.graph, tx)
         })?;
         return Ok(Reply {
@@ -692,23 +763,21 @@ fn render(
         .then_some(request.typed_directive)
         .flatten()
         .and_then(typed_side::Typed::admitted);
-    let (result, p, bound) = board.read(now, request.max_ms, |backend, local_tx| {
-        backend.set_typed_directive(typed);
-        // The applier writes this store only on this thread, so the cut
-        // progress() just read IS the head: a current-state read answers the
-        // same as one pinned at local_tx, and only a current-state read takes
-        // the scoped path instead of hydrating the whole board (aegis-xdvg.4).
-        // Pin only if the head moved.
+    let (result, p, bound) = board.render(now, request.max_ms, typed, |backend, local_tx| {
+        #[cfg(test)]
+        hold::during(c, cli.command.name());
+        // Nothing can commit into this state: the applier's own board is
+        // borrowed, and a view holds a read transaction. So the cut named here
+        // IS the head, and a current-state read answers the same as one pinned
+        // at local_tx; only a current-state read takes the scoped path instead
+        // of hydrating the whole board. Pin only if the head moved.
         let head = backend
             .store()
             .transaction_head()
             .ok()
             .and_then(|h| u64::try_from(h).ok());
         cli.at = (head != Some(local_tx)).then_some(super::cli::At::Legacy(local_tx));
-        let dispatched = super::dispatch(&cli, cfg, &ctx, backend);
-        // The backend outlives this request: never let one client's typed
-        // links answer another's read.
-        backend.set_typed_directive(None);
+        let dispatched = super::dispatch_board_read(&cli, cfg, &ctx, backend);
         match dispatched {
             Ok(outcome) => Ok(outcome),
             // Fresh, complete coverage can prove a caller's missing ID or bad
@@ -1519,11 +1588,25 @@ fn serve(
     let mut diagnostic_parked = 0usize;
     let mut parked_total: u64 = 0;
     let mut stats_at: u64 = 0;
-    let mut refusals = refusals::Refusals::default();
+    let refusals = Arc::new(Mutex::new(refusals::Refusals::default()));
+    let noted = || refusals.lock().unwrap_or_else(|e| e.into_inner());
+    // Declared after the socket's lock, so that it ends first: no render
+    // thread answers once another reader can own the socket.
+    let mut lanes = lanes::Lanes::start(board.views(), c, cfg, &clock, &refusals)?;
+    eprintln!(
+        "sd read-stream: {}",
+        if lanes.is_some() {
+            "reads are rendered beside the applier, on a shared in-memory replica"
+        } else {
+            "no room for a shared in-memory replica: one thread applies frames and renders reads"
+        }
+    );
+    let mut replica_pages = None;
+    let mut trim_at = 0;
     let refresher = remote.clone();
     let follower = snapshot::Follower::new(
         c.clone(),
-        std::sync::Arc::new(move |board: &StreamBoard| open_stream(&refresher, board)),
+        Arc::new(move |board: &StreamBoard| open_stream(&refresher, board)),
         snapshot::FOLLOW_LIMIT,
     );
     // The restart image belongs to the owner too: a waiting reader never
@@ -1537,9 +1620,15 @@ fn serve(
     let mut pauses = pauses::Pauses::new(Instant::now());
     while !stopped() {
         let (now, changed) = clock.sample();
+        if let Some(lanes) = &mut lanes {
+            lanes.check()?;
+        }
         if changed {
             board.clock_discontinuity();
             live.clock_jump();
+            if let Some(lanes) = &mut lanes {
+                lanes.void();
+            }
         }
         if live.reconnect_due(now) && !board.needs_restart() {
             // Resume from the retained committed cursor; a refusal backs off again.
@@ -1569,7 +1658,7 @@ fn serve(
                             if let quipu::applier::Outcome::ProofAccepted { t_send_ms } = outcome {
                                 if let Some(elapsed) = received.checked_duration_since(clock.origin)
                                 {
-                                    refusals.freshness.proof(t_send_ms, spans::millis(elapsed));
+                                    noted().freshness.proof(t_send_ms, spans::millis(elapsed));
                                 }
                             }
                             live.frame_applied(now, &outcome);
@@ -1642,6 +1731,10 @@ fn serve(
             incoming = None; // close the dead stream now, not at the next reconnect
             live.disconnected(now, jitter_permille());
         }
+        if let Some(lanes) = &mut lanes {
+            let proof = noted().freshness.latest();
+            lanes.post(&board, &clock, now, live.connected(), proof);
+        }
         // Parked reads are re-checked when the replica moves (a frame applied,
         // which is how a proof arrives), when the stream drops, or when one
         // reaches its deadline; never on a timer of their own (aegis-az3d.2).
@@ -1667,6 +1760,17 @@ fn serve(
                     diagnostic_parked -= 1;
                 }
                 released += 1;
+                if let Some(lanes) = &lanes {
+                    let job = lanes::Job {
+                        park_ms: park_ms(&request, cfg),
+                        stream,
+                        request,
+                        since,
+                        parked: true,
+                    };
+                    lanes.give(job, now, &refusals)?;
+                    continue;
+                }
                 let waited = now.saturating_sub(since);
                 pauses.answering(|| {
                     answer(
@@ -1678,7 +1782,7 @@ fn serve(
                         &mut clock,
                         since,
                         waited,
-                        &mut refusals,
+                        &refusals,
                     )
                 });
             }
@@ -1697,11 +1801,20 @@ fn serve(
         if let Some(path) = c.snapshot.as_ref().filter(|_| waiting.is_none()) {
             snapshot::refresh_if_due(&board, path, &mut refresh, now);
         }
+        if let Some(lanes) = &lanes {
+            if now.saturating_sub(trim_at) >= TRIM_EVERY_MS {
+                trim_at = now;
+                replica_pages = board.log_pages(false).or(replica_pages);
+                if replica_pages.is_some_and(|(log, _)| log > MAX_LOG_PAGES) && lanes.idle() {
+                    board.log_pages(true);
+                }
+            }
+        }
         if now.saturating_sub(stats_at) >= STATS_EVERY_MS {
             stats_at = now;
-            eprintln!("sd read-stream: {}", refusals.counters());
+            eprintln!("sd read-stream: {}", noted().counters());
             let status = refresh.status(SystemTime::now(), board.applied_source_tx());
-            eprint!("{}{}", refusals.freshness.histograms(), status.metrics());
+            eprint!("{}{}", noted().freshness.histograms(), status.metrics());
             eprintln!(
                 "sd read-stream: challenges scheduled={} on_demand={} parked_reads={} as_of_fallbacks={} (since start) {} {}",
                 live.scheduled_sent,
@@ -1713,6 +1826,12 @@ fn serve(
             );
             for line in pauses.report() {
                 eprintln!("{line}");
+            }
+            for line in lanes.iter().flat_map(lanes::Lanes::report) {
+                eprintln!("{line}");
+            }
+            if let Some((log, pages)) = replica_pages {
+                eprintln!("sd read-stream: shared_replica pages={pages} log_pages={log}");
             }
         }
         if let Some(take_over) = &mut waiting {
@@ -1752,6 +1871,9 @@ fn serve(
                 if jumped {
                     board.clock_discontinuity();
                     live.clock_jump();
+                    if let Some(lanes) = &mut lanes {
+                        lanes.void();
+                    }
                 }
                 let request =
                     timeout(&stream).and_then(|_| receive::<Request>(&mut stream, MAX_REQUEST));
@@ -1759,13 +1881,13 @@ fn serve(
                     Err(e) => {
                         let _ = send(
                             &mut stream,
-                            &Err::<Reply, _>(refusals.report(accepted, &e.message)),
+                            &Err::<Reply, _>(noted().report(accepted, &e.message)),
                             MAX_REPLY,
                         );
                     }
                     Ok(request) if request.command == STATUS => {
                         let result = status_reply(c, &request, &refresh, board.applied_source_tx())
-                            .map_err(|e| refusals.report(accepted, &e.message));
+                            .map_err(|e| noted().report(accepted, &e.message));
                         let _ = send(&mut stream, &result, MAX_REPLY);
                     }
                     Ok(mut request) => {
@@ -1810,6 +1932,15 @@ fn serve(
                             parked_total += 1;
                             let park = park_ms(&request, cfg);
                             parked.park((stream, request), accepted, accepted.saturating_add(park));
+                        } else if let Some(lanes) = &lanes {
+                            let job = lanes::Job {
+                                park_ms: park_ms(&request, cfg),
+                                stream,
+                                request,
+                                since: accepted,
+                                parked: false,
+                            };
+                            lanes.give(job, accepted, &refusals)?;
                         } else {
                             pauses.answering(|| {
                                 answer(
@@ -1821,7 +1952,7 @@ fn serve(
                                     &mut clock,
                                     accepted,
                                     0,
-                                    &mut refusals,
+                                    &refusals,
                                 )
                             });
                         }
@@ -1834,9 +1965,16 @@ fn serve(
             Err(_) => return Err(unknown("local listener failed")),
         }
     }
+    drop(lanes);
     drop(owned);
     Ok(())
 }
+
+/// How often the loop looks at the shared replica's write-ahead log, and the
+/// size past which it empties it while nobody reads. SQLite reuses the log but
+/// never makes it smaller, and here it is memory (64 MiB at 4 KiB a page).
+const TRIM_EVERY_MS: u64 = 5_000;
+const MAX_LOG_PAGES: u64 = 16 * 1024;
 
 /// How often the reader logs its challenge counters (challenges/h metric)
 /// and its own memory.
@@ -1973,17 +2111,20 @@ fn park_ms(request: &Request, cfg: &Resolved) -> u64 {
 fn answer(
     stream: &mut UnixStream,
     mut request: Request,
-    board: &mut StreamBoard,
+    board: &mut impl Board,
     c: &Config,
     cfg: &Resolved,
     clock: &mut Clock,
     since: u64,
     waited: u64,
-    refusals: &mut refusals::Refusals,
+    refusals: &Mutex<refusals::Refusals>,
 ) {
+    // Held for an instant at a time, never during a render or a send: every
+    // thread that answers shares it.
+    let refusals = || refusals.lock().unwrap_or_else(|e| e.into_inner());
     let (now, changed) = clock.sample();
     if changed {
-        board.clock_discontinuity();
+        board.discontinuity();
     }
     let pending = request.diagnostic.take();
     let debug_capture = pending.as_ref().map(|_| debug_phases::Capture::new());
@@ -1995,24 +2136,35 @@ fn answer(
     let budget = request.max_ms;
     let list_capture = (request.command == "list").then(super::list_spans::ReaderCapture::new);
     if pending.is_some() {
-        board.debug_phases(true);
+        board.phases(true);
     }
     let result = render(board, c, cfg, request, now);
     if pending.is_some() {
-        board.debug_phases(false);
+        board.phases(false);
     }
     let render_elapsed = render_started.map(|start| start.elapsed());
     let proof_started = pending.as_ref().map(|_| Instant::now());
     let rendered = result.is_ok();
     let (after, changed) = clock.sample();
     if changed {
-        board.clock_discontinuity();
+        board.discontinuity();
     }
     let bound = board
-        .staleness_bound(now)
+        .bound(now)
         .map(|b| b.saturating_add(after.saturating_sub(now)));
-    let phases = bound.and_then(|b| refusals.freshness.phases(after, b));
+    let proof = board.proof().or_else(|| refusals().freshness.latest());
+    let phases = bound.and_then(|b| freshness_metrics::phases(proof, after, b));
     let result = result
+        .and_then(|r| {
+            // The source moved, its log ended or the clock jumped while this
+            // read was rendered: the proof it started under counts no more.
+            if board.withdrawn() {
+                return Err(unknown(
+                    "replica bounded freshness is UNKNOWN: its proof was withdrawn during the read",
+                ));
+            }
+            Ok(r)
+        })
         .and_then(|mut r| {
             account_render(
                 &mut r,
@@ -2036,7 +2188,7 @@ fn answer(
                 refusal_reason(&format!(
                     "{} after waiting {waited} ms ({})",
                     detail,
-                    board.lag(after)
+                    board.lag_line(after)
                 ))
             }
         });
@@ -2055,9 +2207,9 @@ fn answer(
         );
     }
     if let Some(phases) = phases {
-        refusals.freshness.observe(phases, result.is_err());
+        refusals().freshness.observe(phases, result.is_err());
     }
-    let result = result.map_err(|reason| refusals.report(after, &reason));
+    let result = result.map_err(|reason| refusals().report(after, &reason));
     let failed = result.is_err();
     let sending = Instant::now();
     let sent = if let Some(pending) = pending {
@@ -2073,14 +2225,37 @@ fn answer(
     } else {
         send(stream, &result, MAX_REPLY)
     };
-    refusals.spans.report(
+    let sending = spans::millis(sending.elapsed());
+    refusals().spans.report(
         after,
         category,
         now.saturating_sub(since),
         after.saturating_sub(now),
-        spans::millis(sending.elapsed()),
+        sending,
         failed || sent.is_err(),
     );
+}
+
+/// Tests stop a render here, on its committed state and before its first read.
+#[cfg(test)]
+mod hold {
+    use super::{Arc, Config, Mutex, PathBuf};
+    type Hold = Arc<dyn Fn(&str) + Send + Sync>;
+    static HOLDS: Mutex<Vec<(PathBuf, Hold)>> = Mutex::new(Vec::new());
+
+    /// Call `hold` with the command of every render for this socket.
+    pub(super) fn set(c: &Config, hold: impl Fn(&str) + Send + Sync + 'static) {
+        let mut holds = HOLDS.lock().unwrap();
+        holds.push((c.socket.clone(), Arc::new(hold)));
+    }
+    pub(super) fn during(c: &Config, command: &str) {
+        let holds = HOLDS.lock().unwrap();
+        let hold = holds.iter().find(|h| h.0 == c.socket).map(|h| h.1.clone());
+        drop(holds);
+        if let Some(hold) = hold {
+            hold(command);
+        }
+    }
 }
 
 #[cfg(test)]

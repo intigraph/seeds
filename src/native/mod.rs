@@ -3189,6 +3189,192 @@ struct DueBackfillPlan {
     entries: Vec<engine::DueBackfillEntry>,
 }
 
+/// [`dispatch`] for a board read of the push reader, which has no writer.
+#[cfg(unix)]
+fn dispatch_board_read(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &dyn Backend) -> Result<Outcome> {
+    refuse_old_vocabulary(&ledger_label(cfg), b)?;
+    board_read(cli, ctx, b, cli.legacy_tx())
+}
+
+/// The board reads: all a read needs is a shared backend, so the push reader
+/// can also run them on a thread that could not write if it tried.
+fn board_read(cli: &Cli, ctx: &Ctx, b: &dyn Backend, at: Option<u64>) -> Result<Outcome> {
+    let json = cli.wants_json();
+    match &cli.command {
+        Command::Show(a) => show::run(a, b, at, json, &ctx.now),
+        Command::List(a) => {
+            let req = engine::ListReq {
+                filter: Filter {
+                    status: a.status.clone(),
+                    issue_type: a.issue_type.clone(),
+                    assignee: a.assignee.clone(),
+                    unassigned: a.unassigned,
+                    labels: a.label.clone(),
+                    priority: a.priority.clone(),
+                    parent: None,
+                    lane: a.lane.clone(),
+                    title_contains: a.title_contains.clone(),
+                    desc_contains: a.desc_contains.clone(),
+                    notes_contains: a.notes_contains.clone(),
+                    labels_any: a.label_any.clone(),
+                    priority_min: a.priority_min.clone(),
+                    priority_max: a.priority_max.clone(),
+                    ids: a.id.clone(),
+                    overdue_at: a.overdue.then(|| ctx.now.clone()),
+                },
+                all: a.all,
+                limit: a.limit,
+                sort: a.sort.clone(),
+                offset: a.offset,
+                reverse: a.reverse,
+                deferred: a.deferred,
+                defer_until_present: a.defer_until_present,
+                // Only the JSON envelope prints dependent counts.
+                skip_dependent_counts: !json,
+            };
+            let span = list_spans::Span::new();
+            let measured = span.backend(b);
+            let p = engine::list(&measured, &req, at)?;
+            let mut warnings = vec![];
+            if p.has_more {
+                warnings.push(format!(
+                    "list: showing {} of {}; --limit 0 lists all",
+                    p.issues.len(),
+                    p.total
+                ));
+            }
+            let layout = layout_of(cli, a.long, a.pretty, a.tree)?;
+            let mut text = match csv_of(cli, &p.issues, &a.fields)? {
+                Some(csv) => csv,
+                None => output::page_text_layout(&p, "matching", layout),
+            };
+            if !json && cli.format.as_deref() != Some("csv") && req.filter.issue_type.is_none() {
+                // The footer is advisory: a failed count warns and never fails the listing.
+                match engine::hidden_kind_count(
+                    &measured,
+                    &engine::HiddenKindReq::List(req.clone()),
+                    at,
+                ) {
+                    Ok(n) if n > 0 => {
+                        text.push_str(&format!("\n{n} asks/ops hidden (-t ask to show)"))
+                    }
+                    Ok(_) => {}
+                    Err(e) => warnings.push(format!("hidden asks/ops count unavailable: {e}")),
+                }
+            }
+            let outcome = ok(json, output::list_json(&p), text, warnings);
+            span.finish();
+            Ok(outcome)
+        }
+        Command::Ready(a) => {
+            let assignee = match a.assignee.as_deref() {
+                Some("") => Some(ctx.actor.clone()),
+                other => other.map(str::to_string),
+            };
+            let req = engine::ReadyReq {
+                filter: Filter {
+                    status: None,
+                    issue_type: a.issue_type.clone(),
+                    assignee,
+                    unassigned: a.unassigned,
+                    labels: a.label.clone(),
+                    priority: a.priority.clone(),
+                    parent: a.epic.clone().or_else(|| a.parent.clone()),
+                    labels_any: a.label_any.clone(),
+                    ..Filter::default()
+                },
+                limit: a.limit,
+                sort: a.sort.clone(),
+                include_deferred: a.include_deferred,
+                recursive: a.recursive || a.epic.is_some(),
+            };
+            let (p, bound) = if a.hauls {
+                engine::ready_hauls(b, ctx, &req, at)?
+            } else {
+                (engine::ready(b, ctx, &req, at)?, Default::default())
+            };
+            let mut warnings = vec![];
+            if p.has_more {
+                warnings.push(format!(
+                    "ready: TRUNCATED to {} of {} ready seeds by --limit",
+                    p.issues.len(),
+                    p.total
+                ));
+            }
+            let mut text = output::page_text(&p, "ready");
+            if !json && !a.hauls && req.filter.issue_type.is_none() {
+                // The footer is advisory: a failed count warns and never fails the listing.
+                match engine::hidden_kind_count(
+                    b,
+                    &engine::HiddenKindReq::Ready(req.clone(), ctx.now.clone()),
+                    at,
+                ) {
+                    Ok(n) if n > 0 => {
+                        text.push_str(&format!("\n{n} asks/ops hidden (-t ask to show)"))
+                    }
+                    Ok(_) => {}
+                    Err(e) => warnings.push(format!("hidden asks/ops count unavailable: {e}")),
+                }
+            }
+            let mut rows = output::seeds_json(&p.issues);
+            for (row, seed) in rows.as_array_mut().into_iter().flatten().zip(&p.issues) {
+                if let Some(members) = bound.get(&seed.id) {
+                    row["bound_members"] = output::seeds_json(members);
+                }
+            }
+            let marker = if let Some(why) = &p.directive_unavailable {
+                warnings.push(format!(
+                    "ready: directive ordering is UNAVAILABLE ({why}): this page has the ordinary \
+                     order, and work under an operator directive may stand lower than it should"
+                ));
+                Some("unavailable")
+            } else if p.directive_partial {
+                warnings.push(
+                    "ready: directive ordering is PARTIAL: typed operator Directive links are \
+                     UNKNOWN here, so only label evidence ordered this page"
+                        .to_string(),
+                );
+                Some("partial")
+            } else {
+                None
+            };
+            if let Some(marker) = marker {
+                for row in rows.as_array_mut().into_iter().flatten() {
+                    row["directive_ordering"] = serde_json::json!(marker);
+                }
+            } else if let Some(age) = p.directive_typed_age_s {
+                warnings.push(format!(
+                    "ready: typed operator Directive links are from a cached side-read {age} s old"
+                ));
+            }
+            Ok(ok(json, rows, text, warnings))
+        }
+        Command::Blocked(a) => {
+            let req = engine::BlockedReq {
+                types: a.issue_type.clone(),
+                priorities: a.priority.clone(),
+                labels: a.label.clone(),
+                limit: a.limit,
+                lapsed: a.lapsed,
+                now: at.is_none().then(|| ctx.now.clone()),
+            };
+            if a.detailed && json {
+                return Err(SdError::usage(
+                    "--detailed lays out text output; it does nothing with --json",
+                ));
+            }
+            let page = engine::blocked(b, &req, at)?;
+            Ok(ok(
+                json,
+                output::blocked_json(&page),
+                output::blocked_text(&page, a.detailed),
+                vec![],
+            ))
+        }
+        _ => Err(SdError::refused("not a board read")),
+    }
+}
+
 fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result<Outcome> {
     let json = cli.wants_json();
     // Doctor reports an old-vocabulary ledger as a failed check instead.
@@ -3479,143 +3665,8 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
             hints.extend(intake::finish_directive_hint(b, directive));
             Ok(ok(json, value, seed.id.clone(), hints))
         }
-        Command::Show(a) => {
-            show::run(a, b, at, json, &ctx.now)
-        }
-        Command::List(a) => {
-            let req = engine::ListReq {
-                filter: Filter {
-                    status: a.status.clone(),
-                    issue_type: a.issue_type.clone(),
-                    assignee: a.assignee.clone(),
-                    unassigned: a.unassigned,
-                    labels: a.label.clone(),
-                    priority: a.priority.clone(),
-                    parent: None,
-                    lane: a.lane.clone(),
-                    title_contains: a.title_contains.clone(),
-                    desc_contains: a.desc_contains.clone(),
-                    notes_contains: a.notes_contains.clone(),
-                    labels_any: a.label_any.clone(),
-                    priority_min: a.priority_min.clone(),
-                    priority_max: a.priority_max.clone(),
-                    ids: a.id.clone(),
-                    overdue_at: a.overdue.then(|| ctx.now.clone()),
-                },
-                all: a.all,
-                limit: a.limit,
-                sort: a.sort.clone(),
-                offset: a.offset,
-                reverse: a.reverse,
-                deferred: a.deferred,
-                defer_until_present: a.defer_until_present,
-                // Only the JSON envelope prints dependent counts.
-                skip_dependent_counts: !json,
-            };
-            let span = list_spans::Span::new();
-            let measured = span.backend(b);
-            let p = engine::list(&measured, &req, at)?;
-            let mut warnings = vec![];
-            if p.has_more {
-                warnings.push(format!(
-                    "list: showing {} of {}; --limit 0 lists all",
-                    p.issues.len(),
-                    p.total
-                ));
-            }
-            let layout = layout_of(cli, a.long, a.pretty, a.tree)?;
-            let mut text = match csv_of(cli, &p.issues, &a.fields)? {
-                Some(csv) => csv,
-                None => output::page_text_layout(&p, "matching", layout),
-            };
-            if !json && cli.format.as_deref() != Some("csv") && req.filter.issue_type.is_none() {
-                // The footer is advisory: a failed count warns and never fails the listing.
-                match engine::hidden_kind_count(&measured, &engine::HiddenKindReq::List(req.clone()), at) {
-                    Ok(n) if n > 0 => text.push_str(&format!("\n{n} asks/ops hidden (-t ask to show)")),
-                    Ok(_) => {}
-                    Err(e) => warnings.push(format!("hidden asks/ops count unavailable: {e}")),
-                }
-            }
-            let outcome = ok(json, output::list_json(&p), text, warnings);
-            span.finish();
-            Ok(outcome)
-        }
-        Command::Ready(a) => {
-            let assignee = match a.assignee.as_deref() {
-                Some("") => Some(ctx.actor.clone()),
-                other => other.map(str::to_string),
-            };
-            let req = engine::ReadyReq {
-                filter: Filter {
-                    status: None,
-                    issue_type: a.issue_type.clone(),
-                    assignee,
-                    unassigned: a.unassigned,
-                    labels: a.label.clone(),
-                    priority: a.priority.clone(),
-                    parent: a.epic.clone().or_else(|| a.parent.clone()),
-                    labels_any: a.label_any.clone(),
-                    ..Filter::default()
-                },
-                limit: a.limit,
-                sort: a.sort.clone(),
-                include_deferred: a.include_deferred,
-                recursive: a.recursive || a.epic.is_some(),
-            };
-            let (p, bound) = if a.hauls {
-                engine::ready_hauls(b, ctx, &req, at)?
-            } else {
-                (engine::ready(b, ctx, &req, at)?, Default::default())
-            };
-            let mut warnings = vec![];
-            if p.has_more {
-                warnings.push(format!(
-                    "ready: TRUNCATED to {} of {} ready seeds by --limit",
-                    p.issues.len(),
-                    p.total
-                ));
-            }
-            let mut text = output::page_text(&p, "ready");
-            if !json && !a.hauls && req.filter.issue_type.is_none() {
-                // The footer is advisory: a failed count warns and never fails the listing.
-                match engine::hidden_kind_count(b, &engine::HiddenKindReq::Ready(req.clone(), ctx.now.clone()), at) {
-                    Ok(n) if n > 0 => text.push_str(&format!("\n{n} asks/ops hidden (-t ask to show)")),
-                    Ok(_) => {}
-                    Err(e) => warnings.push(format!("hidden asks/ops count unavailable: {e}")),
-                }
-            }
-            let mut rows = output::seeds_json(&p.issues);
-            for (row, seed) in rows.as_array_mut().into_iter().flatten().zip(&p.issues) {
-                if let Some(members) = bound.get(&seed.id) {
-                    row["bound_members"] = output::seeds_json(members);
-                }
-            }
-            let marker = if let Some(why) = &p.directive_unavailable {
-                warnings.push(format!(
-                    "ready: directive ordering is UNAVAILABLE ({why}): this page has the ordinary \
-                     order, and work under an operator directive may stand lower than it should"
-                ));
-                Some("unavailable")
-            } else if p.directive_partial {
-                warnings.push(
-                    "ready: directive ordering is PARTIAL: typed operator Directive links are \
-                     UNKNOWN here, so only label evidence ordered this page"
-                        .to_string(),
-                );
-                Some("partial")
-            } else {
-                None
-            };
-            if let Some(marker) = marker {
-                for row in rows.as_array_mut().into_iter().flatten() {
-                    row["directive_ordering"] = serde_json::json!(marker);
-                }
-            } else if let Some(age) = p.directive_typed_age_s {
-                warnings.push(format!(
-                    "ready: typed operator Directive links are from a cached side-read {age} s old"
-                ));
-            }
-            Ok(ok(json, rows, text, warnings))
+        Command::Show(_) | Command::List(_) | Command::Ready(_) | Command::Blocked(_) => {
+            board_read(cli, ctx, b, at)
         }
         Command::Search(a) => {
             let req = engine::SearchReq {
@@ -4021,28 +4072,6 @@ fn dispatch(cli: &Cli, cfg: &Resolved, ctx: &Ctx, b: &mut dyn Backend) -> Result
                     .join("\n")
             };
             Ok(ok(json, output::seeds_json(&seeds), text, vec![]))
-        }
-        Command::Blocked(a) => {
-            let req = engine::BlockedReq {
-                types: a.issue_type.clone(),
-                priorities: a.priority.clone(),
-                labels: a.label.clone(),
-                limit: a.limit,
-                lapsed: a.lapsed,
-                now: at.is_none().then(|| ctx.now.clone()),
-            };
-            if a.detailed && json {
-                return Err(SdError::usage(
-                    "--detailed lays out text output; it does nothing with --json",
-                ));
-            }
-            let page = engine::blocked(b, &req, at)?;
-            Ok(ok(
-                json,
-                output::blocked_json(&page),
-                output::blocked_text(&page, a.detailed),
-                vec![],
-            ))
         }
         Command::Count(a) => {
             let shorthands: Vec<&str> = [

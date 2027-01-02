@@ -18,6 +18,22 @@ use serde_json::Value as Json;
 use std::collections::BTreeSet;
 use std::path::Path;
 
+#[cfg(unix)]
+mod view;
+#[cfg(all(unix, test))]
+pub(in crate::native) use view::shared_replicas;
+#[cfg(unix)]
+use view::Place;
+#[cfg(unix)]
+pub(in crate::native) use view::{BoardView, VIEWS};
+
+/// Elsewhere a replica is always its own process's memory.
+#[cfg(not(unix))]
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    Memory,
+}
+
 /// Which log a replica follows, and so which cursor its stream request sends.
 /// The operator's packet states it; no response is ever taken as evidence of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,6 +133,34 @@ pub struct StreamBoard {
     returned: bool,
     #[cfg(unix)]
     debug_phases: bool,
+    /// Read access for other threads; none when the replica is not shared.
+    #[cfg(unix)]
+    views: Vec<BoardView>,
+    #[cfg(unix)]
+    shared: bool,
+}
+
+/// What the replica can prove about its freshness, without its database: for
+/// threads that read a [`BoardView`]. Nothing here is a read permission for a
+/// state older than the proof; the reader takes it first and its state after.
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+pub(super) struct Standing {
+    /// When the challenge that the latest proof answers was sent, or why no
+    /// read may be served.
+    pub proven: std::result::Result<u64, String>,
+    pub source_tx: Option<i64>,
+    pub last_frame: Option<u64>,
+}
+
+/// The observer a board's backend reports its read phases to.
+#[cfg(unix)]
+fn observer(debug: bool) -> crate::quipu_backend::ReadObserver {
+    if debug {
+        super::read_stream::debug_phases::observe
+    } else {
+        super::list_spans::observe_backend
+    }
 }
 
 impl StreamBoard {
@@ -139,8 +183,38 @@ impl StreamBoard {
         expected: &SourceBinding,
         key: &str,
     ) -> Result<Self> {
+        Self::empty_at(Place::Memory, kind, graph, manifest, expected, key)
+    }
+
+    /// [`Self::empty_of`], for other threads to read too ([`Self::views`]) if
+    /// memory files have `need` bytes of room.
+    #[cfg(unix)]
+    pub(super) fn empty_shared(
+        need: u64,
+        kind: SourceKind,
+        graph: &str,
+        manifest: Manifest,
+        expected: &SourceBinding,
+        key: &str,
+    ) -> Result<Self> {
+        let place = Place::Shared { need };
+        Self::empty_at(place, kind, graph, manifest, expected, key)
+    }
+
+    fn empty_at(
+        place: Place,
+        kind: SourceKind,
+        graph: &str,
+        manifest: Manifest,
+        expected: &SourceBinding,
+        key: &str,
+    ) -> Result<Self> {
         let trust = Self::trust(graph, &manifest, expected, key)?;
-        let (store, image) = replica_db(None)?;
+        let Replica {
+            store,
+            image,
+            readers,
+        } = replica_db(place, None)?;
         if kind == SourceKind::Owner {
             image
                 .execute_batch(&format!(
@@ -152,7 +226,7 @@ impl StreamBoard {
         let mut applier = Applier::open(&store)?;
         applier.require_signed_bootstrap(trust)?;
         Ok(Self::assemble(
-            store, image, applier, graph, manifest, false, kind,
+            store, image, readers, applier, graph, manifest, false, kind,
         ))
     }
 
@@ -186,10 +260,38 @@ impl StreamBoard {
         key: &str,
         image: &Path,
     ) -> Result<Self> {
+        Self::resume_at(Place::Memory, kind, graph, manifest, expected, key, image)
+    }
+
+    /// [`Self::resume_of`], for other threads to read too ([`Self::views`]) if
+    /// memory files have `need` bytes of room.
+    #[cfg(unix)]
+    pub(super) fn resume_shared(
+        need: u64,
+        kind: SourceKind,
+        graph: &str,
+        manifest: Manifest,
+        expected: &SourceBinding,
+        key: &str,
+        image: &Path,
+    ) -> Result<Self> {
+        let place = Place::Shared { need };
+        Self::resume_at(place, kind, graph, manifest, expected, key, image)
+    }
+
+    fn resume_at(
+        place: Place,
+        kind: SourceKind,
+        graph: &str,
+        manifest: Manifest,
+        expected: &SourceBinding,
+        key: &str,
+        image: &Path,
+    ) -> Result<Self> {
         let trust = Self::trust(graph, &manifest, expected, key)?;
-        let (store, image) = replica_db(Some(image))
+        let replica = replica_db(place, Some(image))
             .map_err(|_| SdError::refused("replica snapshot is not a store image"))?;
-        Self::resumed(kind, graph, manifest, trust, store, image)
+        Self::resumed(kind, graph, manifest, trust, replica)
     }
 
     /// [`Self::resume_of`], but the replica is the image FILE itself, opened
@@ -204,9 +306,9 @@ impl StreamBoard {
         image: &Path,
     ) -> Result<Self> {
         let trust = Self::trust(graph, &manifest, expected, key)?;
-        let (store, image) = file_db(image)
+        let replica = file_db(image)
             .map_err(|_| SdError::refused("replica snapshot is not a store image"))?;
-        Self::resumed(kind, graph, manifest, trust, store, image)
+        Self::resumed(kind, graph, manifest, trust, replica)
     }
 
     /// The guards every resumed image passes, wherever its pages live.
@@ -215,9 +317,13 @@ impl StreamBoard {
         graph: &str,
         manifest: Manifest,
         trust: BootstrapTrust,
-        store: Store,
-        image: rusqlite::Connection,
+        replica: Replica,
     ) -> Result<Self> {
+        let Replica {
+            store,
+            image,
+            readers,
+        } = replica;
         if image_kind(&image)? != kind {
             return Err(SdError::refused(match kind {
                 SourceKind::Store => {
@@ -253,7 +359,7 @@ impl StreamBoard {
             ));
         }
         Ok(Self::assemble(
-            store, image, applier, graph, manifest, true, kind,
+            store, image, readers, applier, graph, manifest, true, kind,
         ))
     }
 
@@ -269,7 +375,8 @@ impl StreamBoard {
         let source = self.image_source()?;
         let mut file = ImageSource::destination(path)?;
         let connection = source.connection()?;
-        copy(&connection, &mut file)
+        copy(&connection, &mut file)?;
+        plain_journal(&file)
     }
 
     pub(super) fn image_source(&self) -> Result<ImageSource> {
@@ -353,24 +460,45 @@ impl StreamBoard {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         store: Store,
         image: rusqlite::Connection,
+        readers: Vec<(Store, rusqlite::Connection)>,
         applier: Applier,
         graph: &str,
         manifest: Manifest,
         bootstrapped: bool,
         kind: SourceKind,
     ) -> Self {
-        let mut backend = QuipuBackend::read_only(store, graph);
-        backend.set_read_observer(Some(super::list_spans::observe_backend));
-        // The manifest admits exactly the board graphs (checked above), so
-        // typed Directive links are outside this store.
-        backend.set_board_scope_only(true);
-        // Reuse store answers across proof renewals until the local head moves.
-        backend.set_read_memo(true);
+        let backend = |store| {
+            let mut backend = QuipuBackend::read_only(store, graph);
+            backend.set_read_observer(Some(super::list_spans::observe_backend));
+            // The manifest admits exactly the board graphs (checked above), so
+            // typed Directive links are outside this store.
+            backend.set_board_scope_only(true);
+            // Reuse store answers across proof renewals until the local head moves.
+            backend.set_read_memo(true);
+            backend
+        };
+        #[cfg(unix)]
+        let views: Vec<BoardView> = readers
+            .into_iter()
+            .map(|(store, cut)| {
+                let binding = SourceBinding {
+                    store_id: manifest.source.store_id.clone(),
+                    log_epoch: manifest.source.log_epoch.clone(),
+                    scope_digest: manifest.scope_digest.clone(),
+                    policy_digest: manifest.policy_digest.clone(),
+                };
+                let graphs = manifest.scope.iter().cloned().collect();
+                BoardView::new(backend(store), cut, binding, graphs)
+            })
+            .collect();
+        #[cfg(not(unix))]
+        drop(readers);
         Self {
-            backend,
+            backend: backend(store),
             image: ImageSource(std::sync::Arc::new(std::sync::Mutex::new(image))),
             applier,
             manifest,
@@ -380,7 +508,51 @@ impl StreamBoard {
             returned: false,
             #[cfg(unix)]
             debug_phases: false,
+            #[cfg(unix)]
+            shared: !views.is_empty(),
+            #[cfg(unix)]
+            views,
         }
+    }
+
+    /// Take the read access for other threads: [`VIEWS`] of them, or none when
+    /// the replica is not shared or they were taken before.
+    #[cfg(unix)]
+    pub(super) fn views(&mut self) -> Vec<BoardView> {
+        std::mem::take(&mut self.views)
+    }
+
+    /// The proof other threads read under, as of `now_ms`.
+    #[cfg(unix)]
+    pub(super) fn standing(&self, now_ms: u64) -> Standing {
+        let fresh = self.applier.freshness(now_ms);
+        Standing {
+            proven: self
+                .proven(now_ms, u64::MAX)
+                .map(|(_, bound)| now_ms.saturating_sub(bound))
+                .map_err(|e| e.message),
+            source_tx: fresh.source_tx,
+            last_frame: fresh.last_frame_age_ms.map(|a| now_ms.saturating_sub(a)),
+        }
+    }
+
+    /// Pages in the shared replica's write-ahead log and in the replica. With
+    /// `reset`, which is for when nobody reads, the log is also emptied: it is
+    /// memory, and SQLite only ever reuses it. Never waits for anything.
+    #[cfg(unix)]
+    pub(super) fn log_pages(&self, reset: bool) -> Option<(u64, u64)> {
+        if !self.shared {
+            return None;
+        }
+        // An image copy is using the connection: another time.
+        let db = self.image.0.try_lock().ok()?;
+        db.busy_timeout(std::time::Duration::ZERO).ok()?;
+        let mode = if reset { "TRUNCATE" } else { "PASSIVE" };
+        let log: i64 = db
+            .query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| r.get(1))
+            .ok()?;
+        let pages: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0)).ok()?;
+        Some((u64::try_from(log).ok()?, u64::try_from(pages).ok()?))
     }
 
     /// Feed an unchanged transport frame to the ONE shared applier.
@@ -576,7 +748,8 @@ impl StreamBoard {
         )
     }
 
-    fn progress(&self, now_ms: u64, max_ms: u64) -> Result<(AppliedProgress, u64)> {
+    /// The applier's cursor and the staleness bound, when a read may be served.
+    fn proven(&self, now_ms: u64, max_ms: u64) -> Result<(&quipu::applier::Progress, u64)> {
         if self.returned {
             return Err(SdError::refused(
                 "the board source moved and is back, but it ended this replica's log: restart the \
@@ -599,6 +772,14 @@ impl StreamBoard {
         {
             return Err(SdError::refused("replica source or epoch changed"));
         }
+        let bound = fresh
+            .staleness_bound_ms
+            .ok_or_else(|| SdError::refused("replica proof missing"))?;
+        Ok((p, bound))
+    }
+
+    fn progress(&self, now_ms: u64, max_ms: u64) -> Result<(AppliedProgress, u64)> {
+        let (p, bound) = self.proven(now_ms, max_ms)?;
         self.backend.sync_read_memo()?;
         let local_tx = u64::try_from(self.backend.store().transaction_head()?)
             .map_err(|_| SdError::refused("invalid local replica cursor"))?;
@@ -616,11 +797,9 @@ impl StreamBoard {
                 local_tx,
                 graphs: self.manifest.scope.iter().cloned().collect::<BTreeSet<_>>(),
                 complete: true,
-                heartbeat_age_ms: fresh.last_frame_age_ms,
+                heartbeat_age_ms: self.applier.freshness(now_ms).last_frame_age_ms,
             },
-            fresh
-                .staleness_bound_ms
-                .ok_or_else(|| SdError::refused("replica proof missing"))?,
+            bound,
         ))
     }
 
@@ -634,11 +813,7 @@ impl StreamBoard {
     #[cfg(unix)]
     pub(super) fn debug_phases(&mut self, enabled: bool) {
         self.debug_phases = enabled;
-        self.backend.set_read_observer(Some(if enabled {
-            super::read_stream::debug_phases::observe
-        } else {
-            super::list_spans::observe_backend
-        }));
+        self.backend.set_read_observer(Some(observer(enabled)));
     }
 
     /// Render an existing CLI read against this applier's committed local cut.
@@ -695,6 +870,31 @@ impl StreamBoard {
 /// enough that no step needs much memory.
 const COPY_PAGES: std::os::raw::c_int = 1024;
 
+/// A replica database: the applier's store, the connection that copies images,
+/// and a pair of read-only connections for each other thread that reads it.
+struct Replica {
+    store: Store,
+    image: rusqlite::Connection,
+    readers: Vec<(Store, rusqlite::Connection)>,
+}
+
+/// A new replica database at `place`. Without room for a shared one it is the
+/// process's own memory, and only the thread that owns the board reads it.
+fn replica_db(place: Place, image: Option<&Path>) -> Result<Replica> {
+    match place {
+        #[cfg(unix)]
+        Place::Shared { need } => match view::open(image, need) {
+            Some(db) => Ok(Replica {
+                store: db.store,
+                image: db.image,
+                readers: db.readers,
+            }),
+            None => memory_db(image),
+        },
+        Place::Memory => memory_db(image),
+    }
+}
+
 /// A new replica database: an in-memory store with a second connection to
 /// the same database for image copies. With `image`, the database is filled
 /// from that file before the store opens it, so the store initializes the
@@ -703,7 +903,7 @@ const COPY_PAGES: std::os::raw::c_int = 1024;
 /// The database is a named in-memory database with a shared cache, unique to
 /// this process and call. It holds no file and lives as long as either
 /// connection; unlike a `memdb` image, its pages are allocated one by one.
-fn replica_db(image: Option<&Path>) -> Result<(Store, rusqlite::Connection)> {
+fn memory_db(image: Option<&Path>) -> Result<Replica> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let uri = format!(
@@ -727,12 +927,16 @@ fn replica_db(image: Option<&Path>) -> Result<(Store, rusqlite::Connection)> {
         copy(&source, &mut copies)?;
     }
     let store = Store::open(&uri)?;
-    Ok((store, copies))
+    Ok(Replica {
+        store,
+        image: copies,
+        readers: vec![],
+    })
 }
 
 /// A replica that is an image file opened in place, with a second connection
 /// to the same file.
-fn file_db(path: &Path) -> Result<(Store, rusqlite::Connection)> {
+fn file_db(path: &Path) -> Result<Replica> {
     let name = path
         .to_str()
         .ok_or_else(|| SdError::refused("replica snapshot path is not UTF-8"))?;
@@ -744,7 +948,11 @@ fn file_db(path: &Path) -> Result<(Store, rusqlite::Connection)> {
     // Refuse what is not a database before the store would initialize it.
     image_kind(&copies)?;
     let store = Store::open(name)?;
-    Ok((store, copies))
+    Ok(Replica {
+        store,
+        image: copies,
+        readers: vec![],
+    })
 }
 
 /// The source kind an image was written for.
@@ -775,6 +983,18 @@ fn copy(from: &rusqlite::Connection, to: &mut rusqlite::Connection) -> Result<()
     rusqlite::backup::Backup::new(from, to)
         .and_then(|b| b.run_to_completion(COPY_PAGES, std::time::Duration::ZERO, None))
         .map_err(image_error)
+}
+
+/// Leave a copied image in the rollback journal format every image has, so any
+/// reader version opens it read-only. A copy of a shared replica says WAL.
+fn plain_journal(image: &rusqlite::Connection) -> Result<()> {
+    let mode: String = image
+        .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+        .map_err(image_error)?;
+    if mode != "delete" {
+        return Err(SdError::refused("replica image journal not closed"));
+    }
+    Ok(())
 }
 
 /// The same failure a store error is (`quipu: sqlite error: ...`).
@@ -818,10 +1038,20 @@ impl ImageSource {
         path: &Path,
         mut before_step: impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        use rusqlite::backup::{Backup, StepResult};
         let mut file = Self::destination(path)?;
         let source = self.connection()?;
-        let backup = Backup::new(&source, &mut file).map_err(image_error)?;
+        Self::copy_steps(&source, &mut file, &mut before_step)?;
+        plain_journal(&file)
+    }
+
+    #[cfg(unix)]
+    fn copy_steps(
+        source: &rusqlite::Connection,
+        file: &mut rusqlite::Connection,
+        mut before_step: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        use rusqlite::backup::{Backup, StepResult};
+        let backup = Backup::new(source, file).map_err(image_error)?;
         let mut budget = None;
         let mut busy = 0;
         let mut copied = 0;

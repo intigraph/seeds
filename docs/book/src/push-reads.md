@@ -970,6 +970,35 @@ markers or extra wire fields. Existing backend observations and coarse logs
 continue as before. Diagnostic lines contain only fixed field names, numbers and
 booleans; no query text, item values, source bindings or credentials are logged.
 
+## What the reader keeps between two reads
+
+The reader keeps what it has read from the replica: the facts of single items,
+the results of queries, and one index of types, statuses, labels and `blocks`
+edges. It never keeps a finished answer. Deferral dates, gates, filters and the
+order are worked out again for every read.
+
+A commit does not throw this away. The next read asks the replica's change feed
+which items the commits since then touched, and reads only those again. What an
+item contributes to the index follows from its own facts, so the result is the
+one a new scan would give. Whether an item is blocked depends on other items, so
+that is joined anew after every commit. Query results are dropped.
+
+The reader starts over with a scan of the whole board
+
+- at its first `ready`,
+- after more than 256 transactions or 4,096 changed facts between two reads,
+- when a commit brings a kind of fact that the board did not have before,
+- whenever it cannot tell exactly what changed.
+
+After a commit it keeps the facts of at most 16,384 items; above that it drops
+them and reads them again when they are needed. Nothing of this changes the
+freshness limit: a read that has no proof in time is refused, as before.
+
+`cargo test --release --lib ready_cost -- --ignored --nocapture` prints where the
+time of a `ready` goes on a made-up board, with and without what was kept.
+`READY_DIVIDE=4` makes the board a quarter of its full size. The full size needs
+about 4 GB of memory.
+
 ## Measure an unlimited ready read across writes
 
 Run the offline census against a temporary board from the repository root.

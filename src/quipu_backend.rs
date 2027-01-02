@@ -180,12 +180,18 @@ impl QuipuBackend {
         self.memo = (on && !self.writable).then(Default::default);
     }
 
-    /// Start a read: keep the memo only if the store is still at the
-    /// transaction head it was filled at.
+    /// Start a read: bring the memo to the store's transaction head. Commits
+    /// since it was filled take out what they touched; if that cannot be told
+    /// exactly, the memo starts empty.
     pub fn sync_read_memo(&self) -> Result<()> {
         if let Some(memo) = &self.memo {
             let head = self.store.transaction_head()?;
-            memo.lock().unwrap_or_else(|e| e.into_inner()).at(head);
+            let mut memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+            // A failed carry is no failed read: the read starts cold, and asks
+            // the store itself.
+            if !matches!(self.carry_memo(&mut memo, head), Ok(true)) {
+                memo.at(head);
+            }
         }
         Ok(())
     }

@@ -15,7 +15,9 @@
 //! When the replica's write-ahead log gets too large, the lanes stop reading for
 //! a moment so that it can be emptied (`turns.rs`). A read takes its proof before
 //! that wait, and its state after: the wait counts as part of the answer.
-use super::super::stream_projection::{BoardView, Standing};
+//!
+//! What fails ends the reader, and [`Lanes::tend`] is where it finds out.
+use super::super::stream_projection::{BoardView, Log, Standing};
 use super::*;
 use crate::{projection::AppliedProgress, quipu_backend::QuipuBackend};
 use std::{
@@ -151,7 +153,7 @@ impl Lanes {
                 voids: 0,
             }),
             changed: Condvar::new(),
-            turns: turns::Turns::new(),
+            turns: turns::Turns::default(),
             ending: AtomicBool::new(false),
         });
         let mut lanes = Vec::new();
@@ -168,19 +170,19 @@ impl Lanes {
                 refusals: refusals.clone(),
                 stats: stats.clone(),
             };
-            let worker =
-                io(thread::Builder::new()
-                    .name(format!("render-{name}"))
-                    .spawn(move || {
-                        let mut worker = worker;
-                        while let Ok(job) = work.recv() {
-                            if worker.shared.ending.load(Ordering::Acquire) {
-                                worker.turn_away(job);
-                            } else {
-                                worker.answer(job);
-                            }
+            let worker = thread::Builder::new()
+                .name(format!("render-{name}"))
+                .spawn(move || {
+                    let mut worker = worker;
+                    while let Ok(job) = work.recv() {
+                        if worker.shared.ending.load(Ordering::Acquire) {
+                            worker.turn_away(job);
+                        } else {
+                            worker.answer(job);
                         }
-                    }))?;
+                    }
+                })
+                .map_err(|e| unknown(&format!("a render thread did not start: {e}")))?;
             lanes.push(Lane {
                 jobs: Some(jobs),
                 worker: Some(worker),
@@ -232,48 +234,41 @@ impl Lanes {
         self.shared.changed.notify_all();
     }
 
-    /// Hand a read to its lane. A full lane refuses it at once.
-    pub(super) fn give(
-        &self,
-        job: Job,
-        now: u64,
-        refusals: &Mutex<refusals::Refusals>,
-    ) -> Result<()> {
+    /// Hand a read to its lane. A full lane refuses it at once, and so does one
+    /// whose thread died: the next [`Self::tend`] finds that.
+    pub(super) fn give(&self, job: Job, now: u64, refusals: &Mutex<refusals::Refusals>) {
         let lane = &self.lanes[lane_of(&job.request.command)];
-        let stopped = || unknown("render thread stopped");
-        match lane.jobs.as_ref().ok_or_else(stopped)?.try_send(job) {
-            Ok(()) => Ok(()),
-            Err(mpsc::TrySendError::Full(job)) => {
-                let message = format!("{MAX_WAITING} reads wait in front of this one");
-                let reason = held(refusals).report(now, &message);
-                refuse(job.stream, &job.request, reason);
-                Ok(())
+        let (job, message) = match lane.jobs.as_ref().map(|jobs| jobs.try_send(job)) {
+            Some(Err(mpsc::TrySendError::Full(job))) => (
+                job,
+                format!("{MAX_WAITING} reads wait in front of this one"),
+            ),
+            Some(Err(mpsc::TrySendError::Disconnected(job))) => {
+                (job, "the replica's render thread stopped".into())
             }
-            Err(mpsc::TrySendError::Disconnected(_)) => Err(stopped()),
-        }
+            Some(Ok(())) | None => return,
+        };
+        let reason = held(refusals).report(now, &message);
+        refuse(job.stream, &job.request, reason);
     }
 
-    /// Refuse to go on without a lane: its reads would wait for nothing. The
-    /// reader ends, as it does when its own loop fails.
-    pub(super) fn check(&self) -> Result<()> {
+    /// Once per pass: empty the log if it is large, and find what must end the
+    /// reader. A lane without its thread would leave its reads waiting for nothing.
+    pub(super) fn tend(&self, log: &Log) -> Result<()> {
         if self
             .lanes
             .iter()
             .any(|l| l.worker.as_ref().is_none_or(|w| w.is_finished()))
         {
-            return Err(unknown("render thread stopped"));
+            return Err(SdError::refused("the replica's render thread stopped"));
         }
-        Ok(())
+        self.shared.turns.tend(log)
     }
 
-    /// Bring the lanes closer to a moment without a read, and run `empty` at that
-    /// moment. Once per pass while the log is too large.
-    pub(super) fn shorten_log(&self, empty: impl FnOnce() -> bool) -> bool {
-        self.shared.turns.shorten(empty)
-    }
-
-    /// One line for each lane since the last report, then start again.
-    pub(super) fn report(&self) -> Vec<String> {
+    /// One line for each lane and one for the replica since the last report, then
+    /// start again.
+    pub(super) fn report(&self, log: &Log) -> Vec<String> {
+        let replica = self.shared.turns.report(log);
         LANES
             .iter()
             .zip(&self.lanes)
@@ -292,13 +287,15 @@ impl Lanes {
                     waits.last().unwrap_or(&0)
                 )
             })
+            .chain([replica])
             .collect()
     }
 }
 
 /// Ends every lane after the read it has, so that no answer comes from a
 /// reader that gave up its socket. The reads behind that one are refused at once
-/// and not rendered.
+/// and not rendered. A read that still runs after [`MAX_FRESH_MS`] is not waited
+/// for: its proof is too old by then, so nothing but a refusal can come from it.
 impl Drop for Lanes {
     fn drop(&mut self) {
         self.shared.ending.store(true, Ordering::Release);
@@ -306,9 +303,15 @@ impl Drop for Lanes {
         for lane in &mut self.lanes {
             lane.jobs = None;
         }
+        let (since, limit) = (Instant::now(), Duration::from_millis(MAX_FRESH_MS));
         for lane in &mut self.lanes {
             if let Some(worker) = lane.worker.take() {
-                let _ = worker.join();
+                while !worker.is_finished() && since.elapsed() <= limit {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                if worker.is_finished() {
+                    let _ = worker.join();
+                }
             }
         }
     }
@@ -424,19 +427,6 @@ impl Board for LaneBoard<'_> {
         typed: Option<(BTreeSet<String>, u64)>,
         render: impl FnOnce(&QuipuBackend, u64) -> Result<T>,
     ) -> Result<(T, AppliedProgress, u64)> {
-        let shared = self.shared;
-        // `now` is from before this wait, so the caller counts the wait as part
-        // of the render: it is charged to the freshness limit of this read.
-        let (_turn, waited) = shared.turns.enter(self.lane);
-        if waited.is_some() {
-            self.log_wait = waited;
-            // A proof that came meanwhile is as good: the state is opened after
-            // it. One that was withdrawn meanwhile counts no more.
-            let latest = held(&shared.posted);
-            if latest.standing.proven.is_ok() || latest.voids != self.posted.voids {
-                self.posted = latest.clone();
-            }
-        }
         let sent = self
             .posted
             .standing
@@ -447,7 +437,17 @@ impl Board for LaneBoard<'_> {
         if max_ms == 0 || bound > max_ms {
             return Err(SdError::refused("replica bounded freshness is UNKNOWN"));
         }
-        let (value, progress) = self.view.read(typed, render)?;
+        // `now` is from before this wait, so the caller counts the wait as part
+        // of the render: it is charged to the freshness limit of this read.
+        let (_turn, waited) = self.shared.turns.enter(self.lane);
+        self.log_wait = waited;
+        let read = self.view.read(typed, render);
+        if let Some(e) = read.as_ref().err().filter(|_| self.view.lost()) {
+            self.shared
+                .turns
+                .lost(format!("a read of the replica failed: {}", e.message));
+        }
+        let (value, progress) = read?;
         Ok((value, progress, bound))
     }
     fn phases(&mut self, enabled: bool) {

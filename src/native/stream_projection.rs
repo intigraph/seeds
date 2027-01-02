@@ -20,12 +20,10 @@ use std::path::Path;
 
 #[cfg(unix)]
 mod view;
-#[cfg(all(target_os = "linux", test))]
-pub(in crate::native) use view::bench_log;
 #[cfg(all(unix, test))]
-pub(in crate::native) use view::{bench, shared_replicas};
+pub(in crate::native) use view::{bench, bench_log, shared_replicas};
 #[cfg(unix)]
-pub(in crate::native) use view::{BoardView, VIEWS};
+pub(in crate::native) use view::{BoardView, Log, VIEWS};
 
 /// Which log a replica follows, and so which cursor its stream request sends.
 /// The operator's packet states it; no response is ever taken as evidence of it.
@@ -124,8 +122,8 @@ pub struct StreamBoard {
     witness: rusqlite::Connection,
     /// The source transaction of the last commit the witness saw.
     committed: Option<i64>,
-    /// A write failed, and this replica is not used again ([`Self::whole`]).
-    broken: bool,
+    /// Why this replica is not used again, if a write failed ([`Self::whole`]).
+    broken: Option<String>,
     applier: Applier,
     manifest: Manifest,
     bootstrapped: bool,
@@ -226,7 +224,7 @@ impl StreamBoard {
         let building = self
             .building
             .take()
-            .filter(|_| self.bootstrapped && !self.broken)
+            .filter(|_| self.bootstrapped && self.broken.is_none())
             .ok_or_else(|| SdError::refused("replica bootstrap is incomplete"))?;
         let (kind, manifest) = (self.kind, self.manifest.clone());
         // Closes every connection of the builder.
@@ -407,9 +405,7 @@ impl StreamBoard {
         if !self.bootstrapped {
             return Err(SdError::refused("replica bootstrap is incomplete"));
         }
-        if self.broken {
-            return Err(SdError::refused(BROKEN));
-        }
+        self.unbroken()?;
         Ok(self.image.clone())
     }
 
@@ -420,8 +416,12 @@ impl StreamBoard {
     }
 
     /// Why this replica answers nothing any more, if a write to it failed.
-    pub fn broken(&self) -> Option<&'static str> {
-        self.broken.then_some(BROKEN)
+    pub fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
+    }
+
+    fn unbroken(&self) -> Result<()> {
+        self.broken().map_or(Ok(()), |e| Err(SdError::refused(e)))
     }
 
     /// Whether the replica is whole after a frame, with every write committed.
@@ -588,7 +588,7 @@ impl StreamBoard {
             witness,
             bootstrapped: committed.is_some(),
             committed,
-            broken: false,
+            broken: None,
             applier,
             manifest,
             kind,
@@ -637,9 +637,7 @@ impl StreamBoard {
     /// Legacy unsigned change pages are deliberately not an input here.
     /// After a write that failed, every frame is refused ([`Self::broken`]).
     pub fn apply_frame(&mut self, event: &str, data: &str, now_ms: u64) -> Result<Outcome> {
-        if self.broken {
-            return Err(SdError::refused(BROKEN));
-        }
+        self.unbroken()?;
         if data.len() > quipu::feed_parts::MAX_FRAME_BYTES {
             self.applier.end_session();
             return Err(SdError::refused(
@@ -675,12 +673,12 @@ impl StreamBoard {
             .backend
             .apply_replica_frame(&mut self.applier, event, data, now_ms);
         if !self.whole(&applied) {
-            self.broken = true;
             self.applier.end_session();
-            return Err(SdError::refused(match applied {
+            self.broken = Some(match &applied {
                 Err(e) => format!("{BROKEN} ({e})"),
                 Ok(_) => BROKEN.into(),
-            }));
+            });
+            self.unbroken()?;
         }
         let outcome = match applied {
             Ok(o) => o,
@@ -770,9 +768,7 @@ impl StreamBoard {
         if !self.bootstrapped {
             return Err(SdError::refused("replica bootstrap is incomplete"));
         }
-        if self.broken {
-            return Err(SdError::refused(BROKEN));
-        }
+        self.unbroken()?;
         let applied = self.applier.progress().map_or(0, |p| p.source_tx);
         Ok(quipu::replicate_source::StreamRequest {
             graphs: self.manifest.scope.clone(),
@@ -813,7 +809,7 @@ impl StreamBoard {
     /// The current staleness bound (ms since the latest answered challenge was
     /// sent), or None while freshness is UNKNOWN.
     pub(crate) fn staleness_bound(&self, now_ms: u64) -> Option<u64> {
-        if !self.bootstrapped || self.moved.is_some() || self.broken {
+        if !self.bootstrapped || self.moved.is_some() || self.broken.is_some() {
             return None;
         }
         self.applier.freshness(now_ms).staleness_bound_ms
@@ -834,7 +830,7 @@ impl StreamBoard {
             .store()
             .transaction_head()
             .ok()
-            .filter(|_| !self.broken)
+            .filter(|_| self.broken.is_none())
             .map_or("UNKNOWN".to_owned(), |t| t.to_string());
         format!(
             "staleness bound {}, last frame {} ago, source tx {source_tx}, local tx {local_tx}",
@@ -845,9 +841,7 @@ impl StreamBoard {
 
     /// The applier's cursor and the staleness bound, when a read may be served.
     fn proven(&self, now_ms: u64, max_ms: u64) -> Result<(&quipu::applier::Progress, u64)> {
-        if self.broken {
-            return Err(SdError::refused(BROKEN));
-        }
+        self.unbroken()?;
         if self.returned {
             return Err(SdError::refused(
                 "the board source moved and is back, but it ended this replica's log: restart the \
@@ -1105,11 +1099,18 @@ fn image_kind(db: &rusqlite::Connection) -> Result<SourceKind> {
     }
 }
 
-/// Copy one whole database into another, a bounded number of pages per step.
+/// Copy one whole database into another, a bounded number of pages per step. A
+/// source that stays locked past its connection's own wait is an error.
 fn copy(from: &rusqlite::Connection, to: &mut rusqlite::Connection) -> Result<()> {
-    rusqlite::backup::Backup::new(from, to)
-        .and_then(|b| b.run_to_completion(COPY_PAGES, std::time::Duration::ZERO, None))
-        .map_err(image_error)
+    use rusqlite::backup::{Backup, StepResult};
+    let backup = Backup::new(from, to).map_err(image_error)?;
+    loop {
+        match backup.step(COPY_PAGES).map_err(image_error)? {
+            StepResult::Done => return Ok(()),
+            StepResult::More => {}
+            _ => return Err(SdError::refused("snapshot source busy")),
+        }
+    }
 }
 
 /// Leave a copied image in the rollback journal format every image has, so any

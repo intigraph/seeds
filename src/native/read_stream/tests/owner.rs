@@ -460,7 +460,6 @@ impl World {
             serve(&cfg, &c, RECHECK_MS, None, || {
                 stopped.load(Ordering::Acquire)
             })
-            .unwrap();
         });
         Reader {
             stop,
@@ -549,14 +548,14 @@ impl World {
 
 struct Reader {
     stop: Arc<AtomicBool>,
-    running: thread::JoinHandle<()>,
+    running: thread::JoinHandle<Result<()>>,
     socket: PathBuf,
 }
 impl Reader {
     /// Stop the reader and retire its socket, as its operator does.
     fn stop(self) {
         self.stop.store(true, Ordering::Release);
-        self.running.join().unwrap();
+        self.running.join().unwrap().unwrap();
         fs::remove_file(self.socket).unwrap();
     }
 }

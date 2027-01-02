@@ -3,7 +3,7 @@
 use super::{
     cli::{Cli, Command},
     config::{Location, Resolved},
-    stream_projection::{Moved, SourceKind, StreamBoard},
+    stream_projection::{Log, Moved, SourceKind, StreamBoard},
     Outcome,
 };
 use crate::{
@@ -1656,7 +1656,6 @@ fn serve(
             "no room for a shared in-memory replica: one thread applies frames and renders reads"
         }
     );
-    let mut log = LogUse::default();
     let refresher = remote.clone();
     let follower = snapshot::Follower::new(
         c.clone(),
@@ -1674,9 +1673,6 @@ fn serve(
     let mut pauses = pauses::Pauses::new(Instant::now());
     while !stopped() {
         let (now, changed) = clock.sample();
-        if let Some(lanes) = &mut lanes {
-            lanes.check()?;
-        }
         if changed {
             board.clock_discontinuity();
             live.clock_jump();
@@ -1701,21 +1697,14 @@ fn serve(
         if let Some(stream) = incoming.as_ref() {
             for _ in 0..64 {
                 // No transaction goes into a log that is full: it waits with the
-                // stream until the log is emptied. The reads that keep the log
-                // are refused when what they have is too old.
-                if log.full(&board, now) {
+                // stream until the log is emptied. Reads are refused when what
+                // they have is too old.
+                if board.log().is_some_and(Log::full) {
                     break;
                 }
                 match stream.try_recv() {
                     Ok(Ok((event, data, received))) => {
-                        let outcome = board.apply_frame(&event, &data, now);
-                        if let Err(e) = outcome.as_ref().map_err(|e| &e.message) {
-                            // Said here with its cause, which no client is told.
-                            if board.broken().is_some() {
-                                eprintln!("sd read-stream: {}", refusal_reason(e));
-                            }
-                        }
-                        if let Ok(outcome) = outcome {
+                        if let Ok(outcome) = board.apply_frame(&event, &data, now) {
                             if let Some(path) = c.snapshot.as_ref().filter(|_| waiting.is_none()) {
                                 if snapshot::ends_lineage(&outcome) && board.lineage_ended() {
                                     refresh.end_lineage(path);
@@ -1802,14 +1791,18 @@ fn serve(
             let proof = noted().freshness.latest();
             lanes.post(&board, &clock, now, live.connected(), proof);
         }
-        // A write to the replica failed. The lanes know it, so what they still
-        // have is refused, and so is what waits here. Then the reader ends, as
-        // with a render thread that died: a start builds the replica again.
-        if let Some(why) = board.broken() {
+        // The one end for whatever fails in the replica, its log or a render
+        // thread: what waits here is refused, what the lanes have is too, and the
+        // caller logs the cause. A start builds the replica again.
+        let failed = board.broken().map(str::to_owned).or_else(|| {
+            let tended = lanes.as_ref()?.tend(board.log()?);
+            tended.err().map(|e| e.message)
+        });
+        if let Some(why) = failed {
             for ((stream, request), _, _) in parked.reads.drain(..) {
-                lanes::refuse(stream, &request, noted().report(now, why));
+                lanes::refuse(stream, &request, noted().report(now, &why));
             }
-            return Err(unknown(why));
+            return Err(unknown(&why));
         }
         // Parked reads are re-checked when the replica moves (a frame applied,
         // which is how a proof arrives), when the stream drops, or when one
@@ -1844,7 +1837,7 @@ fn serve(
                         since,
                         parked: true,
                     };
-                    lanes.give(job, now, &refusals)?;
+                    lanes.give(job, now, &refusals);
                     continue;
                 }
                 let waited = now.saturating_sub(since);
@@ -1877,11 +1870,6 @@ fn serve(
         if let Some(path) = c.snapshot.as_ref().filter(|_| waiting.is_none()) {
             snapshot::refresh_if_due(&board, path, &mut refresh, now);
         }
-        if let Some(lanes) = &lanes {
-            if let Some(replica) = board.log().filter(|l| l.large()) {
-                log.emptied += u64::from(lanes.shorten_log(|| replica.empty()));
-            }
-        }
         if now.saturating_sub(stats_at) >= STATS_EVERY_MS {
             stats_at = now;
             eprintln!("sd read-stream: {}", noted().counters());
@@ -1899,10 +1887,11 @@ fn serve(
             for line in pauses.report() {
                 eprintln!("{line}");
             }
-            for line in lanes.iter().flat_map(lanes::Lanes::report) {
-                eprintln!("{line}");
-            }
-            if let Some(line) = log.report(&board) {
+            for line in lanes
+                .iter()
+                .zip(board.log())
+                .flat_map(|(l, log)| l.report(log))
+            {
                 eprintln!("{line}");
             }
         }
@@ -2012,7 +2001,7 @@ fn serve(
                                 since: accepted,
                                 parked: false,
                             };
-                            lanes.give(job, accepted, &refusals)?;
+                            lanes.give(job, accepted, &refusals);
                         } else {
                             pauses.answering(|| {
                                 answer(
@@ -2040,59 +2029,6 @@ fn serve(
     drop(lanes);
     drop(owned);
     Ok(())
-}
-
-/// What the shared replica's write-ahead log took since the last report.
-#[derive(Default)]
-struct LogUse {
-    most: u64,
-    emptied: u64,
-    /// Since when the applier waits for the log to be emptied.
-    full: Option<u64>,
-    max_full_ms: u64,
-}
-
-impl LogUse {
-    /// Whether the next transaction has to wait. Asked before every frame.
-    fn full(&mut self, board: &StreamBoard, now: u64) -> bool {
-        let Some(log) = board.log() else {
-            return false;
-        };
-        self.most = self.most.max(log.bytes());
-        if log.full() {
-            if self.full.is_none() {
-                self.full = Some(now);
-                eprintln!(
-                    "sd read-stream: a read keeps the replica's log full; the applier waits for it"
-                );
-            }
-        } else if let Some(since) = self.full.take() {
-            let ms = now.saturating_sub(since);
-            self.max_full_ms = self.max_full_ms.max(ms);
-            eprintln!("sd read-stream: the replica's log is empty again after {ms} ms");
-        }
-        self.full.is_some()
-    }
-
-    fn report(&mut self, board: &StreamBoard) -> Option<String> {
-        let log = board.log()?;
-        let used = std::mem::replace(
-            self,
-            Self {
-                full: self.full,
-                ..Self::default()
-            },
-        );
-        Some(format!(
-            "sd read-stream: shared_replica pages={} log_bytes={} max_log_bytes={} \
-             log_emptied={} max_applier_wait_ms={}",
-            log.pages().map_or_else(|| "?".into(), |p| p.to_string()),
-            log.bytes(),
-            used.most.max(log.bytes()),
-            used.emptied,
-            used.max_full_ms
-        ))
-    }
 }
 
 /// How often the reader logs its challenge counters (challenges/h metric)

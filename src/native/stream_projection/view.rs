@@ -14,10 +14,12 @@ use super::{copy, image_error, AppliedProgress, QuipuBackend, Result, SdError, S
 use quipu::Store;
 use rusqlite::{Connection, OpenFlags};
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     fs,
     os::{fd::AsRawFd, unix::fs::DirBuilderExt, unix::fs::MetadataExt},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// Views opened with a shared replica, one for each thread that renders.
@@ -44,6 +46,10 @@ pub(super) struct SharedDb {
 /// passes that mark.
 const LOG_ROOM: u64 = 128 << 20;
 
+/// See [`Log::patience`]. Far longer than any read whose answer still counts, and
+/// than a slow one on a busy host: to end the reader costs more than to wait.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 /// The write-ahead log of a shared replica. It is memory too, and SQLite uses it
 /// again from its start only when no read needs it, and never makes it smaller.
 pub(in crate::native) struct Log {
@@ -52,43 +58,69 @@ pub(in crate::native) struct Log {
     /// The log itself, which has no name any more.
     file: fs::File,
     room: u64,
+    /// The longest that it may stay full, and that one read may use it.
+    pub patience: Duration,
 }
 
 impl Log {
-    fn open(db: Connection, path: &Path) -> Result<Self> {
+    /// The log beside the replica at `path`, which `db` has open.
+    pub(in crate::native) fn open(db: Connection, path: &Path) -> Result<Self> {
         // The log's index has the locks, so closing this file releases none.
         let mut name = path.as_os_str().to_owned();
         name.push("-wal");
         let file = fs::File::open(name)
             .map_err(|_| SdError::refused("the replica's write-ahead log does not open"))?;
-        db.busy_timeout(std::time::Duration::ZERO)
-            .map_err(image_error)?;
-        let room = LOG_ROOM;
+        db.busy_timeout(Duration::ZERO).map_err(image_error)?;
+        let (room, patience) = (LOG_ROOM, PATIENCE);
         #[cfg(test)]
-        let room = tests::BENCH.with_borrow(|b| b.log).unwrap_or(room);
-        Ok(Self { db, file, room })
+        let (room, patience) = tests::BENCH
+            .with_borrow(|b| b.log)
+            .unwrap_or((room, patience));
+        Ok(Self {
+            db,
+            file,
+            room,
+            patience,
+        })
     }
-    /// The size of its file. One that cannot be read counts as too large.
-    pub fn bytes(&self) -> u64 {
-        self.file.metadata().map_or(u64::MAX, |m| m.len())
+    /// The size of its file.
+    pub fn bytes(&self) -> Result<u64> {
+        let meta = self.file.metadata().map_err(|e| {
+            SdError::refused(format!(
+                "the size of the replica's write-ahead log is UNKNOWN: {e}"
+            ))
+        })?;
+        Ok(meta.len())
     }
     /// It should be emptied.
-    pub fn large(&self) -> bool {
-        self.bytes() > self.room / 2
+    pub fn large(&self) -> Result<bool> {
+        Ok(self.bytes()? > self.room / 2)
     }
-    /// It must be emptied before the next transaction.
+    /// It must be emptied before the next transaction. So must one whose size is
+    /// not known.
     pub fn full(&self) -> bool {
-        self.bytes() > self.room / 4 * 3
+        !self.bytes().is_ok_and(|n| n <= self.room / 4 * 3)
     }
-    /// Write all of it into the replica and make its file empty, if no read uses
-    /// it. Never waits for anything.
-    pub fn empty(&self) -> bool {
-        let busy = self
+    /// Write all of it into the replica and make its file empty. Never waits:
+    /// false when something uses it. Everything else that keeps it from being
+    /// empty is an error, and trying again would not help.
+    pub fn empty(&self) -> Result<bool> {
+        let failed = |why: String| {
+            SdError::refused(format!(
+                "the replica's write-ahead log cannot be written back: {why}"
+            ))
+        };
+        let busy: i64 = self
             .db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                r.get::<_, i64>(0)
-            });
-        busy.is_ok_and(|busy| busy == 0) && self.bytes() == 0
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .map_err(|e| failed(e.to_string()))?;
+        if busy != 0 {
+            return Ok(false);
+        }
+        match self.bytes()? {
+            0 => Ok(true),
+            left => Err(failed(format!("{left} bytes are left"))),
+        }
     }
     /// Pages in the replica without its log.
     pub fn pages(&self) -> Option<u64> {
@@ -330,10 +362,11 @@ pub(in crate::native) fn bench(root: Option<&Path>, room: Option<u64>) {
     });
 }
 
-/// How much room the logs of this thread's shared replicas have (tests).
-#[cfg(all(test, target_os = "linux"))]
-pub(in crate::native) fn bench_log(room: u64) {
-    tests::BENCH.with_borrow_mut(|b| b.log = Some(room));
+/// How much room the logs of this thread's shared replicas have, and their
+/// [`Log::patience`] (tests).
+#[cfg(test)]
+pub(in crate::native) fn bench_log(room: u64, patience: Duration) {
+    tests::BENCH.with_borrow_mut(|b| b.log = Some((room, patience)));
 }
 
 fn connect(path: &Path, image: Option<&Path>) -> Result<SharedDb> {
@@ -388,6 +421,32 @@ pub(in crate::native) struct BoardView {
     cut: Connection,
     binding: SourceBinding,
     graphs: BTreeSet<String>,
+    /// The database failed a read: [`Self::lost`].
+    lost: Cell<bool>,
+}
+
+/// Whether a render failed because the database did, and not because of what it
+/// was asked. Busy counts: SQLite has waited its five seconds by then. Only the
+/// text is left of the error here, and SQLite has one fixed text for each.
+fn database_failed(e: &SdError) -> bool {
+    use rusqlite::ffi;
+    [
+        ffi::SQLITE_BUSY,
+        ffi::SQLITE_NOMEM,
+        ffi::SQLITE_IOERR,
+        ffi::SQLITE_CORRUPT,
+        ffi::SQLITE_FULL,
+        ffi::SQLITE_CANTOPEN,
+        ffi::SQLITE_PROTOCOL,
+        ffi::SQLITE_NOTADB,
+    ]
+    .into_iter()
+    .any(|code| {
+        // SAFETY: a constant C string for every code.
+        let text = unsafe { std::ffi::CStr::from_ptr(ffi::sqlite3_errstr(code)) };
+        e.message
+            .ends_with(&format!("sqlite error: {}", text.to_string_lossy()))
+    })
 }
 
 impl BoardView {
@@ -402,7 +461,14 @@ impl BoardView {
             cut,
             binding,
             graphs,
+            lost: Cell::new(false),
         }
+    }
+
+    /// Whether this view could not read the replica. It is not used again then,
+    /// because the next read would most likely find the same.
+    pub(in crate::native) fn lost(&self) -> bool {
+        self.lost.get()
     }
 
     pub(in crate::native) fn debug_phases(&mut self, enabled: bool) {
@@ -429,7 +495,7 @@ impl BoardView {
                     ))
                 },
             )
-            .map_err(|_| SdError::refused("replica progress is UNKNOWN"))?;
+            .map_err(|e| SdError::refused(format!("replica progress is UNKNOWN: {e}")))?;
         if store != self.binding.store_id || epoch != self.binding.log_epoch {
             return Err(SdError::refused("replica source or epoch changed"));
         }
@@ -451,6 +517,9 @@ impl BoardView {
         self.backend.set_typed_directive(typed);
         let result = self.pinned(render);
         self.backend.set_typed_directive(None);
+        if result.as_ref().is_err_and(database_failed) {
+            self.lost.set(true);
+        }
         result
     }
 
@@ -458,9 +527,14 @@ impl BoardView {
         &self,
         render: impl FnOnce(&QuipuBackend, u64) -> Result<T>,
     ) -> Result<(T, AppliedProgress)> {
+        // The view's own statements never fail on a replica that is whole.
+        let own = |e: SdError| {
+            self.lost.set(true);
+            e
+        };
         let mut render = Some(render);
         for _ in 0..PIN_TRIES {
-            let (head, source_tx) = self.cut()?;
+            let (head, source_tx) = self.cut().map_err(own)?;
             let read = self.backend.store().query_snapshot(|held| {
                 // A commit came in between: neither state is the other's.
                 if held != head {
@@ -486,8 +560,8 @@ impl BoardView {
                         },
                     ))
                 })())
-            })?;
-            if let Some(read) = read {
+            });
+            if let Some(read) = read.map_err(|e| own(e.into()))? {
                 return read;
             }
         }
@@ -505,7 +579,7 @@ mod tests {
     pub(super) struct Bench {
         pub root: Option<PathBuf>,
         pub room: Option<u64>,
-        pub log: Option<u64>,
+        pub log: Option<(u64, Duration)>,
     }
     thread_local! {
         pub(super) static BENCH: std::cell::RefCell<Bench> = const {

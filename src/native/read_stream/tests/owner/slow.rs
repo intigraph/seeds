@@ -442,7 +442,7 @@ fn a_clock_change_before_or_during_a_render_refuses_it() {
             park_ms: 0,
             parked: false,
         };
-        lanes.give(job, since, &refusals).unwrap();
+        lanes.give(job, since, &refusals);
         move || receive::<Answer>(&mut client, MAX_REPLY).unwrap()
     };
     lanes.post(&f.board, &clock, now, true, None);
@@ -484,18 +484,18 @@ fn a_shared_replica_writes_a_plain_image_and_empties_its_log() {
     assert_eq!(resumed.applied_source_tx(), f.board.applied_source_tx());
 
     let log = f.board.log().unwrap();
-    assert!(log.bytes() > 0 && log.pages().unwrap() > 0);
+    assert!(log.bytes().unwrap() > 0 && log.pages().unwrap() > 0);
     // A read in progress keeps its state, and the log with it.
     let (title, _) = views[0]
         .read(None, |b, _| {
             f.title("later");
-            assert!(!f.board.log().unwrap().empty());
+            assert!(!f.board.log().unwrap().empty().unwrap());
             Ok(b.snapshot(None)?.seeds[&f.id].title.clone())
         })
         .unwrap();
     assert_eq!(title, "in the log");
-    assert!(f.board.log().unwrap().empty());
-    assert_eq!(f.board.log().unwrap().bytes(), 0);
+    assert!(f.board.log().unwrap().empty().unwrap());
+    assert_eq!(f.board.log().unwrap().bytes().unwrap(), 0);
     let read = |view: &mut BoardView| {
         let id = f.id.clone();
         view.read(None, |b, _| Ok(b.snapshot(None)?.seeds[&id].title.clone()))

@@ -2,6 +2,7 @@
 //! the real serving loop, its socket and its signed stream. The size is that of
 //! the log's file, looked at from outside the reader.
 use super::super::super::super::stream_projection::{bench, bench_log};
+use super::broken::{alone, limit_files};
 use super::slow::{ask, got, sent, wait, Gate, LIST, READY};
 use super::*;
 use quipu::{
@@ -14,6 +15,18 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 /// log reaches it again and again.
 const ROOM: u64 = 16 << 20;
 
+/// A file of the replica that was made under `root`: it has no name any more, but
+/// this process still has it open.
+fn file(root: &Path, name: &str) -> fs::File {
+    let open = fs::read_dir("/proc/self/fd").unwrap().flatten().find(|fd| {
+        fs::read_link(fd.path()).is_ok_and(|to| {
+            let to = to.to_string_lossy();
+            Path::new(&*to).starts_with(root) && to.trim_end_matches(" (deleted)").ends_with(name)
+        })
+    });
+    fs::File::open(open.expect("a shared replica").path()).unwrap()
+}
+
 /// Looks at the size of one reader's log all the time.
 struct Watch {
     most: Arc<AtomicU64>,
@@ -21,19 +34,8 @@ struct Watch {
     looks: thread::JoinHandle<()>,
 }
 impl Watch {
-    /// The log of the replica that was made under `root`: its file has no name
-    /// any more, but this process still has it open.
     fn on(root: &Path) -> Self {
-        let log = fs::read_dir("/proc/self/fd")
-            .unwrap()
-            .flatten()
-            .find(|fd| {
-                fs::read_link(fd.path()).is_ok_and(|to| {
-                    to.starts_with(root) && to.to_string_lossy().contains("replica.db-wal")
-                })
-            })
-            .expect("a shared replica");
-        let log = fs::File::open(log.path()).unwrap();
+        let log = file(root, "replica.db-wal");
         let (most, done) = (
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicBool::new(false)),
@@ -70,12 +72,15 @@ struct Busy {
 
 impl Busy {
     fn new() -> Self {
+        Self::with(ROOM, Duration::from_secs(60))
+    }
+    fn with(room: u64, patience: Duration) -> Self {
         let root = tempfile::tempdir_in("/dev/shm").unwrap();
         let world = World::new();
         let place = root.path().to_owned();
         let reader = world.start_with(&world.legacy, move || {
             bench(Some(&place), None);
-            bench_log(ROOM);
+            bench_log(room, patience);
         });
         let c = Config::load(&world.legacy, &world.cfg).unwrap();
         world.answered(&world.legacy, "before");
@@ -317,4 +322,72 @@ fn a_read_held_open_for_long_neither_fills_the_log_nor_ends_the_reader() {
     eprintln!("{commits} commits, {answers} answers, log {held}, then {most} of {ROOM}");
     assert!(held > ROOM / 2 && most <= ROOM, "{held}, then {most} bytes");
     b.reader.stop();
+}
+
+/// The log cannot be written back, because the replica's file may not grow. No
+/// read runs, so nothing keeps the log busy: the reader ends at once and says why.
+/// Until then every answer is right.
+#[test]
+fn a_log_that_cannot_be_written_back_ends_the_reader() {
+    alone(module_path!(), "a_log_that_cannot_be_written_back_alone");
+}
+
+#[test]
+#[ignore = "limits the whole process; a_log_that_cannot_be_written_back_ends_the_reader runs it"]
+fn a_log_that_cannot_be_written_back_alone() {
+    let b = Busy::with(1 << 20, Duration::from_secs(60));
+    // The replica is larger than its log may get, so only the way back is closed.
+    let size = |name| file(b._root.path(), name).metadata().unwrap().len();
+    b.commit(8, 256 << 10);
+    wait("the log to be emptied", || {
+        size("replica.db") > 1 << 20 && size("replica.db-wal") == 0
+    });
+    limit_files(size("replica.db"));
+    b.commit(12, 64 << 10);
+    let started = Instant::now();
+    while !b.reader.running.is_finished() {
+        assert!(started.elapsed() < Duration::from_secs(20), "it goes on");
+        let asked = Instant::now();
+        if let Ok(reply) = b.world.list(&b.world.legacy) {
+            assert!(reply.stdout.contains("state "), "{}", reply.stdout);
+        }
+        assert!(asked.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(20));
+    }
+    let e = b.reader.running.join().unwrap().unwrap_err();
+    assert!(
+        e.message.contains("log cannot be written back"),
+        "{}",
+        e.message
+    );
+}
+
+/// A read that never ends. The other lane is answered meanwhile, and then the
+/// reader ends: it neither waits for that read nor answers it.
+#[test]
+fn a_read_that_never_ends_ends_the_reader() {
+    let patience = Duration::from_secs(3);
+    let b = Busy::with(ROOM, patience);
+    let gate = Gate::on(&b.c, "ready");
+    let stuck = sent(&b.c, &request_for(&b.c, &READY));
+    wait("the ready to start", || gate.entered() == 1);
+    let (started, behind) = (Instant::now(), sent(&b.c, &request_for(&b.c, &READY)));
+    while started.elapsed() < patience / 2 {
+        let asked = Instant::now();
+        b.right(&ask(&b.c, &LIST).unwrap(), asked);
+    }
+    wait("the reader to end", || b.reader.running.is_finished());
+    let took = started.elapsed();
+    let most = patience + Duration::from_millis(MAX_FRESH_MS + 2_000);
+    assert!(took >= patience / 2 && took < most, "{took:?}");
+    let e = b.reader.running.join().unwrap().unwrap_err();
+    assert!(
+        e.message.contains("did not end within 3 s"),
+        "{}",
+        e.message
+    );
+    gate.open();
+    for stream in [stuck, behind] {
+        assert!(got(stream).is_err(), "an answer that is too old");
+    }
 }

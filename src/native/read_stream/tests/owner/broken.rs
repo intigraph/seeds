@@ -25,6 +25,10 @@ struct Faults {
     pages: AtomicI64,
     /// The connection that applied a transaction last.
     writer: AtomicPtr<ffi::sqlite3>,
+    /// No connection that only reads can read the cursor.
+    blind: AtomicBool,
+    /// Every connection opened on a shared replica.
+    opened: Mutex<Vec<AtomicPtr<ffi::sqlite3>>>,
 }
 struct Watched {
     faults: Arc<Faults>,
@@ -42,6 +46,20 @@ unsafe extern "C" fn allow(
     _: *const c_char,
     _: *const c_char,
 ) -> c_int {
+    if action == ffi::SQLITE_READ {
+        // SAFETY: as below; the first string is the table here.
+        let hidden = unsafe {
+            let watched = &*watched.cast::<Watched>();
+            watched.faults.blind.load(Ordering::Acquire)
+                && CStr::from_ptr(operation) == c"replica_progress"
+                && ffi::sqlite3_db_readonly(watched.db, c"main".as_ptr()) == 1
+        };
+        return if hidden {
+            ffi::SQLITE_DENY
+        } else {
+            ffi::SQLITE_OK
+        };
+    }
     if action != ffi::SQLITE_SAVEPOINT {
         return ffi::SQLITE_OK;
     }
@@ -90,9 +108,20 @@ unsafe extern "C" fn opened(
         if shared && pages > 0 {
             limit_pages(db, pages);
         }
+        if shared {
+            faults.opened.lock().unwrap().push(AtomicPtr::new(db));
+        }
         let watched = Box::into_raw(Box::new(Watched { faults, db }));
         ffi::sqlite3_set_authorizer(db, Some(allow), watched.cast())
     }
+}
+
+/// Run one statement on a connection of the calling test's own board.
+fn run(db: *mut ffi::sqlite3, sql: &CStr) {
+    let none = std::ptr::null_mut();
+    // SAFETY: only this thread uses the board and so its connections.
+    let done = unsafe { ffi::sqlite3_exec(db, sql.as_ptr(), None, none, none.cast()) };
+    assert_eq!(done, ffi::SQLITE_OK);
 }
 
 /// SAFETY: `db` is open and only this thread uses it.
@@ -113,6 +142,16 @@ impl Faults {
             assert_eq!(ffi::sqlite3_auto_extension(Some(opened)), ffi::SQLITE_OK);
         });
         FAULTS.set(Some(self.clone()));
+    }
+    /// The image connection and the witness of the replica opened last. It
+    /// opens them before the log's own and two for each view.
+    fn helpers(&self) -> [*mut ffi::sqlite3; 2] {
+        let opened = self.opened.lock().unwrap();
+        let found = [7, 6].map(|back| opened[opened.len() - back].load(Ordering::Acquire));
+        // SAFETY: open connections of the calling test's own board.
+        let readonly = found.map(|db| unsafe { ffi::sqlite3_db_readonly(db, c"main".as_ptr()) });
+        assert_eq!(readonly, [0, 1]);
+        found
     }
     /// The applier's database cannot grow past the pages it has.
     fn full(&self, full: bool) {
@@ -214,7 +253,12 @@ impl Shared {
     /// Nothing is answered, nothing says it is fresh, and no cursor is past the
     /// last commit, `tx`.
     fn refused(&mut self, title: &str, tx: i64) {
-        let why = self.f.board.broken().expect("the replica is not whole");
+        let why = self
+            .f
+            .board
+            .broken()
+            .expect("the replica is not whole")
+            .to_owned();
         let board = &mut self.f.board;
         let e = board.read(self.now, MAX_FRESH_MS, |_, _| Ok(()));
         assert_eq!(e.unwrap_err().message, why);
@@ -301,14 +345,135 @@ fn an_ok_that_was_not_committed_is_found() {
     let tx = source_head(&s.f);
     // What a failed commit leaves behind, with nothing that reported it.
     let db = faults.writer.load(Ordering::Acquire);
-    let none = std::ptr::null_mut();
-    // SAFETY: the connection is of this thread's board.
-    let begun = unsafe { ffi::sqlite3_exec(db, c"BEGIN".as_ptr(), None, none, none.cast()) };
-    assert_eq!(begun, ffi::SQLITE_OK);
+    run(db, c"BEGIN");
     let outcomes = s.title("lost");
     let e = outcomes.into_iter().find_map(|o| o.err()).unwrap();
     assert!(e.message.contains("was not committed"), "{}", e.message);
     s.refused("kept", tx);
+}
+
+/// Another connection keeps the lock that the applier needs. It waits as long as
+/// SQLite does, and then a busy database is a failed write like any other.
+#[test]
+fn a_write_lock_that_is_never_free_refuses_everything_after_a_limited_wait() {
+    let faults = Arc::new(Faults::default());
+    let mut s = Shared::new(&faults);
+    assert!(s.title("kept").iter().all(|o| o.is_ok()));
+    let tx = source_head(&s.f);
+    let [image, _] = faults.helpers();
+    run(image, c"BEGIN IMMEDIATE");
+    let started = Instant::now();
+    let outcomes = s.title("lost");
+    let waited = started.elapsed();
+    let e = outcomes.into_iter().find_map(|o| o.err()).unwrap();
+    assert!(e.message.contains("database is locked"), "{}", e.message);
+    assert!(waited < Duration::from_secs(15), "{waited:?}");
+    run(image, c"ROLLBACK");
+    s.refused("kept", tx);
+}
+
+/// The commit is there, and the connection that must see it cannot look.
+#[test]
+fn a_witness_that_cannot_read_refuses_everything() {
+    unsafe extern "C" fn deny(
+        _: *mut c_void,
+        _: c_int,
+        _: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+    ) -> c_int {
+        ffi::SQLITE_DENY
+    }
+    let faults = Arc::new(Faults::default());
+    let mut s = Shared::new(&faults);
+    assert!(s.title("kept").iter().all(|o| o.is_ok()));
+    let tx = source_head(&s.f);
+    let [_, witness] = faults.helpers();
+    // SAFETY: the connection is of this thread's board.
+    unsafe { ffi::sqlite3_set_authorizer(witness, Some(deny), std::ptr::null_mut()) };
+    assert!(s.title("unseen").iter().any(|o| o.is_err()));
+    assert!(s.f.board.broken().is_some());
+    assert_eq!(s.f.board.applied_source_tx(), Some(tx));
+}
+
+/// A render thread that cannot read the replica: its read is refused with the
+/// cause, and the reader ends.
+#[test]
+fn a_reader_that_cannot_read_its_replica_ends() {
+    let world = World::new();
+    let faults = Arc::new(Faults::default());
+    let own = faults.clone();
+    let reader = world.start_with(&world.legacy, move || own.here());
+    let c = Config::load(&world.legacy, &world.cfg).unwrap();
+    world.answered(&world.legacy, "before");
+    faults.blind.store(true, Ordering::Release);
+    let e = ask(&c, &LIST).err().expect("an answer from nowhere");
+    assert!(e.contains("replica progress is UNKNOWN"), "{e}");
+    wait("the reader to end", || reader.running.is_finished());
+    let e = reader.running.join().unwrap().unwrap_err();
+    assert!(
+        e.message.contains("a read of the replica failed"),
+        "{}",
+        e.message
+    );
+}
+
+/// Which error of a render ends the reader: what the database could not do, and
+/// never what a client asked for.
+#[test]
+fn a_view_is_lost_when_the_database_fails_and_not_when_a_read_does() {
+    let error = |code| {
+        quipu::Error::from(rusqlite::Error::SqliteFailure(
+            ffi::Error::new(code),
+            // SAFETY: a constant C string for every code.
+            Some(
+                unsafe { CStr::from_ptr(ffi::sqlite3_errstr(code)) }
+                    .to_str()
+                    .unwrap()
+                    .into(),
+            ),
+        ))
+    };
+    for (code, lost) in [
+        (ffi::SQLITE_IOERR, true),
+        (ffi::SQLITE_CORRUPT, true),
+        (ffi::SQLITE_FULL, true),
+        (ffi::SQLITE_BUSY, true),
+        (ffi::SQLITE_ERROR, false),
+        (ffi::SQLITE_INTERRUPT, false),
+        (ffi::SQLITE_TOOBIG, false),
+    ] {
+        let mut s = Shared::new(&Arc::default());
+        let read = s
+            .view
+            .read(None, |_, _| -> Result<()> { Err(error(code).into()) });
+        assert!(read.is_err());
+        assert_eq!(s.view.lost(), lost, "{code}");
+    }
+}
+
+/// An image that another process keeps locked does not hold up a start without
+/// end: the cut is used.
+#[test]
+fn a_locked_image_is_given_up_after_a_limited_wait() {
+    let mut f = Fixture::new();
+    f.board = f.config.startup_board().unwrap().0;
+    let image = f._dir.path().join("image");
+    fs::write(&image, b"").unwrap();
+    f.board.snapshot(&image).unwrap();
+    private_write(&image, &fs::read(&image).unwrap());
+    let other = rusqlite::Connection::open(&image).unwrap();
+    other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    f.config.snapshot = Some(image);
+    let started = Instant::now();
+    let (_, origin) = f.config.startup_board().unwrap();
+    assert!(matches!(origin, snapshot::Origin::Bootstrap));
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 /// The same for the copy of a restart image that follows the stream: what the
@@ -441,7 +606,7 @@ fn a_reader_whose_write_failed_refuses_its_reads_and_ends() {
 }
 
 /// Sets how large a file of this process can be; above it, a write fails.
-fn limit_files(bytes: u64) {
+pub(super) fn limit_files(bytes: u64) {
     // SAFETY: plain calls with a valid struct. The signal that would end the
     // process is ignored, so that the write fails instead.
     unsafe {
@@ -453,12 +618,9 @@ fn limit_files(bytes: u64) {
     }
 }
 
-/// The same with no fault put into SQLite: the file system refuses the write.
-/// The limit is the whole process's, so this runs in a process of its own.
-#[test]
-fn a_replica_at_its_file_limit_refuses_everything() {
-    let name = "a_replica_at_its_file_limit_alone";
-    let module = module_path!().split_once("::").unwrap().1;
+/// Run the ignored test `name` of `module` in a process of its own.
+pub(super) fn alone(module: &str, name: &str) {
+    let module = module.split_once("::").unwrap().1;
     let run = std::process::Command::new(std::env::current_exe().unwrap())
         .args([&format!("{module}::{name}"), "--exact", "--ignored"])
         .output()
@@ -469,6 +631,12 @@ fn a_replica_at_its_file_limit_refuses_everything() {
         run.status.success() && out.contains("1 passed"),
         "{out}{err}"
     );
+}
+
+/// The same with no fault put into SQLite: the file system refuses the write.
+#[test]
+fn a_replica_at_its_file_limit_refuses_everything() {
+    alone(module_path!(), "a_replica_at_its_file_limit_alone");
 }
 
 #[test]

@@ -429,6 +429,7 @@ fn a_reader_whose_write_failed_refuses_its_reads_and_ends() {
             "{e}"
         );
     }
+    wait("the reader to end", || ended.is_finished());
     let e = ended.join().unwrap().unwrap_err();
     assert!(e.message.contains("was not committed"), "{}", e.message);
 

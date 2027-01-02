@@ -1873,12 +1873,15 @@ fn serve(
             snapshot::refresh_if_due(&board, path, &mut refresh, now);
         }
         if let Some(lanes) = &lanes {
+            // A log that is too large is emptied at the first pass without a read,
+            // not only at one every five seconds.
+            let large = |p: &Option<(u64, u64)>| p.is_some_and(|(log, _)| log > MAX_LOG_PAGES);
             if now.saturating_sub(trim_at) >= TRIM_EVERY_MS {
                 trim_at = now;
                 replica_pages = board.log_pages(false).or(replica_pages);
-                if replica_pages.is_some_and(|(log, _)| log > MAX_LOG_PAGES) && lanes.idle() {
-                    board.log_pages(true);
-                }
+            }
+            if large(&replica_pages) && lanes.idle() {
+                replica_pages = board.log_pages(true).or(replica_pages);
             }
         }
         if now.saturating_sub(stats_at) >= STATS_EVERY_MS {

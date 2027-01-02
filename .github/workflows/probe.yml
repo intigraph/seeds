@@ -1,0 +1,94 @@
+# Temporary: a short measurement on macOS, removed before review.
+name: probe
+on:
+  push:
+    branches: [wt/eph-task-trike-355]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  macos-key:
+    name: macOS pipe and handover probe
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: Does a long-lived child inherit another command's pipe
+        timeout-minutes: 3
+        run: |
+          mkdir -p "$RUNNER_TEMP/p" && cd "$RUNNER_TEMP/p"
+          cat > pipe.rs <<'RS'
+          use std::{process::{Command, Stdio}, sync::atomic::*, thread, time::*};
+          fn main() {
+              let (stop, all, late) = (AtomicBool::new(false), AtomicU32::new(0), AtomicU32::new(0));
+              thread::scope(|s| {
+                  for _ in 0..16 {
+                      s.spawn(|| while !stop.load(Ordering::Relaxed) {
+                          let t = Instant::now();
+                          Command::new("/usr/bin/true").current_dir("/").output().unwrap();
+                          all.fetch_add(1, Ordering::Relaxed);
+                          if t.elapsed() > Duration::from_millis(2500) {
+                              late.fetch_add(1, Ordering::Relaxed);
+                          }
+                      });
+                  }
+                  let mut kept = vec![];
+                  for _ in 0..400 {
+                      kept.push(Command::new("/bin/sleep").arg("3").current_dir("/")
+                          .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+                      thread::sleep(Duration::from_millis(50));
+                  }
+                  stop.store(true, Ordering::Relaxed);
+                  for mut k in kept { k.wait().unwrap(); }
+              });
+              println!("PIPE commands={all:?} held_by_a_sleep={late:?} sleeps=400");
+          }
+          RS
+          rustc -O pipe.rs && ./pipe
+      - name: Build the test before and after
+        timeout-minutes: 8
+        run: |
+          git show 92654812e22ecd62b9e37713c30d7d5c81aa9c0a:tests/read_stream_takeover.rs > tests/takeover_before.rs
+          cargo test --test takeover_before --test read_stream_takeover --no-run
+      - name: One handover at a time, before and after
+        timeout-minutes: 9
+        run: |
+          cat > "$RUNNER_TEMP/loop.sh" <<'SH'
+          name=$1; until=$((SECONDS + $2)); runs=0; stuck=0
+          bin=$(ls -t $(find target/debug -type f -perm -u+x -name "$name-*") | head -1)
+          while [ $SECONDS -lt $until ]; do
+            runs=$((runs + 1))
+            SEEDS_HANDOVERS=1 "$bin" a_handover_under_load --nocapture > out.txt 2>&1 &
+            pid=$!; n=0
+            while kill -0 $pid 2>/dev/null && [ $n -lt 40 ]; do sleep 1; n=$((n + 1)); done
+            if kill -0 $pid 2>/dev/null; then
+              stuck=$((stuck + 1))
+              echo "STUCK $name run=$runs after 40 s"; cat out.txt
+              for i in 1 2 3; do
+                ps -axo pid,ppid,rss,%cpu,etime,command | grep -E "$pid|read-stream|--json show" | grep -v grep | cut -c1-150
+                vm_stat | grep -E "Pages free|compressor"; sleep 10
+              done
+              for p in $pid $(pgrep -f "sd read-stream"); do echo "LSOF $p"; lsof -p $p | grep -E "PIPE|unix"; done
+              sample $pid 1 2>/dev/null | grep -E "Thread_|read_output|read2|poll|wait4" | head -40
+              pkill -9 -f "sd read-stream"; kill -9 $pid
+              break
+            fi
+            wait $pid || { echo "FAILED $name run=$runs"; tail -5 out.txt; }
+          done
+          echo "LOOP $name runs=$runs stuck=$stuck"
+          SH
+          bash "$RUNNER_TEMP/loop.sh" takeover_before 240
+          bash "$RUNNER_TEMP/loop.sh" read_stream_takeover 200
+      - name: The whole file, after, three times
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          for i in 1 2 3; do cargo test --test read_stream_takeover -- --nocapture 2>&1 | grep -E "^test |HANDOVER|OVER|panicked"; done
+          echo "READERS LEFT $(pgrep -f 'sd read-stream' | wc -l)"

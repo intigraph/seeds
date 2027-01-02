@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.54.2] - 2027-01-02
+
+### Fixed
+
+- *(tests)* Bound the read-stream handover tests and read whole log lines (#656) ([804d1ed](https://github.com/scbrown/seeds/commit/804d1edaf1d7f7641e6dce192bd47c7d894325b0))
+
+### Perf
+
+- *(read-stream)* Keep what the reader holds across a commit (#654) ([9265481](https://github.com/scbrown/seeds/commit/92654812e22ecd62b9e37713c30d7d5c81aa9c0a))
+
 ## [0.54.1] - 2026-12-31
 
 ### CI/CD

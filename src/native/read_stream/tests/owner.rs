@@ -12,6 +12,8 @@ use std::{
     },
 };
 
+#[path = "owner/broken.rs"]
+mod broken;
 #[path = "owner/slow.rs"]
 mod slow;
 

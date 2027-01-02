@@ -227,8 +227,7 @@ impl Config {
         let (kind, manifest, binding) = (self.source_kind(), decode(&pinned)?, self.binding());
         let (graph, key) = (&self.graph, &self.stream_key);
         let board = if shared {
-            let need = len.saturating_add(len / 2);
-            StreamBoard::resume_shared(need, kind, graph, manifest, &binding, key, path)?
+            StreamBoard::resume_shared(len, kind, graph, manifest, &binding, key, path)?
         } else {
             StreamBoard::resume_of(kind, graph, manifest, &binding, key, path)?
         };

@@ -202,7 +202,11 @@ impl Lanes {
     ) {
         // The source moved, or ended this replica's log: that also counts for
         // a render that started before the loop knew.
-        let ended = board.moved().is_some() || board.lineage_ended() || board.needs_restart();
+        // A replica that lost a write answers nothing either.
+        let ended = board.moved().is_some()
+            || board.lineage_ended()
+            || board.needs_restart()
+            || board.broken().is_some();
         self.voids += u64::from(ended && !self.ended);
         self.ended = ended;
         *held(&self.shared.posted) = Posted {
@@ -230,7 +234,8 @@ impl Lanes {
             Err(mpsc::TrySendError::Full(job)) => {
                 lane.open.fetch_sub(1, Ordering::Release);
                 let message = format!("{MAX_WAITING} reads wait in front of this one");
-                refuse(job, held(refusals).report(now, &message));
+                let reason = held(refusals).report(now, &message);
+                refuse(job.stream, &job.request, reason);
                 Ok(())
             }
             Err(mpsc::TrySendError::Disconnected(_)) => Err(stopped()),
@@ -289,12 +294,7 @@ impl Drop for Lanes {
 }
 
 /// Send `reason` in place of an answer, in the form this client reads.
-fn refuse(job: Job, reason: String) {
-    let Job {
-        mut stream,
-        request,
-        ..
-    } = job;
+pub(super) fn refuse(mut stream: UnixStream, request: &Request, reason: String) {
     let result = Err::<Reply, _>(reason);
     let _ = if request.diagnostic.is_some() {
         let phases = debug_phases::Phases::default();
@@ -335,7 +335,7 @@ impl Worker {
         if waited >= spans::millis(reply_timeout(job.park_ms)) {
             let message = format!("the read waited {waited} ms, past its client's own limit");
             let reason = held(&self.refusals).report(now, &message);
-            return refuse(job, reason);
+            return refuse(job.stream, &job.request, reason);
         }
         let shown = if job.parked || waited > HANDOFF_MS {
             waited.max(1)

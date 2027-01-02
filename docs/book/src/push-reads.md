@@ -750,16 +750,44 @@ On Linux the replica is a file in `/dev/shm`. The reader makes it in a private
 directory, opens every connection and then removes the name, so no other
 process can open it and the memory is free again however the reader ends. A
 reader that is killed while it starts can leave a directory `sd-replica-…`
-there, which the next start removes. The file system needs room for one and a
-half times the snapshot, or six times the bootstrap cut. Without that room, or
-without `/dev/shm`, the reader keeps the replica in its own memory, and one
-thread applies frames and renders, as versions before this one did. The start
-log says which:
+there, which the next start removes.
+
+The start asks for room for the most that the replica and its write-ahead log
+take together: one and a half times the replica, and 128 MiB for the log. The
+replica is as large as the snapshot, or about five times the bootstrap cut. The
+limit of the process for one file (`RLIMIT_FSIZE`) counts as well. Filling the
+replica never takes more than that. A snapshot is copied in with no journal. A
+bootstrap is one transaction, and in WAL mode all of it would be in the log
+before it reached the file, so the memory would hold the replica twice. The
+reader therefore builds it with a rollback journal, which stays almost empty for
+a new database, and opens it in WAL mode when it is complete.
+
+Without that room, without `/dev/shm`, or if the file system gets full while the
+replica is built, nothing of it is left behind. The reader then keeps the replica
+in its own memory, and one thread applies frames and renders, as versions before
+this one did. The start log says which:
 
 ```text
 sd read-stream: reads are rendered beside the applier, on a shared in-memory replica
 sd read-stream: no room for a shared in-memory replica: one thread applies frames and renders reads
 ```
+
+**A write that fails ends the reader.** When the file system is full, a commit
+can fail and leave the applier's connection inside its transaction. Later
+transactions would then seem to be applied, while the render threads still read
+the old state. So the applier's word is not enough: after every frame another
+connection must see the committed cursor. If it does not, or if the database
+reports a failed write, the reader takes no more frames. It refuses the reads it
+still has, logs the cause and ends. Its cursor is never past the last commit, in
+memory or in a restart image. The next start builds the replica again, so run the
+reader under a supervisor that restarts it. Reads are refused until then.
+
+```text
+sd read-stream: a write to the replica was not committed; no read is answered until the replica is built again (sqlite error: database or disk is full)
+```
+
+This does not make `ready` itself faster. It only keeps one slow `ready` from
+holding up `show`, `list` and the applier.
 
 Every ten minutes each render thread logs its answers, the longest time a read
 waited for it and the longest time one answer took. Another line has the size of

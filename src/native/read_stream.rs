@@ -279,6 +279,63 @@ impl Config {
     /// Replay the pinned cut. `shared`: into a replica the render threads can
     /// read too, which [`StreamBoard::views`] then has or has not.
     fn bootstrap_at(&self, ceiling: u64, shared: bool) -> Result<StreamBoard> {
+        if shared {
+            if let Some(board) = self.bootstrap_shared(ceiling)? {
+                return Ok(board);
+            }
+        }
+        let (manifest, file, len) = self.pinned_cut(ceiling)?;
+        let mut board = StreamBoard::empty_of(
+            self.source_kind(),
+            &self.graph,
+            manifest,
+            &self.binding(),
+            &self.stream_key,
+        )?;
+        replay(&mut board, file, len)?;
+        Ok(board)
+    }
+    /// `None` when there is no room for a shared replica, or when it cannot be
+    /// written to its end: nothing of it is left then. A cut that is refused is
+    /// an error, because it would be refused anywhere.
+    fn bootstrap_shared(&self, ceiling: u64) -> Result<Option<StreamBoard>> {
+        let (manifest, file, len) = self.pinned_cut(ceiling)?;
+        let (binding, graph, key) = (self.binding(), &self.graph, &self.stream_key);
+        let db = len.saturating_mul(REPLICA_PER_CUT);
+        let failed = |e: &SdError| {
+            eprintln!(
+                "sd read-stream: the shared in-memory replica was not built, replaying the \
+                 bootstrap into this process's own memory: {}",
+                refusal_reason(&e.message)
+            );
+        };
+        let empty =
+            StreamBoard::empty_shared(db, self.source_kind(), graph, manifest, &binding, key);
+        let mut board = match empty {
+            Ok(Some(board)) => board,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                failed(&e);
+                return Ok(None);
+            }
+        };
+        if let Err(e) = replay(&mut board, file, len) {
+            if board.broken().is_none() {
+                return Err(e);
+            }
+            failed(&e);
+            return Ok(None);
+        }
+        match board.share(graph, &binding, key) {
+            Ok(board) => Ok(Some(board)),
+            Err(e) => {
+                failed(&e);
+                Ok(None)
+            }
+        }
+    }
+    /// The pinned manifest, and the cut with its length.
+    fn pinned_cut(&self, ceiling: u64) -> Result<(quipu::asof_share::Manifest, fs::File, u64)> {
         let bytes = private_file(&self.manifest, 1024 * 1024)?;
         if super::attest::sha256_hex(&bytes) != self.manifest_sha256 {
             return Err(unknown("bootstrap manifest differs from its operator pin"));
@@ -288,35 +345,33 @@ impl Config {
         // Streamed: a full-board cut (~2.1M facts, ~0.8 GB measured) is far
         // larger than any in-memory read budget, and Frames bounds every line.
         let (file, len) = private_open(&self.bootstrap, ceiling)?;
-        let (kind, binding) = (self.source_kind(), self.binding());
-        let (graph, key) = (&self.graph, &self.stream_key);
-        let mut board = if shared {
-            // That cut made a replica of about 4 GB.
-            let need = len.saturating_mul(6);
-            StreamBoard::empty_shared(need, kind, graph, manifest, &binding, key)?
-        } else {
-            StreamBoard::empty_of(kind, graph, manifest, &binding, key)?
-        };
-        let mut frames = Frames::new(BufReader::new(file.take(len + 1)));
-        while let Some((event, data)) = frames.next_frame()? {
-            // A refused bootstrap frame dooms the cut; name the applier's reason
-            // instead of the later generic "incomplete" (aegis-xdvg.4).
-            if let quipu::applier::Outcome::Refused { reason } =
-                board.apply_frame(&event, &data, 0)?
-            {
-                return Err(SdError::refused(format!(
-                    "push read UNKNOWN: bootstrap refused: {reason}; no primary polling fallback"
-                )));
-            }
-        }
-        // Exactly the bytes measured at open: a file that grew or shrank while
-        // it was read is not the cut the operator pinned.
-        if frames.reader.get_ref().limit() != 1 {
-            return Err(unknown("bootstrap changed while it was read"));
-        }
-        board.stream_request()?; // incomplete/aborted bootstrap is never empty success
-        Ok(board)
+        Ok((manifest, file, len))
     }
+}
+
+/// How many times larger than its cut a replica is. A full-board cut of about
+/// 0.8 GB made one of about 4 GB.
+const REPLICA_PER_CUT: u64 = 5;
+
+/// Apply a whole bootstrap cut of `len` bytes to an empty board.
+fn replay(board: &mut StreamBoard, file: fs::File, len: u64) -> Result<()> {
+    let mut frames = Frames::new(BufReader::new(file.take(len + 1)));
+    while let Some((event, data)) = frames.next_frame()? {
+        // A refused bootstrap frame dooms the cut; name the applier's reason
+        // instead of the later generic "incomplete".
+        if let quipu::applier::Outcome::Refused { reason } = board.apply_frame(&event, &data, 0)? {
+            return Err(SdError::refused(format!(
+                "push read UNKNOWN: bootstrap refused: {reason}; no primary polling fallback"
+            )));
+        }
+    }
+    // Exactly the bytes measured at open: a file that grew or shrank while
+    // it was read is not the cut the operator pinned.
+    if frames.reader.get_ref().limit() != 1 {
+        return Err(unknown("bootstrap changed while it was read"));
+    }
+    board.stream_request()?; // incomplete/aborted bootstrap is never empty success
+    Ok(())
 }
 
 /// Only these existing board operations can cross IPC. No raw shell/argv or SQL.
@@ -1648,7 +1703,14 @@ fn serve(
             for _ in 0..64 {
                 match stream.try_recv() {
                     Ok(Ok((event, data, received))) => {
-                        if let Ok(outcome) = board.apply_frame(&event, &data, now) {
+                        let outcome = board.apply_frame(&event, &data, now);
+                        if let Err(e) = outcome.as_ref().map_err(|e| &e.message) {
+                            // Said here with its cause, which no client is told.
+                            if board.broken().is_some() {
+                                eprintln!("sd read-stream: {}", refusal_reason(e));
+                            }
+                        }
+                        if let Ok(outcome) = outcome {
                             if let Some(path) = c.snapshot.as_ref().filter(|_| waiting.is_none()) {
                                 if snapshot::ends_lineage(&outcome) && board.lineage_ended() {
                                     refresh.end_lineage(path);
@@ -1734,6 +1796,15 @@ fn serve(
         if let Some(lanes) = &mut lanes {
             let proof = noted().freshness.latest();
             lanes.post(&board, &clock, now, live.connected(), proof);
+        }
+        // A write to the replica failed. The lanes know it, so what they still
+        // have is refused, and so is what waits here. Then the reader ends, as
+        // with a render thread that died: a start builds the replica again.
+        if let Some(why) = board.broken() {
+            for ((stream, request), _, _) in parked.reads.drain(..) {
+                lanes::refuse(stream, &request, noted().report(now, why));
+            }
+            return Err(unknown(why));
         }
         // Parked reads are re-checked when the replica moves (a frame applied,
         // which is how a proof arrives), when the stream drops, or when one

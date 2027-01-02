@@ -7,12 +7,12 @@ use std::sync::atomic::AtomicUsize;
 
 /// Holds every render of one command until it is opened.
 #[derive(Clone)]
-struct Gate {
+pub(super) struct Gate {
     entered: Arc<AtomicUsize>,
     open: Arc<AtomicBool>,
 }
 impl Gate {
-    fn on(c: &Config, command: &'static str) -> Self {
+    pub(super) fn on(c: &Config, command: &'static str) -> Self {
         let gate = Self {
             entered: Arc::default(),
             open: Arc::default(),
@@ -26,15 +26,15 @@ impl Gate {
         });
         gate
     }
-    fn entered(&self) -> usize {
+    pub(super) fn entered(&self) -> usize {
         self.entered.load(Ordering::Acquire)
     }
-    fn open(&self) {
+    pub(super) fn open(&self) {
         self.open.store(true, Ordering::Release);
     }
 }
 
-fn wait(what: &str, mut done: impl FnMut() -> bool) {
+pub(super) fn wait(what: &str, mut done: impl FnMut() -> bool) {
     let started = Instant::now();
     while !done() {
         assert!(started.elapsed() < PATIENCE, "waited for {what}");
@@ -42,23 +42,23 @@ fn wait(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-type Answer = std::result::Result<Reply, String>;
+pub(super) type Answer = std::result::Result<Reply, String>;
 
-fn sent(c: &Config, request: &Request) -> UnixStream {
+pub(super) fn sent(c: &Config, request: &Request) -> UnixStream {
     let mut stream = UnixStream::connect(&c.socket).unwrap();
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
     send(&mut stream, request, MAX_REQUEST).unwrap();
     stream
 }
-fn got(mut stream: UnixStream) -> Answer {
+pub(super) fn got(mut stream: UnixStream) -> Answer {
     receive(&mut stream, MAX_REPLY).unwrap()
 }
-fn ask(c: &Config, args: &[&str]) -> Answer {
+pub(super) fn ask(c: &Config, args: &[&str]) -> Answer {
     got(sent(c, &request_for(c, args)))
 }
 
-const READY: [&str; 3] = ["sd", "--json", "ready"];
-const LIST: [&str; 3] = ["sd", "--json", "list"];
+pub(super) const READY: [&str; 3] = ["sd", "--json", "ready"];
+pub(super) const LIST: [&str; 3] = ["sd", "--json", "list"];
 
 struct Board {
     world: World,

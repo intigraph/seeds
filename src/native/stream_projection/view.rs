@@ -27,25 +27,29 @@ pub(in crate::native) const VIEWS: usize = 2;
 /// short reads, so only a commit between them costs another.
 const PIN_TRIES: usize = 64;
 
-/// Where a replica's database lives.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Place {
-    /// Inside this process, for the one thread that owns the board.
-    Memory,
-    /// In a private in-memory file that views can read too, if it has room for
-    /// this many bytes; otherwise as [`Place::Memory`].
-    Shared { need: u64 },
-}
-
 /// The open connections of a shared replica. Its file has no name any more, so
 /// it goes away with the last of them, however the process ends.
 pub(super) struct SharedDb {
     pub store: Store,
     pub image: Connection,
+    pub witness: Connection,
     pub readers: Vec<(Store, Connection)>,
 }
 
+/// Room for the write-ahead log beside a replica that serves. The reader empties
+/// the log above 64 MiB as soon as nobody reads, so it can get larger than that.
+const LOG_ROOM: u64 = 128 << 20;
+
+/// The most that a replica of `db` bytes takes: itself, half of that again for
+/// what the stream adds, and its log. Filling one takes no more than this. A
+/// snapshot is copied with no journal, and a bootstrap is built with a rollback
+/// journal ([`build`]), which for a new database stays almost empty.
+pub(super) fn room_for(db: u64) -> u64 {
+    db.saturating_add(db / 2).saturating_add(LOG_ROOM)
+}
+
 const NAME: &str = "sd-replica-";
+const FILE: &str = "replica.db";
 
 /// The directory for shared replicas: one whose files are memory. Elsewhere
 /// than on Linux there is none by a fixed name, so the temporary directory.
@@ -57,9 +61,27 @@ fn root() -> PathBuf {
     }
 }
 
-/// Bytes free for this user on the file system that holds `dir`.
+/// Bytes that a file of this process can have in `dir`: what is free for this
+/// user, and never more than the process's own limit for one file.
 #[allow(clippy::unnecessary_cast)] // the field types differ between systems
 fn room(dir: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(room) = tests::BENCH.with_borrow(|b| b.room) {
+        return Some(room);
+    }
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: room for one result, read only on success.
+    let limit = unsafe {
+        if libc::getrlimit(libc::RLIMIT_FSIZE, limit.as_mut_ptr()) != 0 {
+            return None;
+        }
+        limit.assume_init()
+    };
+    Some(free(dir)?.min(limit.rlim_cur as u64))
+}
+
+#[allow(clippy::unnecessary_cast)] // the field types differ between systems
+fn free(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -137,33 +159,113 @@ fn sweep(root: &Path) {
     }
 }
 
-/// Open a shared replica, filled from `image` when given. `None` when there is
-/// no place for it: the caller then keeps the replica to itself.
-pub(super) fn open(image: Option<&Path>, need: u64) -> Option<SharedDb> {
-    #[cfg(test)]
-    if REFUSED.get() {
-        return None;
-    }
-    open_in(&root(), image, need)
+/// Open a shared replica, filled from `image`. `None` when there is no place for
+/// it: the caller then keeps the replica to itself.
+pub(super) fn open(image: &Path, need: u64) -> Option<SharedDb> {
+    let dir = place(need)?;
+    connect(&dir.path.join(FILE), Some(image)).ok()
 }
 
-#[cfg(test)]
-thread_local! {
-    static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// A private directory, if its file system has `need` bytes of room.
+fn place(need: u64) -> Option<Opening> {
+    let root = root();
+    #[cfg(test)]
+    let root = tests::BENCH.with_borrow(|b| b.root.clone()).unwrap_or(root);
+    place_in(&root, need)
+}
+
+fn place_in(root: &Path, need: u64) -> Option<Opening> {
+    (room(root)? >= need).then(|| Opening::new(root)).flatten()
+}
+
+/// A replica that is being filled from a bootstrap cut, before any other thread
+/// reads it. The directory, and the file in it, go when this does.
+pub(super) struct Building {
+    dir: Opening,
+}
+
+/// Start to build a shared replica from a bootstrap. `None` when there is no
+/// place for it.
+///
+/// A bootstrap is ONE transaction. In WAL mode all of it would be in the log
+/// before the first page reached the database, so both would be there at once:
+/// twice the replica, in memory. With a rollback journal the pages go straight
+/// into the file, and the journal holds only the few that were there before.
+/// SQLite has no WAL mode without locks, so `nolock` keeps the store from
+/// choosing it. Nothing needs the locks: the file is private, and one thread has
+/// every connection. But only the store may read while the bootstrap is open:
+/// another one would take the journal for one that a crash left.
+pub(super) fn build(need: u64) -> Option<(SharedDb, Building)> {
+    let dir = place(need)?;
+    let uri = format!("file:{}?nolock=1", escaped(&dir.path.join(FILE)));
+    let store = Store::open(&uri).ok()?;
+    store.apply_memory_allocation(page_cache()).ok()?;
+    let open = || {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        Connection::open_with_flags(&uri, flags).ok()
+    };
+    let (image, witness) = (open()?, open()?);
+    let mode: String = image
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .ok()?;
+    let db = SharedDb {
+        store,
+        image,
+        witness,
+        readers: vec![],
+    };
+    (mode == "delete").then_some((db, Building { dir }))
+}
+
+impl Building {
+    /// Open the filled replica for the threads that read it. Every connection of
+    /// [`build`] must be closed before.
+    pub(super) fn open(self) -> Result<SharedDb> {
+        connect(&self.dir.path.join(FILE), None)
+    }
+}
+
+/// A path as the path of a `file:` URI.
+fn escaped(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str()
+        .as_bytes()
+        .iter()
+        .map(|&b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The applier's page cache, as large as a pooled reader's.
+fn page_cache() -> quipu::memory_budget::MemoryAllocation {
+    quipu::memory_budget::MemoryAllocation {
+        total_bytes: 32 << 20,
+        connections: 1,
+        cache_kib: 32 << 10,
+        mmap_bytes: 0,
+    }
 }
 
 /// Whether replicas this thread opens may be shared (tests).
 #[cfg(test)]
 pub(in crate::native) fn shared_replicas(allowed: bool) {
-    REFUSED.set(!allowed);
+    bench(None, (!allowed).then_some(0));
 }
 
-fn open_in(root: &Path, image: Option<&Path>, need: u64) -> Option<SharedDb> {
-    if room(root)? < need {
-        return None;
-    }
-    let dir = Opening::new(root)?;
-    connect(&dir.path.join("replica.db"), image).ok()
+/// Where this thread's shared replicas go, and how much room that place is said
+/// to have; `None`: as it is (tests).
+#[cfg(test)]
+pub(in crate::native) fn bench(root: Option<&Path>, room: Option<u64>) {
+    tests::BENCH.set(tests::Bench {
+        root: root.map(Path::to_owned),
+        room,
+    });
 }
 
 fn connect(path: &Path, image: Option<&Path>) -> Result<SharedDb> {
@@ -181,13 +283,7 @@ fn connect(path: &Path, image: Option<&Path>) -> Result<SharedDb> {
         copy(&source, &mut file)?;
     }
     let store = Store::open(name)?;
-    // The applier's page cache, as large as a pooled reader's.
-    store.apply_memory_allocation(quipu::memory_budget::MemoryAllocation {
-        total_bytes: 32 << 20,
-        connections: 1,
-        cache_kib: 32 << 10,
-        mmap_bytes: 0,
-    })?;
+    store.apply_memory_allocation(page_cache())?;
     // Every connection reads once here, which opens the log and its index too.
     // After that none of them needs the name again.
     let open = |flags| -> Result<Connection> {
@@ -197,6 +293,7 @@ fn connect(path: &Path, image: Option<&Path>) -> Result<SharedDb> {
         Ok(db)
     };
     let image = open(write)?;
+    let witness = open(read)?;
     let readers = (0..VIEWS)
         .map(|_| {
             let mut reader = Store::open_read_only(name)?;
@@ -208,6 +305,7 @@ fn connect(path: &Path, image: Option<&Path>) -> Result<SharedDb> {
     Ok(SharedDb {
         store,
         image,
+        witness,
         readers,
     })
 }
@@ -334,6 +432,19 @@ impl BoardView {
 mod tests {
     use super::*;
 
+    pub(super) struct Bench {
+        pub root: Option<PathBuf>,
+        pub room: Option<u64>,
+    }
+    thread_local! {
+        pub(super) static BENCH: std::cell::RefCell<Bench> = const {
+            std::cell::RefCell::new(Bench {
+                root: None,
+                room: None,
+            })
+        };
+    }
+
     fn entries(root: &Path) -> usize {
         fs::read_dir(root).unwrap().count()
     }
@@ -341,7 +452,9 @@ mod tests {
     #[test]
     fn a_shared_replica_has_no_name_once_it_is_open_and_still_works() {
         let root = tempfile::tempdir().unwrap();
-        let db = open_in(root.path(), None, 0).unwrap();
+        let dir = place_in(root.path(), 0).unwrap();
+        let db = connect(&dir.path.join(FILE), None).unwrap();
+        drop(dir);
         assert_eq!(entries(root.path()), 0);
         let count = |c: &Connection| -> i64 {
             c.query_row("SELECT COUNT(*) FROM made_up", [], |r| r.get(0))
@@ -370,12 +483,13 @@ mod tests {
     #[test]
     fn no_room_or_no_directory_means_no_shared_replica() {
         let root = tempfile::tempdir().unwrap();
-        assert!(open_in(root.path(), None, u64::MAX).is_none());
-        assert!(open_in(&root.path().join("absent"), None, 0).is_none());
+        assert!(place_in(root.path(), u64::MAX).is_none());
+        assert!(place_in(&root.path().join("absent"), 0).is_none());
         // A damaged image leaves nothing behind.
         let image = root.path().join("image");
         fs::write(&image, b"not a database, and long enough to be refused").unwrap();
-        assert!(open_in(root.path(), Some(&image), 0).is_none());
+        bench(Some(root.path()), None);
+        assert!(open(&image, 0).is_none());
         assert_eq!(entries(root.path()), 1);
     }
 
